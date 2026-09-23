@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "paperclaw-coordinator": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "paperclaw-coordinator"]
+    },
+    "paperclaw-task": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "paperclaw-task"]
+    },
+    "paperclaw-query": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "paperclaw-query"]
+    }
+  }
+}

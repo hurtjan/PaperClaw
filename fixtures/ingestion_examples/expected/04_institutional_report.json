@@ -1,0 +1,178 @@
+{
+  "schema_version": "draft-1",
+  "execution_scope": {
+    "service_simulation": "expected",
+    "live_restricted_worker_dispatch": "not_proven"
+  },
+  "document": {
+    "title": "Evening Study Hubs: Annual Institutional Report 2025",
+    "institution": "Northbridge Office of Civic Learning",
+    "year": 2025,
+    "sections": [
+      {
+        "name": "Executive summary",
+        "line": 5
+      },
+      {
+        "name": "Program setting",
+        "line": 8
+      },
+      {
+        "name": "Findings",
+        "line": 11
+      },
+      {
+        "name": "Interpretation",
+        "line": 14
+      },
+      {
+        "name": "Limitations",
+        "line": 17
+      },
+      {
+        "name": "Bibliography",
+        "line": 20
+      }
+    ]
+  },
+  "bibliography": {
+    "style": "author_year",
+    "entries": [
+      {
+        "reference_key": "kestrel_2024",
+        "source_line": 21,
+        "cited": true
+      },
+      {
+        "reference_key": "oriole_2025",
+        "source_line": 22,
+        "cited": true
+      }
+    ]
+  },
+  "citations": {
+    "occurrence_count": 3,
+    "resolved_count": 2,
+    "unresolved_count": 1,
+    "occurrences": [
+      {
+        "source_line": 9,
+        "visible_text": "(Kestrel 2024)",
+        "reference_keys": [
+          "kestrel_2024"
+        ],
+        "resolution": "resolved",
+        "source_sentence": "A staff memorandum links the revised bus timetable to attendance (Kestrel 2024).",
+        "context": {
+          "previous": {
+            "line": 9,
+            "text": "Participation was voluntary, and the report enrolled no comparison group."
+          },
+          "current": {
+            "line": 9,
+            "text": "A staff memorandum links the revised bus timetable to attendance (Kestrel 2024)."
+          },
+          "next": {
+            "line": 9,
+            "text": "A volunteer briefing describes the portfolio prompts (Oriole 2025)."
+          }
+        }
+      },
+      {
+        "source_line": 9,
+        "visible_text": "(Oriole 2025)",
+        "reference_keys": [
+          "oriole_2025"
+        ],
+        "resolution": "resolved",
+        "source_sentence": "A volunteer briefing describes the portfolio prompts (Oriole 2025).",
+        "context": {
+          "previous": {
+            "line": 9,
+            "text": "A staff memorandum links the revised bus timetable to attendance (Kestrel 2024)."
+          },
+          "current": {
+            "line": 9,
+            "text": "A volunteer briefing describes the portfolio prompts (Oriole 2025)."
+          },
+          "next": {
+            "line": 12,
+            "text": "East Library recorded 164 enrolled learners, 109 learners attending four or more sessions, and 35 completed portfolios."
+          }
+        }
+      },
+      {
+        "source_line": 15,
+        "visible_text": "(Morrow 2023)",
+        "reference_keys": [],
+        "resolution": "unresolved_missing_reference",
+        "source_sentence": "A margin note cites (Morrow 2023) for an alleged regional benchmark, but this report gives no corresponding bibliography entry.",
+        "context": {
+          "previous": {
+            "line": 15,
+            "text": "Four-session attendance increased after the timetable change, but administrative records cannot establish that the timetable caused the increase."
+          },
+          "current": {
+            "line": 15,
+            "text": "A margin note cites (Morrow 2023) for an alleged regional benchmark, but this report gives no corresponding bibliography entry."
+          },
+          "next": {
+            "line": 18,
+            "text": "Attendance was self-recorded at session close, learners could attend more than one hub, and the report did not collect household income, disability status, prior test scores, or reasons for non-attendance."
+          }
+        }
+      }
+    ]
+  },
+  "summaries": {
+    "whole_paper": {
+      "summary": "This institutional administrative report describes three voluntary evening study hubs. It records 486 enrolled learners, 312 attending at least four sessions, and 91 completed portfolios; the source does not support claims about attainment or causal effects of the timetable or hubs. Attendance was self-recorded, learners could use multiple hubs, and portfolio completion is not a reading-skill measure.",
+      "evidence": [
+        {
+          "line": 6,
+          "text": "The register lists 486 enrolled learners, 312 learners attending at least four sessions, and 91 learners completing a locally designed reading portfolio."
+        },
+        {
+          "line": 15,
+          "text": "Four-session attendance increased after the timetable change, but administrative records cannot establish that the timetable caused the increase."
+        },
+        {
+          "line": 18,
+          "text": "Portfolio completion is not a measure of reading skill."
+        }
+      ]
+    },
+    "sections": [
+      {
+        "section": "Executive summary",
+        "summary": "The report covers three libraries from September 2024 through June 2025 and reports participation counts rather than attainment effects.",
+        "evidence": [
+          {
+            "line": 6,
+            "text": "Three municipal libraries operated evening study hubs between September 2024 and June 2025."
+          }
+        ]
+      },
+      {
+        "section": "Findings",
+        "summary": "East recorded 164 enrolled learners, 109 with four or more sessions, and 35 portfolios; Harbor recorded 151, 96, and 29; Ridge recorded 171, 107, and 27.",
+        "evidence": [
+          {
+            "line": 12,
+            "text": "East Library recorded 164 enrolled learners, 109 learners attending four or more sessions, and 35 completed portfolios."
+          }
+        ]
+      },
+      {
+        "section": "Limitations",
+        "summary": "The report lacks key participant characteristics and cannot treat portfolio completion as reading skill.",
+        "evidence": [
+          {
+            "line": 18,
+            "text": "Attendance was self-recorded at session close, learners could attend more than one hub, and the report did not collect household income, disability status, prior test scores, or reasons for non-attendance."
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,73 @@
+# Bounded in-text citation task
+
+Mark every printed in-text citation inside the task's assigned source range.
+The MCP provides `source.allowed_ranges`, a resolved bibliography type derived
+from a validated declaration and used only as a hint, and a revision-local
+bibliography reference catalog. Bibliography ranges are excluded. Return only
+addressed markup fragments.
+
+Use only the four task MCP tools on this task ID. Call `get_task(task_id)` once
+per attempt, read every allowed range with `read_task_lines` in windows of at
+most 200 lines, and renew the lease before it expires.
+
+Resolved single reference:
+
+```text
+@@ [L13] @@
+<pc-cite ref="bib_smith_2020">Smith (2020)</pc-cite>
+```
+
+Several references represented by one printed citation:
+
+```text
+@@ [L18] @@
+<pc-cite refs="bib_3 bib_4 bib_5">[3-5]</pc-cite>
+```
+
+Unresolved citation:
+
+```text
+@@ [L21] @@
+<pc-cite>Morrow (2023)</pc-cite>
+```
+
+When the source of non-resolution is clear, preserve it explicitly:
+
+```text
+@@ [L22] @@
+<pc-cite resolution="ambiguous">Nguyen (2022)</pc-cite>
+@@ [L28] @@
+<pc-cite resolution="missing_reference">Morrow (2023)</pc-cite>
+```
+
+Use the resolved bibliography type only as a hint. An observed incompatibility
+with the declaration may resolve to `mixed`:
+
+- `numeric`: printed `[1]` normally maps to `bib_1`.
+- `alphanumeric`: `[ABC20]` normally maps to `bib_abc20`.
+- `author_year`: match printed author and year against the revision-local
+  bibliography reference catalog.
+- `author`, `title`, `mixed`, or `unknown`: inspect the revision-local
+  bibliography reference catalog and do not guess.
+
+Rules:
+- Copy each visible citation exactly; citation tags are the only additions.
+- Use `ref` for one bibliography reference ID and space-separated `refs` for
+  several IDs.
+- Omit both attributes when no bibliography reference link is supported.
+- For an unresolved citation, optionally use `resolution="ambiguous"` when two
+  or more catalog entries plausibly match, `resolution="missing_reference"`
+  when the printed work has no catalog entry, or `resolution="unresolved"`
+  when the reason is unclear. Do not use a resolution attribute with `ref` or
+  `refs`, and do not guess between plausible entries.
+- Preserve citation punctuation.
+- Do not mark ordinary years, percentages, equations, table or figure
+  references, or question numbers.
+- Never add or modify structure or bibliography markers.
+- When one source line contains separated citations, submit each complete
+  `<pc-cite>...</pc-cite>` element on its own response line under the same
+  address header. The MCP anchors and stitches them independently.
+- Valid fragments are retained between attempts. On retry, submit only unresolved
+  or corrected fragments; do not resubmit accepted fragments.
+- An empty submission is valid when the assigned range has no citations.
+- Never rewrite, correct, join, split, or omit source text inside a marked span.

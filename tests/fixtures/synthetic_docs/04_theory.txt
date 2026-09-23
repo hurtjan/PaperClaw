@@ -1,0 +1,38 @@
+A Bounded Model of Deliberation
+Elena Maren and Ivo Sato
+2024
+
+Abstract
+We define a finite model of deliberation in which agents exchange reasons
+before selecting an action. The result characterizes stability, not behavior.
+
+1 Introduction
+Deliberation is often described as if agreement were automatic. We instead
+study when a fixed rule leaves a profile unchanged.
+
+2 Model
+Let N be a finite set of agents and A a finite set of actions. Each agent
+holds a strict ranking over A and observes every reported ranking. A rule D
+maps a profile to one selected action and is anonymous across agents.
+
+3 Result
+Proposition 1. If D is anonymous, neutral across actions, and selects a
+Condorcet winner whenever one exists, then any unanimous profile is stable
+under one further application of D.
+
+Proof. At a unanimous profile, every agent reports the same top action. That
+action is the Condorcet winner, so D selects it; anonymity and neutrality do
+not alter the report profile.
+
+This argument uses the notation of Vale and Orr (2021), who formalize
+stability as invariance under repeated aggregation.
+
+4 Limitations
+The proposition makes no empirical claim about deliberating groups. It does
+not establish that observed discussion satisfies the model conditions.
+
+References
+Vale, Mira, and Tomas Orr. 2021. "Repeated Aggregation and Stable Choice."
+Journal of Formal Deliberation 8 (2): 41-58.
+Kline, Rhea. 2020. "Neutral Rules in Small Committees." Theory Quarterly 5
+(1): 11-29.

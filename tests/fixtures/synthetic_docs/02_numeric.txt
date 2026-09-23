@@ -1,0 +1,81 @@
+Storm-warning messages and household water storage
+Elena Voss, Priya Nadir, and Tomas Reeve
+2026
+
+Abstract
+We studied whether short storm-warning messages changed household water
+storage in a fictional coastal district. In a randomized message trial,
+treated households stored 6.4 percentage points more water than controls
+(95% CI 2.1 to 10.7). The result did not demonstrate that messages reduced
+storm damage. We use the term storage for water kept before a forecasted
+storm, not for long-term household reserves.
+
+1 Introduction
+Household preparation can reduce immediate disruption when residents receive
+credible forecasts [1]. Communication studies also distinguish warning
+visibility from warning comprehension [2]. We examined both mechanisms in
+Harbor Vale, a fictional district with frequent seasonal storms.
+
+2 Methods
+2.1 Design and participants
+From 18 neighborhood blocks, we enrolled 240 households during the 2025
+rain season. Blocks were assigned in a 1:1 ratio to receive either a concise
+warning message or a neutral forecast bulletin. Assignment used a public
+random-number list; Figure 1 was a fieldwork checklist, not an outcome.
+
+The concise message named a storage action, while the neutral bulletin named
+only expected rainfall. Our implementation followed the pre-specified
+measurement sequence in [1, 2]. The instrument included three numbered
+questions, but Question 2 was not itself a citation or a causal endpoint.
+
+2.2 Outcome and analysis
+The primary outcome was whether a household had stored at least 20 liters of
+water by the following morning. Let Yi equal one for qualifying storage and
+zero otherwise. We estimated the adjusted difference
+
+Delta = mean(Yi | message) - mean(Yi | neutral).                         (1)
+
+The model included block fixed effects and a baseline storage indicator.
+Standard errors were clustered by block. Table 1 reports analyzed counts and
+observed storage; Table 2 reports a robustness calculation using a 10-liter
+threshold. The threshold labels are measurement controls, not references.
+
+3 Results
+Of 240 enrolled households, 232 completed the following-morning check: 118
+in the message group and 114 in the neutral group. Storage was observed for
+72 message households and 58 neutral households. The adjusted difference was
+6.4 percentage points (95% CI 2.1 to 10.7; p = 0.004).
+
+The warning-comprehension mechanism is consistent with the descriptive
+pattern described by Hale and Orr [1]. However, the same reference [1]
+does not establish that comprehension caused storage in Harbor Vale. The
+message also had no measured effect on reported roof repairs at two weeks:
+3 of 118 message households and 4 of 114 neutral households reported a
+repair (risk difference -0.9 percentage points, 95% CI -5.8 to 4.0).
+
+Table 1. Primary storage outcome by assigned bulletin
+Group                    Enrolled    Checked    Stored >=20 L    Percent
+Concise warning message       120        118              72       61.0
+Neutral forecast bulletin     120        114              58       50.9
+Total                         240        232             130       56.0
+
+Table 2. Robustness outcome: stored >=10 L by assigned bulletin
+Group                    Checked    Stored >=10 L    Percent
+Concise warning message       118              89       75.4
+Neutral forecast bulletin     114              77       67.5
+Difference                      -              -        7.9
+
+4 Limitations
+The district, messages, participants, and references are fictional. The
+sample contained only 18 blocks, so clustered uncertainty is substantial.
+Observed storage was measured one morning after assignment and may not
+represent use during a storm. We did not measure property damage directly,
+and the null roof-repair comparison was imprecise. The trial therefore does
+not show that warning messages prevent damage or generalize beyond the
+fictional district.
+
+References
+[1] Hale, Jun, and Miri Orr. 2023. "Forecast Comprehension and Domestic
+    Preparation." Journal of Imagined Weather Studies 12 (3): 41-58.
+[2] Sato, Lian. 2024. "Visible Warnings, Unequal Responses." Proceedings of
+    the Fictional Coastal Methods Meeting, 88-96.

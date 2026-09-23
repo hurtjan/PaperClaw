@@ -1,0 +1,23 @@
+Storm Warnings and Household Water Storage
+Elena Voss, Priya Nadir, and Tomas Reeve
+2026
+
+Abstract
+We test concise storm-warning messages in 240 fictional coastal households. The checked sample contained 232 households, and storage of at least 20 liters was 61.0 percent in the message group and 50.9 percent in the neutral-bulletin group. The study did not measure storm damage.
+
+1 Introduction
+Preparation can reduce immediate disruption when households receive credible forecasts [1, 2]. We distinguish warning visibility from warning comprehension.
+
+2 Methods
+Eighteen neighborhood blocks were assigned in a 1:1 ratio to a concise warning or a neutral forecast bulletin. The primary outcome was storage of at least 20 liters by the following morning. Standard errors were clustered by block.
+
+3 Results
+Of 240 enrolled households, 118 of 120 message households and 114 of 120 neutral-bulletin households completed the check. Storage was observed for 72 of 118 message households and 58 of 114 neutral-bulletin households. The adjusted difference was 6.4 percentage points (95% CI 2.1 to 10.7), consistent with the preparation mechanism described in [3]. A margin note also cites an unavailable emergency-management review [9].
+
+4 Limitations
+Only 18 blocks were studied, storage was measured one morning after assignment, and property damage was not measured. The trial therefore does not show that messages prevent damage or generalize beyond the fictional district.
+
+References
+[1] Hale, Jun, and Miri Orr. 2023. Forecast Comprehension and Domestic Preparation. Journal of Imagined Weather Studies 12 (3): 41-58.
+[2] Sato, Lian. 2024. Visible Warnings, Unequal Responses. Proceedings of the Fictional Coastal Methods Meeting, 88-96.
+[3] Ibarra, Noa. 2022. Short Prompts and Household Preparation. Synthetic Risk Communication 6 (1): 10-26.

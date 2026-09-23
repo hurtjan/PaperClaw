@@ -1,0 +1,67 @@
+Weekday Fare Credits and Late-Shift Transit Use
+Elian Voss and Maren Ilyas
+2026
+
+Abstract
+We examine whether a municipal weekday fare-credit pilot coincided with
+late-shift transit use among food-service workers in the fictional city of
+Harborstead. Drawing on operator tap records and a voluntary worker survey,
+we compare eligible and ineligible routes before and after the credit began.
+Eligible routes recorded a 6.4 percent increase in boardings after 22:00.
+Because route assignment and survey participation were not randomized, the
+study is observational and does not establish that the credit caused the
+increase.
+
+1 Introduction
+Workers finishing late shifts often face a limited set of travel options.
+Prior studies link fare changes to ridership timing (Dalen 2022) and describe
+how irregular schedules shape travel reliability (Perev 2024). We ask whether
+a small weekday fare credit coincided with later transit use in Harborstead.
+The program was designed for a narrow weekday window rather than a general
+fare reduction. This distinction matters for interpreting changes in evening
+boarding patterns.
+
+2 Methods
+Harborstead Transit offered a two-unit fare credit on eligible routes from
+22:00 to 01:00, Monday through Thursday, beginning 1 March 2025. We assembled
+weekly tap counts for eight eligible routes and six ineligible routes from
+September 2024 through August 2025. We also fielded a voluntary survey of
+late-shift food-service workers in July 2025.
+
+Our primary comparison is a difference-in-differences estimate contrasting
+eligible with ineligible routes before and after the program start. The
+eligible and ineligible route groups differ in terminal location, so the
+design does not equate their passenger populations. We report the change as
+a descriptive association, following the caution about schedule-sensitive
+ridership in Perev (2024). The phrase difference-in-differences denotes the
+standard two-group, two-period comparison; it is not a claim that the credit
+altered every rider's decision.
+
+3 Results
+Mean late-shift boardings on eligible routes rose from 1,248 per week before
+the program to 1,328 per week after it began. Over the same periods,
+ineligible routes rose from 1,176 to 1,176 boardings per week. The resulting
+difference-in-differences estimate was 80 boardings per week, equivalent to
+a 6.4 percent increase relative to the eligible-route pre-period mean.
+
+Survey respondents commonly described the credit as useful for combining a
+late bus trip with a short walk. This reported mechanism is consistent with
+Dalen (2022), but the survey did not measure actual credit redemption. A
+ﬁrm conclusion about individual response is therefore unwarranted. The
+observed increase may also reflect seasonal service changes or different
+employment patterns across route groups.
+
+4 Discussion
+The Harborstead pilot coincided with a modest rise in late-shift boardings on
+eligible routes. The estimate is useful for planning, but it should not be
+read as causal evidence. Nonrandom route eligibility, changing service
+conditions, and voluntary survey participation limit the inference. Future
+work could randomize outreach or observe credit redemption while preserving
+the operational distinction between eligible and ineligible routes.
+
+References
+Dalen, Noor. (2022). Fare timing and evening ridership in small transit
+systems. Journal of Imagined Urban Economics, 11(2), 44-61.
+
+Perev, Tomas. (2024). Shift schedules and the reliability of night buses.
+Fictional Transport Review, 7(1), 15-29.

@@ -1,0 +1,36 @@
+Queue Prompts Reduce Registration Abandonment
+Nadia Bell and Omar Reyes
+2023
+
+Abstract
+We tested whether a short progress prompt changes completion in an online
+conference registration form. Prompted visitors completed more registrations.
+
+1 Introduction
+Registration forms are frequently abandoned after fee disclosure. Chen [1]
+reports that visible progress cues can reduce uncertainty in service forms.
+
+2 Study
+We randomly assigned 120 volunteer visitors to a standard form or a form
+showing "Step 2 of 3" above the payment panel. Completion was measured when
+a submitted confirmation page loaded.
+
+Table 1. Registration completion
+Condition | Visitors | Completion rate
+Standard | 60 | 38.3%
+Prompted | 60 | 55.0%
+
+3 Results
+The prompted condition exceeded the standard condition by 16.7 percentage
+points (33 of 60 versus 23 of 60 completed). This direction is consistent
+with Chen [1], although our sample was a single event audience.
+
+4 Limitations
+The study measured one registration flow and volunteer visitors. It cannot
+separate the prompt from the changed visual prominence of the payment panel.
+
+References
+[1] Lian Chen. 2021. "Progress Cues in Service Forms." Proceedings of the
+Human-Centered Systems Conference, 112-119.
+[2] Priya Das. 2020. "Fee Disclosure and Form Exit." Interaction Reports 4
+(1): 9-18.

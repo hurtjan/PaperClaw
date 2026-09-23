@@ -1,0 +1,33 @@
+Rivergate Tool-Lending Trial
+Mira Ewen
+
+This working paper reports a six-week trial of a shared tool-lending
+locker at the fictional Rivergate market. It asks whether a weekday
+locker changed the number of recorded household loans.
+
+The paper has no printed abstract heading. The author does not state a
+publication year.
+
+Introduction
+A related account of volunteer tool libraries describes lending rules
+that support return reminders (Wren 2024). Rivergate used a different
+locker and did not test those rules.
+
+Methods
+The market association opened one locker on Mondays through Fridays.
+Staff counted completed loans from 1 to 12 May and compared the count
+with the 12 preceding market days without the locker. No households
+were assigned to conditions, and the register contains no borrower IDs.
+
+Results
+The register lists 48 completed loans during the locker period and 31
+during the preceding market days. The difference is 17 recorded loans.
+A missing return slip can make a completed loan absent from the count.
+
+Caveat
+The two periods differed in weather and market attendance. The simple
+comparison cannot show that the locker caused the difference.
+
+References
+Wren, Ivo. 2024. Return reminders in volunteer tool libraries.
+Journal of Imagined Civic Services 4 (1): 12-19.

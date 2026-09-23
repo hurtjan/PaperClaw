@@ -1,0 +1,23 @@
+Weeknight Fare Credits and Late-Shift Travel
+Elian Voss and Maren Ilyas
+2026
+
+Abstract
+We examine whether a weekday fare-credit pilot coincided with late-shift bus use in the fictional city of Harborstead. Eligible routes recorded 80 more late-shift boardings per week after the pilot, relative to the change on comparison routes. Nonrandom route eligibility prevents a causal interpretation.
+
+1 Introduction
+Fare timing can shape when riders travel (Dalen 2022; Perev 2024). We study a narrow weekday credit rather than a general fare reduction.
+
+2 Methods
+Harborstead Transit offered a two-unit credit from 22:00 to 01:00, Monday through Thursday, beginning 1 March 2025. We compared weekly late-shift boardings on eight eligible routes with six ineligible routes from September 2024 through August 2025. Route assignment was not randomized.
+
+3 Results
+Eligible routes rose from 1,248 to 1,328 boardings per week, while comparison routes remained at 1,176. The difference-in-differences estimate was 80 boardings per week, or 6.4 percent of the eligible-route pre-period mean. This descriptive comparison follows the schedule-sensitive ridership caution in Perev (2024).
+
+4 Limitations
+Changing service conditions, nonrandom route eligibility, and voluntary rider feedback may explain part of the observed difference. The study did not observe individual credit redemption.
+
+References
+Dalen, Noor. 2022. Fare timing and evening ridership in small transit systems. Journal of Imagined Urban Economics 11 (2): 44-61.
+Perev, Tomas. 2024. Shift schedules and the reliability of night buses. Fictional Transport Review 7 (1): 15-29.
+Ulmer, Kai. 2021. Weekend service changes in small cities. Invented Mobility Journal 3 (4): 1-18.

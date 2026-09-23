@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from .diagnostics import reject
+from .markup import strip_markers
+from .patch import addressed_units
+
+
+def _object(content: str) -> dict[str, Any]:
+    try:
+        value = json.loads(content)
+    except (TypeError, json.JSONDecodeError):
+        reject(
+            "invalid_json_response",
+            "The summary response must be one complete JSON object.",
+        )
+    if not isinstance(value, dict):
+        reject(
+            "invalid_json_response",
+            "The summary response must be one complete JSON object.",
+        )
+    return value
+
+
+def _unit_number(unit: Any) -> int | None:
+    if not isinstance(unit, str) or not re.fullmatch(r"L[1-9][0-9]*", unit):
+        return None
+    return int(unit[1:])
+
+
+def _evidence(
+    value: Any,
+    *,
+    visible_lines: list[str],
+    allowed_lines: set[int],
+) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value:
+        reject(
+            "missing_summary_evidence",
+            "Every summary must cite at least one exact source evidence block.",
+        )
+    result: list[dict[str, Any]] = []
+    for block in value:
+        if not isinstance(block, dict) or set(block) != {"source_units", "quote"}:
+            reject(
+                "invalid_summary_evidence",
+                "Each evidence block must contain exactly source_units and quote.",
+            )
+        raw_units = block["source_units"]
+        if not isinstance(raw_units, list) or not raw_units:
+            reject(
+                "invalid_source_units",
+                "Evidence source_units must be a non-empty list.",
+            )
+        numbers = [_unit_number(unit) for unit in raw_units]
+        if any(number is None for number in numbers):
+            reject(
+                "invalid_source_units",
+                "Evidence source_units must contain L-number anchors.",
+            )
+        line_numbers = [number for number in numbers if number is not None]
+        if line_numbers != list(range(line_numbers[0], line_numbers[-1] + 1)):
+            reject(
+                "noncontiguous_source_units",
+                "Evidence source_units must be unique and contiguous.",
+                units=tuple(str(unit) for unit in raw_units),
+            )
+        if any(number not in allowed_lines for number in line_numbers):
+            reject(
+                "source_evidence_outside_task_scope",
+                "Summary evidence uses source units outside this task's ranges.",
+                units=tuple(str(unit) for unit in raw_units),
+            )
+        source_text = "\n".join(visible_lines[number - 1] for number in line_numbers)
+        quote = block["quote"]
+        if not isinstance(quote, str) or not quote or source_text.count(quote) != 1:
+            reject(
+                "source_evidence_mismatch",
+                "Evidence quote must be one exact, unambiguous substring of its source units.",
+                units=tuple(str(unit) for unit in raw_units),
+                source_text=source_text,
+                received=quote if isinstance(quote, str) else None,
+            )
+        result.append({"source_units": list(raw_units), "quote": quote})
+    return result
+
+
+def _summary_record(
+    value: Any,
+    *,
+    visible_lines: list[str],
+    allowed_lines: set[int],
+    expected_section_id: str | None,
+) -> dict[str, Any]:
+    expected_keys = {"summary", "evidence", "limitations"}
+    if expected_section_id is not None:
+        expected_keys.add("section_id")
+    if not isinstance(value, dict) or set(value) != expected_keys:
+        reject(
+            "invalid_summary_record",
+            "A summary record has missing or unsupported fields.",
+        )
+    if expected_section_id is not None and value["section_id"] != expected_section_id:
+        reject(
+            "summary_section_mismatch",
+            "The section_id must match the assigned server section.",
+            expected=expected_section_id,
+            received=(
+                value["section_id"] if isinstance(value["section_id"], str) else None
+            ),
+        )
+    summary = value["summary"]
+    if not isinstance(summary, str) or not summary.strip():
+        reject(
+            "invalid_summary_text",
+            "summary must be a non-empty source-grounded string.",
+        )
+    limitations = value["limitations"]
+    if not isinstance(limitations, list) or any(
+        not isinstance(item, str) or not item.strip() for item in limitations
+    ):
+        reject(
+            "invalid_summary_limitations",
+            "limitations must be a list of non-empty strings; use [] only when none are supported by the source.",
+        )
+    result = {
+        "summary": summary.strip(),
+        "evidence": _evidence(
+            value["evidence"],
+            visible_lines=visible_lines,
+            allowed_lines=allowed_lines,
+        ),
+        "limitations": [item.strip() for item in limitations],
+    }
+    if expected_section_id is not None:
+        result["section_id"] = expected_section_id
+    return result
+
+
+def accept_summaries(
+    addressed_citations: str,
+    assignment_kind: str,
+    assigned_sections: list[dict[str, Any]],
+    allowed_ranges: list[dict[str, int]],
+    content: str,
+    revision_id: str,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Validate one paper or bounded section-summary task."""
+    payload = _object(content)
+    visible_lines = [
+        strip_markers(line)
+        for line in addressed_units(addressed_citations)
+    ]
+    allowed_lines = {
+        line
+        for item in allowed_ranges
+        for line in range(item["start"], item["end"] + 1)
+    }
+    if assignment_kind == "paper":
+        if set(payload) != {"paper"}:
+            reject(
+                "invalid_summary_payload",
+                "The paper-summary task must return exactly one paper object.",
+            )
+        paper = _summary_record(
+            payload["paper"],
+            visible_lines=visible_lines,
+            allowed_lines=allowed_lines,
+            expected_section_id=None,
+        )
+        return (
+            {
+                "document": {
+                    "revision_id": revision_id,
+                    "stage": "summaries",
+                    "status": "complete",
+                },
+                "paper": paper,
+                "sections": [],
+            },
+            {"paper_summaries": 1, "section_summaries": 0},
+        )
+
+    if assignment_kind != "sections":
+        reject("invalid_summary_assignment", "Unknown summary assignment kind.")
+    if set(payload) != {"sections"} or not isinstance(payload["sections"], list):
+        reject(
+            "invalid_summary_payload",
+            "The section-summary task must return exactly one sections array.",
+        )
+    expected_ids = [section["section_id"] for section in assigned_sections]
+    submitted_by_id: dict[str, Any] = {}
+    for item in payload["sections"]:
+        if not isinstance(item, dict) or not isinstance(item.get("section_id"), str):
+            reject(
+                "invalid_summary_record",
+                "Every section summary must include its assigned section_id.",
+            )
+        if item["section_id"] in submitted_by_id:
+            reject(
+                "summary_section_coverage_mismatch",
+                "Return exactly one summary for each assigned section_id.",
+            )
+        submitted_by_id[item["section_id"]] = item
+    if set(submitted_by_id) != set(expected_ids):
+        reject(
+            "summary_section_coverage_mismatch",
+            "Return exactly one summary for each assigned section_id and no others.",
+            expected=" ".join(expected_ids),
+            received=" ".join(submitted_by_id),
+        )
+
+    records = [
+        _summary_record(
+            submitted_by_id[section_id],
+            visible_lines=visible_lines,
+            allowed_lines=allowed_lines,
+            expected_section_id=section_id,
+        )
+        for section_id in expected_ids
+    ]
+    return (
+        {
+            "document": {
+                "revision_id": revision_id,
+                "stage": "summaries",
+                "status": "complete",
+            },
+            "paper": None,
+            "sections": records,
+        },
+        {"paper_summaries": 0, "section_summaries": len(records)},
+    )

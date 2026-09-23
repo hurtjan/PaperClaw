@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "paperclaw-coordinator": {
+      "command": "uv",
+      "args": ["run", "paperclaw-coordinator"]
+    },
+    "paperclaw-task": {
+      "command": "uv",
+      "args": ["run", "paperclaw-task"]
+    }
+  }
+}

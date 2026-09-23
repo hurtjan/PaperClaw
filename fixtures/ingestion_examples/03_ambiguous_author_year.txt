@@ -1,0 +1,23 @@
+Peer Notes and Reading-Group Attendance
+Lena Moss
+2025
+
+Abstract
+This fictional observational study describes weekly reading-group attendance among 64 enrolled students. Attendance rose after peer-note reminders began, but the study has no comparison group.
+
+1 Introduction
+Prior work distinguishes reminders from accountability mechanisms (Lewis 2020). We examine a local reading group that introduced a shared peer-note board.
+
+2 Methods
+The group recorded attendance for eight weeks before and eight weeks after the board began. Sixty-four students were enrolled, but attendance sheets did not record whether a student read the notes.
+
+3 Results
+Mean weekly attendance rose from 31 to 38 students. This pattern resembles the reminder discussion in Nguyen (2022), but the printed citation does not identify which Nguyen work is intended.
+
+4 Limitations
+The before-after count cannot establish that peer notes caused the increase. Exam schedules, changing membership, and incomplete attendance sheets are alternative explanations.
+
+References
+Lewis, Priya. 2020. Reminders and voluntary study groups. Imaginary Education Review 4 (2): 11-24.
+Nguyen, An. 2022. Notes as social signals. Fictional Learning Science 8 (1): 1-14.
+Nguyen, An. 2022. Shared notes and group routines. Made-Up Pedagogy Quarterly 2 (3): 40-55.

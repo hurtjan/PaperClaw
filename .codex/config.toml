@@ -1,0 +1,16 @@
+[mcp_servers.paperclaw-task]
+command = "uv"
+args = ["run", "paperclaw-task"]
+cwd = "/Users/jhurt/Documents/claw_testing/PaperClaw-mcp"
+enabled_tools = ["get_task", "read_task_lines", "submit_task", "renew_task_lease"]
+
+[mcp_servers.paperclaw-task.env]
+UV_CACHE_DIR = "/tmp/paperclaw-uv-cache"
+
+[mcp_servers.paperclaw-coordinator]
+command = "uv"
+args = ["run", "paperclaw-coordinator"]
+cwd = "/Users/jhurt/Documents/claw_testing/PaperClaw-mcp"
+
+[mcp_servers.paperclaw-coordinator.env]
+UV_CACHE_DIR = "/tmp/paperclaw-uv-cache"

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "paperclaw-mcp"
+version = "0.1.0"
+description = "Local, canonical citation-ingest MCP services"
+requires-python = ">=3.11"
+dependencies = [
+  "docling>=2,<3",
+  "duckdb>=1.1,<2",
+  "mcp>=1.0,<2",
+]
+
+[dependency-groups]
+dev = [
+    "pymupdf>=1.24,<2",
+    "pytest>=8,<9",
+]
+
+[project.scripts]
+paperclaw-coordinator = "paperclaw_mcp.server:run_coordinator"
+paperclaw-task = "paperclaw_mcp.server:run_task"
+paperclaw-query = "paperclaw_mcp.server:run_query"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/paperclaw_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/paperclaw_mcp/prompts" = "paperclaw_mcp/prompts"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

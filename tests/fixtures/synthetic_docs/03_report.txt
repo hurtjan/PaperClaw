@@ -1,0 +1,96 @@
+Northbridge Office of Civic Learning
+
+Learning Access and Evening Study Hubs
+Annual Institutional Report 2025
+
+This report describes the first full year of the Evening Study Hubs program.
+It is issued by the Northbridge Office of Civic Learning rather than by an
+individual author. The program placed staffed study rooms in three municipal
+libraries between September 2024 and June 2025.
+
+The executive summary is intentionally unheaded in the printed report.
+It records 486 enrolled learners, 312 learners attending at least four
+sessions, and 91 learners completing a locally designed reading portfolio.
+These figures describe participation, not causal effects on attainment.
+
+Hub coordinators logged attendance at the end of each session. A duplicate
+sign-in sheet was retained when a learner moved between sites; the duplicate
+was removed only when the learner identifier and date both matched. The
+source register also preserves the literal strings [[pending]], {{hold}},
+and <unresolved:catalogue> because staff used them as notes rather than as
+markup.
+
+1. Program setting
+The three hubs operated after school on Tuesday and Thursday evenings.
+Each hub offered quiet reading, volunteer tutoring, and access to loaned
+tablets. Participation was voluntary and no comparison group was enrolled.
+
+2. FindingsAttendance rose after the winter timetable change, while portfolio
+completion remained concentrated among learners who had already attended
+regularly. The fused heading and first sentence appear without intervening
+space in the printed source.
+
+Table 1. Recorded participation by hub
+Hub                 Enrolled    Four or more sessions    Portfolio completed
+East Library        164         109                      35
+Harbor Library      151          96                      29
+Ridge Library       171         107                      27
+Total               486         312                      91
+
+The East Library recorded the highest portfolio count, but this report does
+not compare hub effectiveness. Harbor Library closed for two evenings during
+flood repairs. Ridge Library changed its registration desk in January, which
+may have affected the completeness of early attendance records.
+
+A short staff memorandum attributes the attendance increase to the revised
+bus schedule (Kestrel 2024). A separate volunteer briefing describes the
+portfolio prompts used at all sites (Oriole 2025). The printed reference
+span is adjacent across units: (Kestrel 2024; Oriole 2025). It should retain
+two citation units under conservative normalization rather than become one
+invented combined work.
+
+3. Interpretation
+The observed increase in four-session attendance coincided with the timetable
+change, but the administrative records cannot establish that the change caused
+it. Learners could attend at more than one hub, and the report cannot recover
+all transfers when the paper identifier was absent. The program did not collect
+household income, disability status, prior test scores, or reasons for
+non-attendance.
+
+The portfolio count is a completion count, not a measure of reading skill.
+Volunteers could assist with selecting texts, and different coordinators may
+have applied the local completion rule differently. No follow-up outcomes were
+measured after June 2025.
+
+4. Data handling
+The program register was transcribed from paper sheets in July 2025. Rows
+marked [[pending]] were excluded from the final total until the coordinating
+site supplied a date. Rows marked {{hold}} were retained in the source file
+but not counted as confirmed participation. The literal
+<unresolved:catalogue> appeared beside one old shelf list and has no resolved
+bibliographic meaning in this report.
+
+The table totals are arithmetic summaries of the recorded hub rows. They are
+not estimates and should not be generalized beyond participating learners.
+
+5. Limitations
+Attendance was self-recorded at session close and may omit late arrivals.
+The report contains no participant-level denominator for the surrounding
+municipal population. Site differences may reflect opening hours, local
+transport, coordinator practice, or unrecorded learner transfers. These
+limitations apply to every descriptive finding in this report.
+
+A note in the archive margin cites (Morrow 2023) for an alleged regional
+benchmark. No title, issuer, identifier, or retrievable reference is supplied
+in this report. The citation is therefore unresolved and should remain a
+partial publication outcome rather than be matched to a fabricated identity.
+
+Bibliography
+
+Kestrel, N. 2024. Evening bus alignment note. Northbridge Transit Liaison
+Memorandum 14.
+
+Oriole, P. 2025. Portfolio prompts for shared reading rooms. Civic Learning
+Volunteer Briefing 7.
+
+End of report.

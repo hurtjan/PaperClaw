@@ -1,0 +1,188 @@
+{
+  "schema_version": "draft-1",
+  "execution_scope": {
+    "service_simulation": "expected",
+    "live_restricted_worker_dispatch": "not_proven"
+  },
+  "document": {
+    "title": "Storm Warnings and Household Water Storage",
+    "authors": [
+      "Elena Voss",
+      "Priya Nadir",
+      "Tomas Reeve"
+    ],
+    "year": 2026,
+    "sections": [
+      {
+        "name": "Abstract",
+        "line": 5
+      },
+      {
+        "name": "Introduction",
+        "line": 8
+      },
+      {
+        "name": "Methods",
+        "line": 11
+      },
+      {
+        "name": "Results",
+        "line": 14
+      },
+      {
+        "name": "Limitations",
+        "line": 17
+      },
+      {
+        "name": "References",
+        "line": 20
+      }
+    ]
+  },
+  "bibliography": {
+    "style": "numeric",
+    "entries": [
+      {
+        "reference_key": "label_1",
+        "source_line": 21,
+        "cited": true
+      },
+      {
+        "reference_key": "label_2",
+        "source_line": 22,
+        "cited": true
+      },
+      {
+        "reference_key": "label_3",
+        "source_line": 23,
+        "cited": true
+      }
+    ]
+  },
+  "citations": {
+    "occurrence_count": 3,
+    "resolved_count": 2,
+    "unresolved_count": 1,
+    "occurrences": [
+      {
+        "source_line": 9,
+        "visible_text": "[1, 2]",
+        "reference_keys": [
+          "label_1",
+          "label_2"
+        ],
+        "resolution": "resolved",
+        "source_sentence": "Preparation can reduce immediate disruption when households receive credible forecasts [1, 2].",
+        "context": {
+          "previous": {
+            "line": 6,
+            "text": "The study did not measure storm damage."
+          },
+          "current": {
+            "line": 9,
+            "text": "Preparation can reduce immediate disruption when households receive credible forecasts [1, 2]."
+          },
+          "next": {
+            "line": 9,
+            "text": "We distinguish warning visibility from warning comprehension."
+          }
+        }
+      },
+      {
+        "source_line": 15,
+        "visible_text": "[3]",
+        "reference_keys": [
+          "label_3"
+        ],
+        "resolution": "resolved",
+        "source_sentence": "The adjusted difference was 6.4 percentage points (95% CI 2.1 to 10.7), consistent with the preparation mechanism described in [3].",
+        "context": {
+          "previous": {
+            "line": 15,
+            "text": "Storage was observed for 72 of 118 message households and 58 of 114 neutral-bulletin households."
+          },
+          "current": {
+            "line": 15,
+            "text": "The adjusted difference was 6.4 percentage points (95% CI 2.1 to 10.7), consistent with the preparation mechanism described in [3]."
+          },
+          "next": {
+            "line": 15,
+            "text": "A margin note also cites an unavailable emergency-management review [9]."
+          }
+        }
+      },
+      {
+        "source_line": 15,
+        "visible_text": "[9]",
+        "reference_keys": [],
+        "resolution": "unresolved_missing_reference",
+        "source_sentence": "A margin note also cites an unavailable emergency-management review [9].",
+        "context": {
+          "previous": {
+            "line": 15,
+            "text": "The adjusted difference was 6.4 percentage points (95% CI 2.1 to 10.7), consistent with the preparation mechanism described in [3]."
+          },
+          "current": {
+            "line": 15,
+            "text": "A margin note also cites an unavailable emergency-management review [9]."
+          },
+          "next": {
+            "line": 18,
+            "text": "Only 18 blocks were studied, storage was measured one morning after assignment, and property damage was not measured."
+          }
+        }
+      }
+    ]
+  },
+  "summaries": {
+    "whole_paper": {
+      "summary": "In 240 enrolled households across 18 assigned blocks, 232 completed the morning check; storage was observed for 72 of 118 message households and 58 of 114 neutral-bulletin households, with an adjusted 6.4 percentage-point difference (95% CI 2.1 to 10.7). The study did not measure property damage and cannot show prevention of damage or generalization beyond the fictional district.",
+      "evidence": [
+        {
+          "line": 12,
+          "text": "Eighteen neighborhood blocks were assigned in a 1:1 ratio to a concise warning or a neutral forecast bulletin."
+        },
+        {
+          "line": 15,
+          "text": "Storage was observed for 72 of 118 message households and 58 of 114 neutral-bulletin households."
+        },
+        {
+          "line": 18,
+          "text": "The trial therefore does not show that messages prevent damage or generalize beyond the fictional district."
+        }
+      ]
+    },
+    "sections": [
+      {
+        "section": "Methods",
+        "summary": "The primary outcome was storage of at least 20 liters the following morning, with standard errors clustered by block.",
+        "evidence": [
+          {
+            "line": 12,
+            "text": "The primary outcome was storage of at least 20 liters by the following morning."
+          }
+        ]
+      },
+      {
+        "section": "Results",
+        "summary": "The adjusted difference was 6.4 percentage points with a 95% CI from 2.1 to 10.7.",
+        "evidence": [
+          {
+            "line": 15,
+            "text": "The adjusted difference was 6.4 percentage points (95% CI 2.1 to 10.7), consistent with the preparation mechanism described in [3]."
+          }
+        ]
+      },
+      {
+        "section": "Limitations",
+        "summary": "Storage was measured only one morning after assignment and property damage was not measured.",
+        "evidence": [
+          {
+            "line": 18,
+            "text": "Only 18 blocks were studied, storage was measured one morning after assignment, and property damage was not measured."
+          }
+        ]
+      }
+    ]
+  }
+}
