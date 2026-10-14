@@ -1,6 +1,7 @@
 """Read-only query facade for a published PaperClaw corpus database."""
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -27,6 +28,20 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return _plain(value)
+
+
+def compact(value: Any) -> str:
+    """Serialize a tool result as one compact JSON text."""
+    return json.dumps(_plain(value), separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 class QueryService:
@@ -71,7 +86,17 @@ class QueryService:
                         for name, data_type, nullable, _ in columns
                     ],
                 })
-            return {"tables": result}
+            views = []
+            for (view_name,) in con.execute(
+                """SELECT table_name FROM information_schema.tables
+                   WHERE table_schema = current_schema() AND table_type = 'VIEW' ORDER BY table_name"""
+            ).fetchall():
+                columns = con.execute(
+                    """SELECT column_name, data_type FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position""",
+                    [view_name]).fetchall()
+                views.append({"name": view_name, "columns": [{"name": n, "type": t} for n, t in columns]})
+            return {"tables": result, "views": views}
         finally:
             con.close()
 
@@ -91,29 +116,60 @@ class QueryService:
                 raise ValueError("only result-producing SELECT queries are allowed")
             cursor = con.execute(query)
             columns = [description[0] for description in cursor.description or ()]
+            is_json = [str(description[1]).upper() == "JSON" for description in cursor.description or ()]
             fetched = cursor.fetchmany(max_rows + 1)
             truncated = len(fetched) > max_rows
             rows = [
-                {name: _plain(value) for name, value in zip(columns, row, strict=True)}
+                {name: _json_value(value) if flag else _plain(value)
+                 for name, value, flag in zip(columns, row, is_json, strict=True)}
                 for row in fetched[:max_rows]
             ]
             return {
                 "columns": columns,
                 "rows": rows,
                 "truncated": truncated,
-                "max_rows": max_rows,
             }
         finally:
             con.close()
 
-    def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
-        return self.store.search_publications(query, limit=limit)
+    def search(self, query: str | list[str], limit: int = 20) -> dict[str, Any]:
+        return self.store.search_columnar(query, limit=limit)
 
     def publication(self, publication_id: str) -> dict[str, Any] | None:
-        return self.store.publication(publication_id)
+        item = self.store.publication(publication_id)
+        if item is not None and (external := self._external(publication_id)):
+            item["external"] = external
+        if item is not None and (cites := self.store.s2_cites(publication_id)):
+            item["s2_cites"] = cites
+        return item
+
+    def _external(self, publication_id: str) -> dict[str, Any] | None:
+        """Stored S2 rows only (read-only); nothing here can reach the network."""
+        return self.store.s2_external(publication_id)
 
     def citations(self, publication_id: str) -> list[dict[str, Any]]:
         return self.store.citations_for(publication_id)
+
+    def references(self, publication_id: str) -> list[dict[str, Any]]:
+        return self.store.references_for(publication_id)
+
+    def cited_by(
+        self, publication_id: str, limit: int = 200, include_contexts: bool = False,
+        include_s2: bool = True, offset: int = 0,
+    ) -> dict[str, Any]:
+        result = self.store.cited_by(publication_id, limit=limit, include_contexts=include_contexts,
+                                     include_s2=include_s2, offset=offset)
+        if external := self._external(publication_id):
+            result["external"] = external
+        return result
+
+    def rank(self, seeds: list[str] | None = None, limit: int = 50, reverse: bool = False,
+             include_s2: bool = True, exclude_seeds: bool = True, states: list[str] | None = None) -> dict[str, Any]:
+        return self.store.rank(seeds=seeds, limit=limit, reverse=reverse, include_s2=include_s2,
+                               exclude_seeds=exclude_seeds, states=states)
+
+    def related(self, seeds: list[str], method: str = "cocited", limit: int = 50, include_s2: bool = True) -> dict[str, Any]:
+        return self.store.related(seeds, method=method, limit=limit, include_s2=include_s2)
 
     def summaries(self, publication_id: str) -> dict[str, Any]:
         return self.store.summaries_for(publication_id)

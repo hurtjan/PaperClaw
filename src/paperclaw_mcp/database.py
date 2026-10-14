@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import threading
 from pathlib import Path
 
 import duckdb
 
-_SCHEMA = """
+_SCHEMA_BASE = """
 CREATE TABLE IF NOT EXISTS sources (
     source_id VARCHAR PRIMARY KEY,
     sha256 VARCHAR UNIQUE NOT NULL,
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     last_error_key VARCHAR,
     same_error_count INTEGER NOT NULL DEFAULT 0,
     warning_count INTEGER NOT NULL DEFAULT 0,
+    issues JSON,
     input_artifact VARCHAR,
     output_artifact VARCHAR,
     input_sha256 VARCHAR,
@@ -58,6 +60,54 @@ CREATE TABLE IF NOT EXISTS task_submissions (
     diagnostics JSON NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
 );
+"""
+
+_MATCHING_DDL = """
+CREATE TABLE IF NOT EXISTS match_candidates (
+    revision_id VARCHAR NOT NULL,
+    direction VARCHAR NOT NULL,
+    item_id VARCHAR NOT NULL,
+    target_id VARCHAR NOT NULL,
+    score DOUBLE NOT NULL,
+    signals JSON NOT NULL,
+    target JSON,
+    rank INTEGER NOT NULL,
+    PRIMARY KEY (revision_id, direction, item_id, target_id)
+);
+CREATE TABLE IF NOT EXISTS match_decisions (
+    revision_id VARCHAR NOT NULL,
+    direction VARCHAR NOT NULL,
+    item_id VARCHAR NOT NULL,
+    decision VARCHAR NOT NULL CHECK (decision IN ('match', 'none')),
+    target_id VARCHAR,
+    origin VARCHAR NOT NULL CHECK (origin IN ('auto', 'worker', 'degraded')),
+    confidence VARCHAR CHECK (confidence IN ('exact', 'probable')),
+    score DOUBLE,
+    signals JSON,
+    created_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+    UNIQUE (revision_id, direction, item_id)
+);
+CREATE TABLE IF NOT EXISTS match_assignments (
+    revision_id VARCHAR NOT NULL,
+    stage VARCHAR NOT NULL,
+    direction VARCHAR NOT NULL,
+    item_id VARCHAR NOT NULL,
+    handle VARCHAR NOT NULL,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY (revision_id, direction, item_id)
+);
+"""
+
+_FINALIZE_OUTCOMES_DDL = """
+CREATE TABLE IF NOT EXISTS finalize_outcomes (
+    revision_id VARCHAR PRIMARY KEY,
+    outcome VARCHAR NOT NULL,
+    detail JSON,
+    created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+);
+"""
+
+_INGEST_RUNS_DDL = """
 CREATE TABLE IF NOT EXISTS ingest_runs (
     run_id VARCHAR PRIMARY KEY,
     state VARCHAR NOT NULL DEFAULT 'runnable',
@@ -65,14 +115,21 @@ CREATE TABLE IF NOT EXISTS ingest_runs (
     scan_complete BOOLEAN NOT NULL DEFAULT false,
     blocked_reason VARCHAR,
     last_error VARCHAR,
+    isolation_waiver BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
     updated_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
     finished_at TIMESTAMP
 );
+"""
+
+_RUN_TASKS_DDL = """
 CREATE TABLE IF NOT EXISTS run_tasks (
     run_id VARCHAR NOT NULL REFERENCES ingest_runs(run_id),
     task_id VARCHAR PRIMARY KEY REFERENCES tasks(task_id)
 );
+"""
+
+_RUN_WORKERS_DDL = """
 CREATE TABLE IF NOT EXISTS run_workers (
     association_id VARCHAR PRIMARY KEY,
     run_id VARCHAR NOT NULL REFERENCES ingest_runs(run_id),
@@ -82,6 +139,93 @@ CREATE TABLE IF NOT EXISTS run_workers (
     created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
 );
 """
+
+_RUN_IMPORTS_DDL = """
+CREATE TABLE IF NOT EXISTS run_imports (
+    import_id VARCHAR PRIMARY KEY,
+    run_id VARCHAR NOT NULL,
+    source_name VARCHAR NOT NULL,
+    sha256 VARCHAR NOT NULL,
+    byte_count BIGINT NOT NULL,
+    mtime_ns BIGINT NOT NULL,
+    state VARCHAR NOT NULL DEFAULT 'queued',
+    error VARCHAR,
+    revision_id VARCHAR,
+    created_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+    updated_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+    claimed_by VARCHAR,
+    claimed_at TIMESTAMP
+);
+"""
+
+_SCHEMA = _SCHEMA_BASE + _MATCHING_DDL + _FINALIZE_OUTCOMES_DDL + _INGEST_RUNS_DDL + _RUN_TASKS_DDL + _RUN_WORKERS_DDL + _RUN_IMPORTS_DDL
+
+
+def _migrate_isolation_waiver(connection: duckdb.DuckDBPyConnection) -> None:
+    """Give ``ingest_runs.isolation_waiver`` its NOT NULL DEFAULT FALSE contract.
+
+    DuckDB cannot add a NOT NULL column to an existing table, and it refuses
+    ``ALTER COLUMN ... SET NOT NULL`` while ``run_tasks``/``run_workers`` hold
+    foreign keys to ``ingest_runs``. Databases that lack the column, or hold the
+    nullable variant, are therefore rebuilt atomically from the canonical DDL;
+    every legacy run keeps its rows and gets the waiver FALSE. A database that
+    already satisfies the contract is left untouched.
+    """
+    info = {
+        row[1]: row
+        for row in connection.execute("PRAGMA table_info('ingest_runs')").fetchall()
+    }
+    if "isolation_waiver" in info and info["isolation_waiver"][3]:
+        return
+    waiver = (
+        "COALESCE(isolation_waiver, FALSE)" if "isolation_waiver" in info else "FALSE"
+    )
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        connection.execute(
+            f"""CREATE TEMPORARY TABLE _legacy_runs AS
+                SELECT run_id, state, debug, scan_complete, blocked_reason,
+                       last_error, {waiver} AS isolation_waiver, created_at,
+                       updated_at, finished_at
+                FROM ingest_runs"""
+        )
+        connection.execute(
+            "CREATE TEMPORARY TABLE _legacy_run_tasks AS SELECT run_id, task_id FROM run_tasks"
+        )
+        connection.execute(
+            """CREATE TEMPORARY TABLE _legacy_run_workers AS
+               SELECT association_id, run_id, task_id, worker_id, outcome, created_at
+               FROM run_workers"""
+        )
+        for table in ("run_workers", "run_tasks", "ingest_runs"):
+            connection.execute(f"DROP TABLE {table}")
+        for ddl in (_INGEST_RUNS_DDL, _RUN_TASKS_DDL, _RUN_WORKERS_DDL):
+            connection.execute(ddl)
+        connection.execute(
+            """INSERT INTO ingest_runs(
+                   run_id, state, debug, scan_complete, blocked_reason,
+                   last_error, isolation_waiver, created_at, updated_at,
+                   finished_at)
+               SELECT run_id, state, debug, scan_complete, blocked_reason,
+                      last_error, isolation_waiver, created_at, updated_at,
+                      finished_at
+               FROM _legacy_runs"""
+        )
+        connection.execute(
+            "INSERT INTO run_tasks(run_id, task_id) SELECT run_id, task_id FROM _legacy_run_tasks"
+        )
+        connection.execute(
+            """INSERT INTO run_workers(
+                   association_id, run_id, task_id, worker_id, outcome, created_at)
+               SELECT association_id, run_id, task_id, worker_id, outcome, created_at
+               FROM _legacy_run_workers"""
+        )
+        for table in ("_legacy_run_workers", "_legacy_run_tasks", "_legacy_runs"):
+            connection.execute(f"DROP TABLE {table}")
+        connection.execute("COMMIT")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
 
 
 def _migrate(connection: duckdb.DuckDBPyConnection) -> None:
@@ -102,10 +246,21 @@ def _migrate(connection: duckdb.DuckDBPyConnection) -> None:
         "last_error_key": "VARCHAR",
         "same_error_count": "INTEGER DEFAULT 0",
         "warning_count": "INTEGER DEFAULT 0",
+        "issues": "JSON",
+        "offered_at": "TIMESTAMP",
     }
     for name, kind in columns.items():
         if name not in task_columns:
             connection.execute(f"ALTER TABLE tasks ADD COLUMN {name} {kind}")
+    _migrate_isolation_waiver(connection)
+    import_columns = {row[1] for row in connection.execute("PRAGMA table_info('run_imports')").fetchall()}
+    for name, kind in {"claimed_by": "VARCHAR", "claimed_at": "TIMESTAMP"}.items():
+        if name not in import_columns:
+            connection.execute(f"ALTER TABLE run_imports ADD COLUMN {name} {kind}")
+    source_columns = {row[1] for row in connection.execute("PRAGMA table_info('sources')").fetchall()}
+    for name, kind in {"archived_path": "VARCHAR", "archived_at": "TIMESTAMP"}.items():
+        if name not in source_columns:
+            connection.execute(f"ALTER TABLE sources ADD COLUMN {name} {kind}")
     submission = {row[1]: row[2] for row in connection.execute("PRAGMA table_info('task_submissions')").fetchall()}
     if submission.get("content", "").upper() == "JSON":
         connection.execute("ALTER TABLE task_submissions ALTER COLUMN content TYPE VARCHAR")
@@ -132,14 +287,26 @@ def _migrate(connection: duckdb.DuckDBPyConnection) -> None:
         )
 
 
+_PREPARED: set[str] = set()
+_PREPARED_LOCK = threading.Lock()
+
+
 def connect(path: Path) -> duckdb.DuckDBPyConnection:
+    """Open a connection; schema and migrations run once per process per file."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(path.resolve())
+    existed = path.exists()
     connection = duckdb.connect(str(path))
     try:
         # TIMESTAMP lease values are UTC-naive, including casts from SQL now().
         connection.execute("SET TimeZone = 'UTC'")
-        connection.execute(_SCHEMA)
-        _migrate(connection)
+        with _PREPARED_LOCK:
+            prepared = existed and key in _PREPARED
+        if not prepared:
+            connection.execute(_SCHEMA)
+            _migrate(connection)
+            with _PREPARED_LOCK:
+                _PREPARED.add(key)
     except BaseException:
         connection.close()
         raise

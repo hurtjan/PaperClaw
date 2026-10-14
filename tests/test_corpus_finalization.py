@@ -30,6 +30,7 @@ def _artifacts(root: Path, revision_id: str) -> Path:
     _write(path, "citations.json", {"occurrences": [{"occurrence_id": "occ_1", "visible_text": "(A)", "source_units": ["L1"], "start": 0, "end": 3, "section_id": "sec_1", "status": "resolved", "handles": ["bib_1"], "reference_ids": ["ref_1"]}]})
     _write(path, "citation_contexts.json", {"document": {"revision_id": revision_id, "stage": "citation_contexts", "status": "complete"}, "contexts": [{"occurrence_id": "occ_1", "context": {"before": None, "current": {"text": "(A)", "source_units": ["L1"]}, "after": None}, "provenance": {"task_id": "ctx"}}]})
     _write(path, "summaries.json", {"document": {"revision_id": revision_id, "stage": "summaries", "status": "complete"}, "paper": {"summary": "Summary", "evidence": [{"source_units": ["L1"], "quote": "Title"}], "provenance": {"task_id": "sum"}}, "sections": [{"section_id": "sec_1", "summary": "Section summary", "evidence": [], "provenance": {"task_id": "sum"}}]})
+    _write(path, "matches.json", {"document": {"revision_id": revision_id, "stage": "matching", "status": "complete"}, "summary": {}, "decisions": []})
     _write(path, "manifest.json", {"revision_id": revision_id, "artifacts": ["citation_contexts", "summaries"]})
     return path
 
@@ -49,3 +50,14 @@ def test_finalization_requires_complete_hashed_artifacts(tmp_path: Path) -> None
     artifacts.joinpath("citation_contexts.json").unlink()
     with pytest.raises(ValueError, match="missing accepted artifacts"):
         CorpusStore(tmp_path / "second.duckdb").finalize_revision(workflow_db=workflow, artifact_root=artifacts.parent, revision_id=revision_id)
+
+
+def test_finalization_requires_matches_artifact(tmp_path: Path) -> None:
+    workflow = tmp_path / "workflow.duckdb"
+    _ready_revision(workflow, "rev_1")
+    artifacts = _artifacts(tmp_path / "artifacts", "rev_1")
+    artifacts.joinpath("matches.json").unlink()
+    corpus = CorpusStore(tmp_path / "corpus.duckdb")
+    with pytest.raises(ValueError, match="matches.json is missing"):
+        corpus.finalize_revision(workflow_db=workflow, artifact_root=artifacts.parent, revision_id="rev_1")
+    assert not (tmp_path / "corpus.duckdb").exists() or CorpusStore(tmp_path / "corpus.duckdb").publication("pub_rev_1") is None

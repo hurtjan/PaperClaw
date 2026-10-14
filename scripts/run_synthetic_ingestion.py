@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run the compact synthetic examples through the local staged service.
+"""Run fixture answers through the local service-level ingestion simulation.
 
-This is a fixture-answer adapter: it submits trusted, source-preserving fixture
-answers through the same service claim/read/renew/submit paths used by workers.
-It is an integration simulation, not a model-quality evaluation or proof of
-restricted live-worker dispatch.
+This fixture-answer/service-level runner submits trusted, source-preserving
+answers through service claim/read/renew/submit methods and uses a synthetic
+PDF extraction stub. It is not a real-PDF or live-worker E2E run, and does not
+prove restricted worker dispatch. See docs/LIVE_INGESTION_E2E.md for that path.
 """
 from __future__ import annotations
 
@@ -113,6 +113,19 @@ def _structure_payload(fixture: Fixture) -> str:
     return "\n".join(fragments)
 
 
+def _front_matter_payload(fixture: Fixture) -> str:
+    """Mark the printed author names (never any affiliation) on their source line."""
+    authors = fixture.expected["document"].get("authors") or []
+    fragments = []
+    for number, raw in enumerate(fixture.text.splitlines()[:60], 1):
+        if authors and raw and all(author in raw for author in authors):
+            marked = raw
+            for author in authors:
+                marked = marked.replace(author, f"<pc-author>{author}</pc-author>", 1)
+            fragments.append(_address(number, marked))
+    return "\n".join(fragments)
+
+
 def _read_and_renew(service: IngestService, task: dict[str, Any]) -> None:
     for item in task["source"]["allowed_ranges"]:
         start, end = item["start_line"], item["end_line"]
@@ -164,29 +177,23 @@ def _citation_payload(fixture: Fixture, task: dict[str, Any]) -> str:
     return "\n".join(fragments)
 
 
-def _block(value: dict[str, Any] | None) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    return {"source_units": [f"L{value['line']}"], "text": value["text"]}
-
-
 def _context_payload(fixture: Fixture, task: dict[str, Any]) -> str:
-    expected = fixture.expected["citations"]["occurrences"]
-    by_span = {(item["source_line"], item["visible_text"]): item for item in expected}
+    """Judge each assigned occurrence; the server cuts the context text itself.
+
+    The worker contract is judgments only (occurrence_id, purpose, stance, claim,
+    confidence, optional uncertainty). The fixture's expected context is checked
+    against the server-cut text in _drive_fixture, not supplied here.
+    """
     records: list[dict[str, Any]] = []
     for occurrence in task["assignment"]["occurrences"]:
-        line = int(occurrence["source_units"][0][1:])
-        item = by_span[(line, occurrence["visible_text"])]
-        unresolved = item["resolution"].startswith("unresolved")
+        unresolved = occurrence["status"].startswith("unresolved")
         records.append(
             {
                 "occurrence_id": occurrence["occurrence_id"],
-                "context": {
-                    "before": _block(item["context"]["previous"]),
-                    "current": _block(item["context"]["current"]),
-                    "after": _block(item["context"]["next"]),
-                },
-                "summary": None if unresolved else "Fixture citation use is stated in the anchored sentence.",
+                "purpose": "background",
+                "stance": "neutral",
+                "claim": f"The paper cites {occurrence['visible_text']} as background.",
+                "confidence": "medium",
                 "uncertainty": "No bibliography mapping is available." if unresolved else None,
             }
         )
@@ -222,7 +229,17 @@ def _plain_source_line(fixture: Fixture, line: int) -> str:
 
 
 def _submit(service: IngestService, task: dict[str, Any], payload: str) -> dict[str, Any]:
+    # A paper that prints no authors confirms the front-matter concern. The
+    # server confirms only a concern it has already raised, so the first
+    # submission is plain; on retry_required, reacquire and resubmit unchanged.
+    confirmable = task["stage"] == "front_matter" and not payload
     result = service.submit_task(task["task_id"], payload, task["claim_token"])
+    if confirmable and result["outcome"] == "retry_required":
+        task = service.get_task(task["task_id"])
+        if "error" in task:
+            raise RuntimeError(f"{task['task_id']} reacquire failed: {task}")
+        _read_and_renew(service, task)
+        result = service.submit_task(task["task_id"], payload, task["claim_token"], confirm=True)
     if result["outcome"] not in {"accepted", "accepted_with_warnings", "continue"}:
         raise RuntimeError(f"{task['stage']}/{task['phase']} rejected: {result}")
     return result
@@ -231,6 +248,9 @@ def _submit(service: IngestService, task: dict[str, Any], payload: str) -> dict[
 def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
     settings = Settings(root)
     service = IngestService(settings)
+    # This driver polls ready_tasks itself and runs outside pytest, so offer
+    # suppression (default 600 s) must not hide tasks from it.
+    service.offer_seconds = 0
     (settings.inbox / "fixture.pdf").write_bytes(b"synthetic-fixture")
     service._extract_pdf = lambda _: ExtractedPdf(  # type: ignore[method-assign]
         text=fixture.text, page_count=1, extractor="synthetic_fixture", extractor_version="1"
@@ -262,6 +282,8 @@ def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
                 payload = _structure_payload(fixture)
             elif task["stage"] == "bibliography":
                 payload = _bibliography_index_payload(fixture) if task["phase"] == "index" else ""
+            elif task["stage"] == "front_matter":
+                payload = _front_matter_payload(fixture)
             elif task["stage"] == "citations":
                 payload = _citation_payload(fixture, task)
             elif task["stage"] == "citation_contexts":
@@ -292,8 +314,12 @@ def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
             raise RuntimeError(f"{fixture.stem} citation mapping mismatch: {observed}")
     if len(contexts["contexts"]) != actual["occurrence_count"]:
         raise RuntimeError(f"{fixture.stem} context coverage mismatch")
-    for expected, observed in zip(expected_counts["occurrences"], contexts["contexts"], strict=True):
-        if observed["context"]["current"]["text"] != expected["context"]["current"]["text"]:
+    for expected, observed in zip(expected_counts["occurrences"], citations["occurrences"], strict=True):
+        # Only fixtures that still define an expected context are compared.
+        if "context" not in expected:
+            continue
+        observed_current = (observed.get("context") or {}).get("current") or {}
+        if observed_current.get("text") != expected["context"]["current"]["text"]:
             raise RuntimeError(f"{fixture.stem} context semantic mismatch: {observed}")
     if summaries["paper"]["summary"] != fixture.expected["summaries"]["whole_paper"]["summary"]:
         raise RuntimeError(f"{fixture.stem} whole-paper summary changed")
@@ -320,7 +346,7 @@ def main() -> None:
         base = Path(temporary)
         for fixture in _load_fixtures():
             results.append(_drive_fixture(fixture, base / fixture.stem))
-    print(json.dumps({"scope": "service-level fixture simulation; no live restricted-worker dispatch", "fixtures": results}, indent=2, sort_keys=True))
+    print(json.dumps({"scope": "fixture-answer/service-level simulation; extraction is stubbed; no live restricted-worker dispatch", "fixtures": results}, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -2,25 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from .diagnostics import reject
+from .diagnostics import Concerns, reject
 from .markup import (
-    TOKEN,
-    added_markers,
     ensure_preserved,
     heading_role,
     parse_elements,
+    reject_disallowed_markers,
     strip_markers,
 )
+from .identifiers import own_identifiers, own_year
 from .patch import addressed_units, apply_fragments, render_addressed
 
+_FRONT_MATTER_LINES = 40
 _ALLOWED = {"title", "author", "year", "heading", "bibliography"}
-
-
-def _marker_name(marker: str) -> str:
-    match = TOKEN.fullmatch(marker)
-    if match is None:
-        return ""
-    return match.group("open") or match.group("close") or ""
 
 
 def _derive_bibliography_region(lines: list[str]) -> list[str]:
@@ -51,24 +45,55 @@ def _derive_bibliography_region(lines: list[str]) -> list[str]:
     return result
 
 
+def front_matter(lines: list[str], bibliographies: list[dict[str, Any]]) -> list[str]:
+    """First ~40 lines, ending at the first reference list: a DOI printed inside
+    a bibliography (including a self-citation) is never the paper's own."""
+    front_end = min(
+        [_FRONT_MATTER_LINES]
+        + [int(region["start_unit"][1:]) - 1 for region in bibliographies]
+    )
+    return [strip_markers(line) for line in lines[:front_end]]
+
+
+def own_identifiers_for(structure: dict[str, Any], normalized_text: str | None) -> tuple[dict[str, str], str]:
+    """The revision's own identifiers and where they came from.
+
+    ``structure.metadata.identifiers`` when the artifact carries that key
+    (provenance ``structure``); otherwise the same front-matter parse over
+    ``normalized.txt`` (``server_parsed_fallback``), so artifacts written before
+    the field existed still resolve. Artifacts are never rewritten.
+    """
+    metadata = structure.get("metadata") or {}
+    if "identifiers" in metadata:
+        return dict(metadata["identifiers"] or {}), "structure"
+    if not normalized_text:
+        return {}, "server_parsed_fallback"
+    front = front_matter(addressed_units(normalized_text), structure.get("bibliographies") or [])
+    return own_identifiers(front), "server_parsed_fallback"
+
+
 def accept_structure(
     addressed: str,
     content: str,
     revision_id: str,
     *,
     derive_bibliography: bool = False,
+    waived: frozenset[str] = frozenset(),
+    allow_empty: bool = False,
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
+    concerns = Concerns(waived)
     before = addressed_units(addressed)
-    after = apply_fragments(content, before)
+    after = apply_fragments(
+        content, before, allow_empty=allow_empty, allow_whitespace_variance=True
+    )
     ensure_preserved(before, after)
-    for marker in added_markers(before, after):
-        name = _marker_name(marker)
-        if name not in _ALLOWED:
-            reject(
-                "marker_not_allowed_in_structure",
-                "The structure stage may add only document metadata, headings, and bibliography boundaries.",
-                received=marker,
-            )
+    reject_disallowed_markers(
+        before,
+        after,
+        allowed=_ALLOWED,
+        code="marker_not_allowed_in_structure",
+        message="The structure stage may add only document metadata, headings, and bibliography boundaries.",
+    )
 
     elements = parse_elements(after)
     bibliographies = [
@@ -87,25 +112,86 @@ def accept_structure(
     headings = [element for element in elements if element.name == "heading"]
 
     if len(titles) != 1:
-        reject(
+        concerns.flag(
             "invalid_title_count",
-            "Structure requires exactly one printed title marker.",
+            "Structure expects exactly one printed title marker.",
         )
+    year: int | None = None
     if len(years) > 1:
-        reject(
+        concerns.flag(
             "invalid_year_count",
             "Structure permits at most one printed year marker.",
         )
-    if years and (not years[0].text.isdigit() or len(years[0].text) != 4):
-        reject(
+    elif years and (not years[0].text.isdigit() or len(years[0].text) != 4):
+        concerns.flag(
             "invalid_year",
             "The marked year must be a four-digit printed year.",
             units=(f"L{years[0].first + 1}",),
         )
+    elif years:
+        year = int(years[0].text)
     if not bibliographies:
-        reject(
+        concerns.flag(
             "missing_bibliography_boundary",
-            "Mark the complete References or Bibliography region.",
+            "No reference list region is marked. Mark every printed reference "
+            "list, whatever its heading says; confirm only if the paper has none.",
+        )
+
+    # The worker decides what a reference list is; its heading wording is not
+    # checked. The server only enforces region shape; a region without a
+    # printed heading opens at its first entry.
+    bibliography_lines: set[int] = set()
+    bibliography_records: list[dict[str, Any]] = []
+    for ordinal, bibliography in enumerate(bibliographies, 1):
+        if bibliography.parent is not None:
+            reject(
+                "nested_bibliography_region",
+                "A bibliography region cannot be nested inside another marker.",
+                units=(f"L{bibliography.first + 1}",),
+            )
+        bibliography_lines.update(
+            range(bibliography.first, bibliography.last + 1)
+        )
+        leading = [
+            heading
+            for heading in headings
+            if heading.first == bibliography.first
+            and bibliography.first <= heading.last <= bibliography.last
+        ]
+        heading = leading[0] if leading else None
+        if heading is None:
+            first = bibliography.first
+        else:
+            first = (
+                heading.last
+                if strip_markers(
+                    after[heading.last][heading.close_end :]
+                ).strip()
+                else heading.last + 1
+            )
+        if first > bibliography.last:
+            concerns.flag(
+                "empty_bibliography_region",
+                "A bibliography region must contain content after its heading.",
+                units=(f"L{bibliography.first + 1}",),
+            )
+            continue
+        bibliography_records.append(
+            {
+                "region_id": f"bibreg_{revision_id}_{ordinal}",
+                "type": bibliography.attributes.get("type", "unknown"),
+                "heading": heading.text if heading is not None else None,
+                "heading_unit": (
+                    f"L{heading.first + 1}" if heading is not None else None
+                ),
+                "start_unit": f"L{bibliography.first + 1}",
+                "content_start": f"L{first + 1}",
+                "content_end": f"L{bibliography.last + 1}",
+                "source_units": [
+                    f"L{index + 1}"
+                    for index in range(first, bibliography.last + 1)
+                ],
+            }
         )
 
     sections: list[dict[str, Any]] = []
@@ -116,67 +202,29 @@ def accept_structure(
             if ordinal < len(ordered_headings)
             else len(after)
         )
+        inside = heading.first in bibliography_lines
         sections.append(
             {
                 "section_id": f"sec_{revision_id}_{ordinal}",
                 "heading": heading.text,
-                "role": heading_role(heading.text),
+                "role": "bibliography" if inside else heading_role(heading.text),
                 "source_units": [
-                    f"L{index + 1}" for index in range(heading.first, end)
+                    f"L{index + 1}"
+                    for index in range(heading.first, end)
+                    if inside or index not in bibliography_lines
                 ],
             }
         )
 
-    bibliography_records: list[dict[str, Any]] = []
-    for ordinal, bibliography in enumerate(bibliographies, 1):
-        if bibliography.parent is not None:
-            reject(
-                "nested_bibliography_region",
-                "A bibliography region cannot be nested inside another marker.",
-                units=(f"L{bibliography.first + 1}",),
-            )
-        contained_headings = [
-            heading
-            for heading in headings
-            if bibliography.first <= heading.first <= bibliography.last
-            and heading_role(heading.text) in {"references", "bibliography"}
-        ]
-        if not contained_headings:
-            reject(
-                "bibliography_boundary_without_heading",
-                "A bibliography boundary must contain its References or Bibliography heading.",
-                units=(
-                    f"L{bibliography.first + 1}",
-                    f"L{bibliography.last + 1}",
-                ),
-            )
-        heading = contained_headings[0]
-        first = (
-            heading.last
-            if strip_markers(
-                after[heading.last][heading.close_end :]
-            ).strip()
-            else heading.last + 1
-        )
-        if first > bibliography.last:
-            reject(
-                "empty_bibliography_region",
-                "A bibliography region must contain content after its heading.",
-                units=(f"L{bibliography.first + 1}",),
-            )
-        bibliography_records.append(
-            {
-                "region_id": f"bibreg_{revision_id}_{ordinal}",
-                "type": bibliography.attributes.get("type", "unknown"),
-                "heading_unit": f"L{heading.first + 1}",
-                "content_start": f"L{first + 1}",
-                "content_end": f"L{bibliography.last + 1}",
-                "source_units": [
-                    f"L{index + 1}"
-                    for index in range(first, bibliography.last + 1)
-                ],
-            }
-        )
+    front = front_matter(after, bibliography_records)
+    field_sources: dict[str, str] = {}
+    if year is None and not years:
+        year = own_year(front)
+        if year is not None:
+            field_sources["year"] = "server_parsed"
+    identifiers = own_identifiers(front)
+    if identifiers:
+        field_sources["identifiers"] = "server_parsed"
 
     records = {
         "document": {
@@ -185,15 +233,18 @@ def accept_structure(
             "status": "complete",
         },
         "metadata": {
-            "title": titles[0].text,
+            "title": titles[0].text if titles else None,
             "authors": [author.text for author in authors],
-            "year": int(years[0].text) if years else None,
+            "year": year,
+            "identifiers": identifiers,
+            "field_sources": field_sources,
         },
         "sections": sections,
         "bibliographies": bibliography_records,
+        "warnings": concerns.settle(),
     }
     metrics = {
-        "titles": 1,
+        "titles": len(titles),
         "authors": len(authors),
         "years": len(years),
         "headings": len(headings),

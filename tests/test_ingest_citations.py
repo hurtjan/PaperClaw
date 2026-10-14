@@ -3,11 +3,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from ctx_helpers import judgments
+from fm_helpers import answer_front_matter
 from paperclaw_mcp.citations import accept_citations
 from paperclaw_mcp.config import Settings
+from paperclaw_mcp.diagnostics import ProposalValidationError
 from paperclaw_mcp.markup import strip_markers
 from paperclaw_mcp.patch import addressed_units
 from paperclaw_mcp.service import ExtractedPdf, IngestService
+from paperclaw_mcp.summaries import accept_summaries
 
 
 def _service(tmp_path: Path, text: str) -> IngestService:
@@ -186,24 +192,12 @@ def test_staged_ingest_scopes_bibliography_and_stitches_citations(
     context_id = next(item["task_id"] for item in ready if item["stage"] == "citation_contexts")
     context_task = service.get_task(context_id)
     occurrences = context_task["assignment"]["occurrences"]
-    context_payload = {
-        "contexts": [
-            {
-                "occurrence_id": occurrence["occurrence_id"],
-                "context": {
-                    "before": None,
-                    "current": {
-                        "source_units": ["L4"],
-                        "text": "See Smith (2020) and [1].",
-                    },
-                    "after": None,
-                },
-                "summary": "The sentence cites the reference for its statement.",
-                "uncertainty": None,
-            }
-            for occurrence in occurrences
-        ]
-    }
+    assert [item["context"]["current"]["text"] for item in occurrences] == [
+        "See Smith (2020) and [1]."
+    ] * 2
+    assert occurrences[0]["context"]["before"] is None
+    assert context_task["assignment"]["references"][0]["handle"] == "bib_1"
+    context_payload = judgments(context_task["assignment"])
     assert service.submit_task(
         context_id,
         json.dumps(context_payload),
@@ -234,6 +228,9 @@ def test_staged_ingest_scopes_bibliography_and_stitches_citations(
         json.dumps(summary_payload),
         summary_task["claim_token"],
     )["outcome"] == "accepted"
+    for info in service.ready_tasks():
+        if info["stage"] == "front_matter":
+            answer_front_matter(service, info["task_id"])
     assert service.ingest_status(run["run_id"])["state"] == "completed"
 
     revision_id = run["imported"][0]["revision_id"]
@@ -266,7 +263,7 @@ def test_staged_ingest_scopes_bibliography_and_stitches_citations(
     publication_id = finalized["publication_id"]
     assert service.corpus_publication(publication_id)["revision_id"] == revision_id
     assert len(service.corpus_citations(publication_id)) == 2
-    assert service.corpus_summaries(publication_id)["paper"][0] == (
+    assert service.corpus_summaries(publication_id)["paper"]["summary"] == (
         "The paper cites Smith (2020)."
     )
 
@@ -434,3 +431,340 @@ def test_multi_reference_citation_retains_unknown_catalog_ids() -> None:
         "resolved": 0,
         "unresolved": 1,
     }
+
+
+def _reach_citation_stage(
+    tmp_path: Path,
+    text: str,
+    *,
+    references_line: int,
+    final_line: int,
+    entry_line: int,
+    entry_text: str,
+) -> tuple[IngestService, dict]:
+    service = _service(tmp_path, text)
+    run = service.ingest()
+    structure_id = run["ready_tasks"][0]["task_id"]
+    assert _structure(
+        service,
+        structure_id,
+        references_line=references_line,
+        final_line=final_line,
+        bibliography_type="author_year",
+    )["outcome"] == "accepted"
+    bibliography_id = service.ready_tasks()[0]["task_id"]
+    assert _index_one(
+        service, bibliography_id, entry_line, entry_text, "bib_smith_2020"
+    )["outcome"] == "continue"
+    task = service.get_task(bibliography_id)
+    assert service.submit_task(bibliography_id, "", task["claim_token"])[
+        "outcome"
+    ] == "accepted"
+    return service, run
+
+
+def test_bibliography_index_diagnostic_names_line_and_repeated_marker(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path, "Title\nReferences\nSmith. 2020. A Book.\n")
+    run = service.ingest()
+    structure_id = run["ready_tasks"][0]["task_id"]
+    assert _structure(
+        service,
+        structure_id,
+        references_line=2,
+        final_line=3,
+        bibliography_type="author_year",
+    )["outcome"] == "accepted"
+
+    bibliography_id = service.ready_tasks()[0]["task_id"]
+    task = service.get_task(bibliography_id)
+    # The worker copied the closing tag that read_task_lines already shows.
+    repeated = (
+        '@@ [L3] @@\n<pc-bib id="bib_smith_2020">Smith. 2020. A Book.</pc-bib>'
+        "</pc-bibliography>"
+    )
+    rejected = service.submit_task(bibliography_id, repeated, task["claim_token"])
+
+    assert rejected["outcome"] == "retry_required"
+    (item,) = rejected["diagnostics"]
+    assert item["line"] == "L3"
+    assert item["offending_markers"] == ["</pc-bibliography>"]
+    assert item["source_line"].endswith("</pc-bibliography>")
+    instruction = item["instruction"]
+    assert "`</pc-bibliography>` at L3 is already in the source" in instruction
+    assert "do not repeat it" in instruction
+    assert "Only <pc-bib> markers may be added" in instruction
+    assert "</pc-bib> right after its last printed character" in instruction
+
+    # Diagnostic codes stay stable and the detail survives into the retry view.
+    with service._database() as database:
+        stored = database.execute(
+            "SELECT diagnostics FROM task_submissions WHERE task_id = ?",
+            [bibliography_id],
+        ).fetchone()[0]
+    stored = json.loads(stored) if isinstance(stored, str) else stored
+    assert [entry["code"] for entry in stored] == [
+        "marker_not_allowed_in_bibliography_index"
+    ]
+    assert stored[0]["units"] == ["L3"]
+    assert stored[0]["received"] == "</pc-bibliography>"
+    retry = service.get_task(bibliography_id)
+    assert retry["previous_attempt"]["diagnostics"][0]["offending_markers"] == [
+        "</pc-bibliography>"
+    ]
+
+    corrected = '@@ [L3] @@\n<pc-bib id="bib_smith_2020">Smith. 2020. A Book.</pc-bib>'
+    assert service.submit_task(
+        bibliography_id, corrected, retry["claim_token"]
+    )["outcome"] == "continue"
+
+
+def test_marker_not_allowed_reports_a_new_marker_that_is_not_in_the_source(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path, "Title\nReferences\nSmith. 2020. A Book.\n")
+    run = service.ingest()
+    assert _structure(
+        service,
+        run["ready_tasks"][0]["task_id"],
+        references_line=2,
+        final_line=3,
+        bibliography_type="author_year",
+    )["outcome"] == "accepted"
+    bibliography_id = service.ready_tasks()[0]["task_id"]
+    task = service.get_task(bibliography_id)
+    rejected = service.submit_task(
+        bibliography_id,
+        '@@ [L3] @@\n<pc-bib id="bib_smith_2020">Smith. <pc-year>2020</pc-year>. '
+        "A Book.</pc-bib>",
+        task["claim_token"],
+    )
+    assert rejected["outcome"] == "retry_required"
+    item = next(
+        entry for entry in rejected["diagnostics"] if entry.get("offending_markers")
+    )
+    assert item["line"] == "L3"
+    assert item["offending_markers"] == ["<pc-year>", "</pc-year>"]
+    assert "`<pc-year>` at L3 is not allowed in this stage." in item["instruction"]
+
+
+def test_citation_context_diagnostic_reports_every_failing_line_with_visible_text(
+    tmp_path: Path,
+) -> None:
+    service, _ = _reach_citation_stage(
+        tmp_path,
+        "Title\nFirst claim (Smith, 2020) holds.\n"
+        "Second claim (Smith, 2020) also holds.\nReferences\nSmith. 2020. A Book.\n",
+        references_line=4,
+        final_line=5,
+        entry_line=5,
+        entry_text="Smith. 2020. A Book.",
+    )
+    citation_id = service.ready_tasks()[0]["task_id"]
+    task = service.get_task(citation_id)
+    citations = "\n".join(
+        [
+            "@@ [L2] @@",
+            'First claim <pc-cite ref="bib_smith_2020">(Smith, 2020)</pc-cite> holds.',
+            "@@ [L3] @@",
+            'Second claim <pc-cite ref="bib_smith_2020">(Smith, 2020)</pc-cite> also holds.',
+        ]
+    )
+    assert service.submit_task(citation_id, citations, task["claim_token"])[
+        "outcome"
+    ] == "accepted"
+
+    context_id = next(
+        item["task_id"]
+        for item in service.ready_tasks()
+        if item["stage"] == "citation_contexts"
+    )
+    context_task = service.get_task(context_id)
+    first, second = context_task["assignment"]["occurrences"]
+    assert first["context"]["current"]["text"] == "First claim (Smith, 2020) holds."
+    assert first["context"]["before"] is None
+    assert first["context"]["after"]["text"] == "Second claim (Smith, 2020) also holds."
+    assert first["context"]["after"]["source_units"] == ["L3"]
+    assert second["context"]["before"]["source_units"] == ["L2"]
+
+    base = judgments(context_task["assignment"])["contexts"]
+    bad = [
+        {**base[0], "purpose": "cites_it"},
+        {**base[1], "claim": "x" * 301},
+    ]
+    rejected = service.submit_task(
+        context_id, json.dumps({"contexts": bad}), context_task["claim_token"]
+    )
+    assert rejected["outcome"] == "retry_required"
+    by_line = {item["line"]: item for item in rejected["diagnostics"]}
+    assert by_line["L2"]["blocks"] == [f"{first['occurrence_id']} purpose"]
+    assert by_line["L3"]["blocks"] == [f"{second['occurrence_id']} claim"]
+    assert "one allowed value" in by_line["L2"]["instruction"]
+    assert "at most 300" in by_line["L3"]["instruction"]
+
+    retry = service.get_task(context_id)
+    assert service.submit_task(
+        context_id, json.dumps({"contexts": base}), retry["claim_token"]
+    )["outcome"] == "accepted"
+
+
+def test_summary_evidence_mismatches_are_collected_across_sections() -> None:
+    addressed = (
+        '[L1] Alpha <pc-cite ref="bib_x">(Vale, 2021)</pc-cite> beta.\n'
+        "[L2] Plain middle line.\n"
+        '[L3] Gamma <pc-cite ref="bib_x">(Vale, 2021)</pc-cite> delta.\n'
+    )
+    tagged_quote = 'Alpha <pc-cite ref="bib_x">(Vale, 2021)</pc-cite> beta.'
+    content = json.dumps(
+        {
+            "sections": [
+                {
+                    "section_id": "sec_1",
+                    "summary": "First.",
+                    "evidence": [
+                        {"source_units": ["L1"], "quote": tagged_quote},
+                        {"source_units": ["L2"], "quote": "Plain middle line."},
+                    ],
+                    "limitations": [],
+                },
+                {
+                    "section_id": "sec_2",
+                    "summary": "Second.",
+                    "evidence": [
+                        {
+                            "source_units": ["L3"],
+                            "quote": '[L3] Gamma (Vale, 2021) delta.',
+                        }
+                    ],
+                    "limitations": [],
+                },
+            ]
+        }
+    )
+
+    with pytest.raises(ProposalValidationError) as raised:
+        accept_summaries(
+            addressed,
+            "sections",
+            [{"section_id": "sec_1"}, {"section_id": "sec_2"}],
+            [{"start": 1, "end": 3}],
+            content,
+            "revision",
+        )
+
+    diagnostics = raised.value.diagnostics
+    assert [item.code for item in diagnostics] == ["source_evidence_mismatch"] * 2
+    assert [item.units for item in diagnostics] == [("L1",), ("L3",)]
+    assert [item.field for item in diagnostics] == [
+        "sec_1 evidence #1",
+        "sec_2 evidence #1",
+    ]
+    assert all("pc-* tags" in (item.hint or "") for item in diagnostics)
+
+
+def test_invalid_line_range_explains_the_one_range_rule(tmp_path: Path) -> None:
+    service = _service(
+        tmp_path,
+        "Title\n## Intro\nIntro text.\n## Methods\nMethods text.\nReferences\n"
+        "Smith. 2020. A Book.\n",
+    )
+    run = service.ingest()
+    structure_id = run["ready_tasks"][0]["task_id"]
+    structure = service.get_task(structure_id)
+    fragments = "\n".join(
+        [
+            "@@ [L1] @@",
+            "<pc-title>Title</pc-title>",
+            "@@ [L2] @@",
+            "<pc-heading>## Intro</pc-heading>",
+            "@@ [L4] @@",
+            "<pc-heading>## Methods</pc-heading>",
+            "@@ [L6] @@",
+            '<pc-bibliography type="author_year"><pc-heading>References</pc-heading>',
+            "@@ [L7] @@",
+            "Smith. 2020. A Book.</pc-bibliography>",
+        ]
+    )
+    assert service.submit_task(structure_id, fragments, structure["claim_token"])[
+        "outcome"
+    ] == "accepted"
+    bibliography_id = service.ready_tasks()[0]["task_id"]
+    assert _index_one(
+        service, bibliography_id, 7, "Smith. 2020. A Book.", "bib_smith_2020"
+    )["outcome"] == "continue"
+    task = service.get_task(bibliography_id)
+    assert service.submit_task(bibliography_id, "", task["claim_token"])[
+        "outcome"
+    ] == "accepted"
+    citation_id = service.ready_tasks()[0]["task_id"]
+    task = service.get_task(citation_id)
+    assert service.submit_task(citation_id, "", task["claim_token"])[
+        "outcome"
+    ] == "accepted"
+
+    def _task_for(stage: str) -> str:
+        with service._database() as database:
+            return database.execute(
+                "SELECT task_id FROM tasks WHERE stage = ?", [stage]
+            ).fetchone()[0]
+
+    sections_id = _task_for("summaries:sections:0001")
+    sections_task = service.get_task(sections_id)
+    ranges = sections_task["source"]["allowed_ranges"]
+    assert len(ranges) == 2
+    assert "ONE range in source.allowed_ranges" in sections_task["instructions"]
+    assert "one at a time" in sections_task["instructions"]
+
+    # A window that spans both section ranges is rejected with guidance.
+    error = service.read_task_lines(
+        sections_id,
+        ranges[0]["start_line"],
+        ranges[1]["end_line"],
+        sections_task["claim_token"],
+    )
+    assert error["error"] == "invalid_line_range"
+    assert "ONE of allowed_ranges" in error["message"]
+    assert "one at a time" in error["message"]
+    assert error["requested"] == {
+        "start_line": ranges[0]["start_line"],
+        "end_line": ranges[1]["end_line"],
+    }
+    assert error["max_lines"] == 200
+    assert error["allowed_ranges"]
+    # Reading one range at a time works.
+    ok = service.read_task_lines(
+        sections_id,
+        ranges[0]["start_line"],
+        ranges[0]["end_line"],
+        sections_task["claim_token"],
+    )
+    assert "paper_text" in ok
+
+    # Single-range tasks do not carry the multi-range sentence.
+    paper_task = service.get_task(_task_for("summaries:paper"))
+    assert len(paper_task["source"]["allowed_ranges"]) == 1
+    assert "ONE range in source.allowed_ranges" not in paper_task["instructions"]
+
+
+def test_disallowed_marker_helper_reports_each_line_and_marker() -> None:
+    from paperclaw_mcp.markup import reject_disallowed_markers
+
+    before = ["<pc-heading>Intro</pc-heading> text", "plain"]
+    after = [
+        "<pc-heading>Intro</pc-heading><pc-heading>Intro</pc-heading> text",
+        '<pc-cite ref="bib_x">plain</pc-cite>',
+    ]
+    with pytest.raises(ProposalValidationError) as raised:
+        reject_disallowed_markers(
+            before,
+            after,
+            allowed={"cite"},
+            code="marker_not_allowed_in_citations",
+            message="The citations stage may add only <pc-cite> markers.",
+        )
+
+    assert [(item.code, item.units, item.received) for item in raised.value.diagnostics] == [
+        ("marker_not_allowed_in_citations", ("L1",), "<pc-heading>"),
+        ("marker_not_allowed_in_citations", ("L1",), "</pc-heading>"),
+    ]

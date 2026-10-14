@@ -8,7 +8,11 @@ from typing import Any
 
 import duckdb
 
-from .corpus import CorpusStore, _digest, _id, _json
+from .identifiers import normalize_arxiv, normalize_doi
+from .corpus import (
+    CorpusStore, _digest, _id, _json, assert_link_invariants, classify_publication_identifiers,
+    author_rows_from_names, publication_key_row, reference_key_row, schema_version, write_identifier_rows, write_key_rows,
+)
 
 
 def _tables(connection: Any) -> list[str]:
@@ -179,6 +183,241 @@ def _project_legacy_sql(target: Any, import_id: str) -> None:
             SELECT 'legacy_analysis_' || ? || '_{table}_' || CAST(row_number() OVER () AS VARCHAR),
                    'legacy_pub_' || paper_id, '{table}', to_json(t), 'legacy_unverified', CAST(? AS JSON)
             FROM legacy.\"{table}\" t WHERE paper_id IN (SELECT paper_id FROM legacy.papers)""", [import_id, provenance])
+
+
+LEGACY_BATCH_ID = "batch_legacy_import"
+_LEGACY_SCHEMES = (("doi", "doi"), ("arxiv", "arxiv_id"), ("s2", "s2_id"), ("pmid", "pubmed_id"), ("pmcid", "pmc_id"))
+
+
+def _table_names(con: Any) -> set[str]:
+    return {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+
+
+def _column_names(con: Any, table: str) -> set[str]:
+    return {
+        r[0] for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]
+        ).fetchall()
+    }
+
+
+def _legacy_identifier_rows(con: Any, tables: set[str]) -> tuple[list[tuple[str, str, Any]], dict[str, int]]:
+    """``(publication_id, scheme, raw)`` rows from ``legacy_papers`` and archived ids; plus notes."""
+    notes = {"archived_ids": 0, "archived_unresolved": 0, "doi_column_arxiv": 0}
+    if "legacy_papers" not in tables:
+        return [], notes
+    rows: list[tuple[str, str, Any]] = []
+    for column_scheme, column in _LEGACY_SCHEMES:
+        for paper_id, value in con.execute(
+            f"SELECT paper_id, {column} FROM legacy_papers WHERE {column} IS NOT NULL ORDER BY paper_id"
+        ).fetchall():
+            scheme = column_scheme
+            if scheme == "doi" and normalize_doi(value) is None and normalize_arxiv(value) is not None:
+                scheme = "arxiv"  # an arXiv id stored in the doi column
+                notes["doi_column_arxiv"] += 1
+            rows.append(("legacy_pub_" + paper_id, scheme, value))
+    if "legacy_papers_archive" in tables:
+        live = {r[0] for r in con.execute("SELECT paper_id FROM legacy_papers").fetchall()}
+        canonical = dict(con.execute(
+            "SELECT paper_id, canonical_id FROM legacy_papers_archive WHERE canonical_id IS NOT NULL"
+        ).fetchall())
+        for archived_id in sorted(canonical):
+            target, hops = canonical[archived_id], 0
+            while target not in live and target in canonical and hops < 10:
+                target, hops = canonical[target], hops + 1
+            if target in live:
+                rows.append(("legacy_pub_" + target, "legacy_id", archived_id))
+                notes["archived_ids"] += 1
+            else:
+                notes["archived_unresolved"] += 1
+    return rows, notes
+
+
+def backfill_reference_links(corpus_db: Path, *, apply: bool = False) -> dict[str, Any]:
+    """Backfill the v2 link layer of ``corpus_db`` from its own legacy tables.
+
+    Writes (only with ``apply``): ``publication_identifiers`` (legacy DOI/arXiv/S2/
+    PMID/PMCID plus archived ids as ``legacy_id`` of their canonical paper),
+    ``publication_keys`` for every publication, ``reference_keys`` for legacy
+    references (title only, from ``printed_text``), accepted ``legacy_import``
+    links ``legacy_ref_<citing>_<cited>`` -> ``legacy_pub_<cited>`` and one
+    ``link_batches`` row.  Idempotent: existing rows are skipped.  The dry run
+    (default) opens the file read-only and reports the same counts.
+    """
+    store = CorpusStore(corpus_db)
+    if apply:
+        with store._connection() as con:
+            report = _backfill(con, apply=True)
+            assert_link_invariants(con)
+        return report
+    with store._read_connection() as con:
+        return _backfill(con, apply=False)
+
+
+def _backfill(con: Any, *, apply: bool) -> dict[str, Any]:
+    tables = _table_names(con)
+    v2 = "reference_links" in tables
+    report: dict[str, Any] = {"apply": apply, "schema_version": schema_version(con)}
+    provenance = {"kind": "legacy_backfill"}
+
+    rows, notes = _legacy_identifier_rows(con, tables)
+    report.update(notes)
+    if apply:
+        result = write_identifier_rows(con, rows, "legacy_import", provenance)
+    else:
+        insertable, existing, conflicts = classify_publication_identifiers(con if v2 else None, rows)
+        result = {"inserted": len(insertable), "existing": existing, "conflicts": conflicts}
+        report["identifiers_by_scheme"] = {}
+        for _, scheme, _value in insertable:
+            report["identifiers_by_scheme"][scheme] = report["identifiers_by_scheme"].get(scheme, 0) + 1
+    report["identifiers"] = {"inserted" if apply else "to_insert": result["inserted"], "already_present": result["existing"], "conflicts": result["conflicts"]}
+    if apply:
+        report["identifiers_by_scheme"] = dict(con.execute("SELECT scheme, COUNT(*) FROM publication_identifiers GROUP BY scheme ORDER BY scheme").fetchall())
+
+    have = {r[0] for r in con.execute("SELECT publication_id FROM publication_keys").fetchall()} if v2 else set()
+    pub_rows = [
+        publication_key_row(pid, title, json.loads(authors) if authors else [], year)
+        for pid, title, authors, year in con.execute("SELECT publication_id, title, authors, year FROM publications ORDER BY publication_id").fetchall()
+        if pid not in have
+    ]
+    have_refs = {r[0] for r in con.execute("SELECT reference_id FROM reference_keys").fetchall()} if v2 else set()
+    ref_rows = [
+        reference_key_row(rid, pid, {"title": printed})
+        for rid, pid, printed in con.execute("SELECT reference_id, publication_id, printed_text FROM bibliography_references WHERE reference_id LIKE 'legacy_ref_%' ORDER BY reference_id").fetchall()
+        if rid not in have_refs
+    ]
+    link_sql = """SELECT r.reference_id AS reference_id, p.publication_id AS target
+        FROM bibliography_references r
+        JOIN publications p ON p.publication_id = 'legacy_pub_' || substr(r.handle, 8)
+        WHERE r.reference_id LIKE 'legacy_ref_%' AND r.handle LIKE 'legacy:%'"""
+    if v2:
+        link_sql += " AND r.reference_id NOT IN (SELECT reference_id FROM reference_links WHERE status = 'accepted')"
+    link_count = con.execute("SELECT COUNT(*) FROM (" + link_sql + ")").fetchone()[0]
+    if apply:
+        written_pub = write_key_rows(con, "publication_keys", pub_rows)
+        written_ref = write_key_rows(con, "reference_keys", ref_rows)
+        if link_count:
+            con.execute(
+                "INSERT INTO link_batches(batch_id, kind, state) VALUES (?, 'legacy_import', 'committed') ON CONFLICT DO NOTHING",
+                [LEGACY_BATCH_ID],
+            )
+            con.execute(
+                """INSERT INTO reference_links(link_id, reference_id, publication_id, method, origin, status, batch_id, accepted_reference_id)
+                   SELECT 'lnk_legacy_' || reference_id, reference_id, target, 'legacy_import', 'legacy_import', 'accepted', ?, reference_id
+                   FROM (""" + link_sql + ")",
+                [LEGACY_BATCH_ID],
+            )
+            total = con.execute("SELECT COUNT(*) FROM reference_links WHERE batch_id = ?", [LEGACY_BATCH_ID]).fetchone()[0]
+            con.execute("UPDATE link_batches SET counts = CAST(? AS JSON) WHERE batch_id = ?", [_json({"links": total}), LEGACY_BATCH_ID])
+        report["publication_keys"] = {"inserted": written_pub}
+        report["reference_keys"] = {"inserted": written_ref}
+        report["reference_links"] = {"inserted": link_count}
+    else:
+        report["publication_keys"] = {"to_insert": len(pub_rows)}
+        report["reference_keys"] = {"to_insert": len(ref_rows)}
+        report["reference_links"] = {"to_insert": link_count}
+    return report
+
+
+def backfill_author_layer(corpus_db: Path, *, apply: bool = False) -> dict[str, Any]:
+    """Recompute first-author keys from cleaned names and fill ``publication_authors``.
+
+    Fixes ``publication_keys.first_author`` rows built from raw author strings
+    such as ``A Smith 1,2`` (key ``1``), fills ``publication_keys.first_author_alt``
+    (an organisation's acronym key, e.g. ``bgr`` for ``... Resources (BGR)``), and
+    inserts ``publication_authors`` rows (cleaned and split names, no
+    affiliations) for every publication that has none, so migrated and
+    pre-front-matter publications are queryable the same way.  A stored key is
+    never overwritten with NULL or an empty key: a name that yields no key (e.g.
+    ``Regulation (EC) No 1893/2006``) keeps what is stored.  Never touches
+    ``publications.authors``.  Idempotent; the dry run (default) opens the file
+    read-only and reports the same counts.
+    """
+    store = CorpusStore(corpus_db)
+    if apply:
+        with store._connection() as con:
+            return _backfill_authors(con, apply=True)
+    with store._read_connection() as con:
+        return _backfill_authors(con, apply=False)
+
+
+def _backfill_authors(con: Any, *, apply: bool) -> dict[str, Any]:
+    tables = _table_names(con)
+    report: dict[str, Any] = {"apply": apply, "schema_version": schema_version(con)}
+    publications = [
+        (pid, title, json.loads(authors) if isinstance(authors, str) and authors else (authors or []), year)
+        for pid, title, authors, year in con.execute(
+            "SELECT publication_id, title, authors, year FROM publications ORDER BY publication_id"
+        ).fetchall()
+    ]
+    # A v3 corpus (dry run on a copy) has no first_author_alt column yet: stored alt keys read as NULL.
+    alt_column = "first_author_alt" if "first_author_alt" in _column_names(con, "publication_keys") else "NULL"
+    current = {
+        pid: (first, alt)
+        for pid, first, alt in con.execute(
+            f"SELECT publication_id, first_author, {alt_column} FROM publication_keys"
+        ).fetchall()
+    } if "publication_keys" in tables else {}
+    fixes: list[tuple[str, str, str | None]] = []
+    alt_fills: list[tuple[str, str, str | None]] = []
+    updates: dict[str, tuple[str | None, str | None]] = {}
+    kept_stored = 0
+    for pid, title, authors, year in publications:
+        if pid not in current:
+            continue
+        _, _, _, new_first, _, new_alt = publication_key_row(pid, title, authors, year)
+        old_first, old_alt = current[pid]
+        if not new_first:
+            # Never overwrite a stored key with NULL or an empty key.
+            if old_first:
+                kept_stored += 1
+            continue
+        first_change = new_first if new_first != old_first else None
+        alt_change = new_alt if new_alt and new_alt != old_alt else None
+        if first_change:
+            fixes.append((pid, first_change, old_first))
+        if alt_change:
+            alt_fills.append((pid, alt_change, old_alt))
+        if first_change or alt_change:
+            updates[pid] = (first_change, alt_change)
+    have = (
+        {r[0] for r in con.execute("SELECT DISTINCT publication_id FROM publication_authors").fetchall()}
+        if "publication_authors" in tables else set()
+    )
+    author_rows: list[list[Any]] = []
+    publications_filled = 0
+    for pid, _title, authors, _year in publications:
+        if pid in have:
+            continue
+        rows = author_rows_from_names(pid, authors)
+        if rows:
+            author_rows.extend(rows)
+            publications_filled += 1
+    report["first_author_keys"] = {"to_fix" if not apply else "fixed": len(fixes), "examples": [
+        {"publication_id": pid, "new": new, "old": old} for pid, new, old in fixes[:5]
+    ]}
+    report["first_author_alt"] = {"to_fill" if not apply else "filled": len(alt_fills), "examples": [
+        {"publication_id": pid, "new": new, "old": old} for pid, new, old in alt_fills[:5]
+    ]}
+    report["kept_stored_keys"] = kept_stored
+    report["publication_authors"] = {
+        "publications_to_fill" if not apply else "publications_filled": publications_filled,
+        "rows": len(author_rows),
+    }
+    if apply:
+        # COALESCE: a NULL never replaces a stored key, whatever the recomputed value.
+        for pid, (first, alt) in updates.items():
+            con.execute(
+                "UPDATE publication_keys SET first_author = COALESCE(?, first_author), "
+                "first_author_alt = COALESCE(?, first_author_alt) WHERE publication_id = ?",
+                [first, alt, pid],
+            )
+        for start in range(0, len(author_rows), 400):
+            chunk = author_rows[start:start + 400]
+            con.executemany(
+                "INSERT INTO publication_authors VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON))", chunk
+            )
+    return report
 
 
 def main() -> None:

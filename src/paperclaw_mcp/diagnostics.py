@@ -14,6 +14,7 @@ class Diagnostic:
     received: str | None = None
     source_text: str | None = None
     hint: str | None = None
+    field: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         values = asdict(self)
@@ -31,3 +32,49 @@ class ProposalValidationError(ValueError):
 
 def reject(code: str, message: str, **details: Any) -> None:
     raise ProposalValidationError(Diagnostic(code, message, **details))
+
+
+# Content judgments a worker may confirm instead of changing its submission.
+# Everything else (markup syntax, source preservation, scope, JSON shape,
+# evidence grounding) stays a hard check.
+CONFIRMABLE_CODES = frozenset(
+    {
+        "invalid_title_count",
+        "invalid_year_count",
+        "invalid_year",
+        "missing_bibliography_boundary",
+        "empty_bibliography_region",
+        "incomplete_bibliography_entry",
+        "ambiguous_same_line_bibliography_entries",
+        "unmarked_bibliography_text",
+        "citation_context_coverage_mismatch",
+        "summary_section_coverage_mismatch",
+        "missing_paper_summary",
+        "missing_front_matter_authors",
+    }
+)
+
+
+class Concerns:
+    """Collect confirmable content concerns during one validation.
+
+    Waived codes become warnings; every other concern is raised together by
+    ``settle`` so one retry can confirm or fix all of them.
+    """
+
+    def __init__(self, waived: frozenset[str] = frozenset()) -> None:
+        self.waived = waived
+        self.pending: list[Diagnostic] = []
+        self.warnings: list[dict[str, Any]] = []
+
+    def flag(self, code: str, message: str, **details: Any) -> None:
+        diagnostic = Diagnostic(code, message, **details)
+        if code in self.waived:
+            self.warnings.append({**diagnostic.as_dict(), "confirmed": True})
+        else:
+            self.pending.append(diagnostic)
+
+    def settle(self) -> list[dict[str, Any]]:
+        if self.pending:
+            raise ProposalValidationError(*self.pending)
+        return self.warnings

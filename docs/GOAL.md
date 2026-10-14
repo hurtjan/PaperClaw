@@ -20,10 +20,10 @@ claims rather than keeping a design diary.
 | `ingest` | PDF import through aggregated citation artifacts |
 | `markers` | Source-preserving XML-like markup fragments |
 | `citations` | Bibliography index/enrich and citation-shard aggregation |
-| `identity` | Canonical paper identities — deferred |
-| `matching` | Reference-to-paper matching — deferred |
+| `identity` | Publication identifiers; no aliases or stubs |
+| `matching` | Link-only reference-to-publication matching |
 | `revisions` | Imported revision lifecycle |
-| `integration` | Corpus publication — deferred |
+| `integration` | Corpus publication with reference links |
 | `cleaning` | Corpus repair — deferred |
 | `query` | Read-only corpus SQL — deferred |
 | `data` | Workflow store and immutable artifacts |
@@ -92,7 +92,10 @@ PDF in inbox/
   `read_task_lines`, `submit_task`, and `renew_task_lease`. A prompt, profile,
   or read-only filesystem sandbox is not enforcement. If unavailable, report
   `capability_unavailable` through `ingest_continue`; do not dispatch a broader
-  worker.
+  worker. The only exception is a run started with `isolation_waiver=True`,
+  which the server accepts only for a prepared synthetic live-ingestion root;
+  its workers are told so in their instruction and must still use only those
+  four methods and their one assigned task.
 - The server owns persistent run membership. `ingest_status` discovers
   unfinished runs; `ingest_resume` recovers only expired or unleased claims and
   never resets rounds or steals a live claim.
@@ -137,6 +140,8 @@ PDF in inbox/
   → structure-boundary markup and structure records
   → bibliography index, then optional-field enrichment on the same task
   → source-range citation shards and server aggregation
+  → reference matching after bibliography acceptance (server auto decisions,
+    worker tasks only for the uncertain band) → matches.json
   → aggregate citation artifacts and ready_to_finalize
 ```
 
@@ -237,15 +242,22 @@ indexed bibliography processing and source-range citation aggregation.
 
 ## Section: identity
 
-Canonical paper identity, readable IDs, aliases, stubs, and identifiers are
-explicitly deferred. Intake IDs and flexible bibliography IDs are workflow-local
-only.
+A publication is identified by its `publication_id`. External identifiers
+(DOI, arXiv, S2, PMID, PMCID, archived legacy ids) are lookup rows in
+`publication_identifiers`, unique per scheme and value. There are no aliases,
+stubs, readable canonical IDs, or merges. Intake IDs and flexible bibliography
+IDs remain workflow-local. A duplicate ingest of the same work is either
+skipped or published separately with a `same_work` relation.
 
 ## Section: matching
 
-Matching bibliography references or ingested main papers to canonical papers is
-explicitly deferred. No candidate generator, scorer, or match decision belongs
-in the current ingest slice.
+Matching is link-only (`docs/LINKING_DESIGN.md`): it adds `reference →
+publication` link rows and never rewrites or creates publications or
+references. The server normalizes, blocks, and scores candidates. It decides
+auto matches and clear non-matches itself, and offers only the uncertain band
+to restricted `matching` worker tasks. Those tasks choose from a frozen,
+server-offered candidate set. The coordinator never judges matches. An
+unmatched reference has no link. Corrections supersede links, never edit them.
 
 ## Section: revisions
 
@@ -258,8 +270,14 @@ beyond task submissions, and finalization records are deferred.
 
 ## Section: integration
 
-Publishing artifacts into a canonical DuckDB corpus is deferred. There is no
-integration plan, preview, commit, stub promotion, or correction API.
+`finalize_revision` publishes a ready revision into the separate corpus
+database in one transaction, together with its identifiers, matching keys, and
+reference links. Before writing, it re-validates the matching decisions against
+the current corpus. A self-match to an owned publication blocks it unless
+`on_duplicate` says otherwise. Link invariants are checked before commit, and
+any failure rolls the transaction back. Finalization always asks the user for
+permission. Stub promotion and destructive merges are out of scope. Link
+correction and rollback tools are planned.
 
 ## Section: cleaning
 
@@ -353,8 +371,11 @@ owns immutable publication.
 
 ## Section: deferred
 
-Not in the current goal: OCR; canonical identities, aliases, and stubs; matching;
-representative revisions; finalization and integration; cleaning; read-only SQL;
-HTTP/remote transport; semantic enrichment beyond optional bibliography
-enrichment; graph/search/statistics surfaces; bulk exports; and destructive paper
-merges.
+Not in the current goal: OCR; aliases, stubs, and stub promotion; representative
+revisions; HTTP/remote transport; external identifier lookups (Crossref, OpenAlex, ROR, ORCID; Semantic
+Scholar is allowed only as the explicit on-request `s2_fetch` pull, never during
+ingestion, matching, finalize or queries); semantic enrichment beyond optional bibliography
+enrichment; statistics surfaces; bulk exports; and destructive paper merges.
+Planned but not yet implemented: reverse matching (existing corpus references →
+a newly ingested paper), link correction/rollback/relink tools, and corpus-wide
+cleaning.

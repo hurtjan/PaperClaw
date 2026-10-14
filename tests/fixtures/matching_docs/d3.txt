@@ -1,0 +1,35 @@
+Evening Service Cuts and Boarding Profile Recovery
+Reeve, Tomas
+Sato, Lian
+2026
+
+Abstract
+This note studies how fictional operators recovered evening boarding profiles
+after a temporary service cut. We compare platform-level counts in the weeks
+around a scheduled interruption and describe the shape of the recovery. The
+comparison is descriptive because the interruption was not assigned.
+
+1 Introduction
+Service interruptions reshape evening travel, and the literature on late-shift
+reliability (Voss and Ilyas 2025) supplies the closest reference point for the
+recovery pattern we observe. We ask how quickly platform-level evening boardings
+returned to their pre-cut profile.
+
+2 Methods
+We obtained weekly platform counts from an operator that suspended two evening
+trips for five weeks. Recovery is reported as the share of the pre-cut profile
+reached in each of the following six weeks. No control platform is available,
+so the design is descriptive.
+
+3 Results
+Platform counts returned to roughly the pre-cut profile within four weeks. The
+slowest platform recovered within six weeks. Variation across platforms is
+small relative to the size of the interruption.
+
+4 Discussion
+Evening boarding profiles recovered quickly in this episode. The absence of a
+control condition limits inference, but the timeline is consistent with the
+reliability discussion in the reference work.
+
+References
+Voss, Elian; Ilyas, Maren. (2025). Late-Shift Transit Reliability and Fare Credit Scheme. Fictional Transport Review Preprint Series 4.

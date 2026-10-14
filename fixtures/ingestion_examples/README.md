@@ -7,11 +7,13 @@ grounded summary. Each `expected/*.md` file records the exact intended
 interpretation without prescribing a JSON schema or a task-submission format.
 
 This is a compact synthetic specification suite with an executable
-service-level simulation: run `uv run python scripts/run_synthetic_ingestion.py`.
-The runner uses trusted fixture answers through ordinary service claims, reads,
-lease renewals, and submissions, then finalizes to an isolated temporary corpus
-database and checks readback. It is neither a model-quality evaluation nor
-proof of live restricted-worker dispatch.
+fixture-answer/service-level simulation: run
+`uv run python scripts/run_synthetic_ingestion.py`. The runner uses trusted
+fixture answers through ordinary service claims, reads, lease renewals, and
+submissions, then finalizes to an isolated temporary corpus database and checks
+readback. It is neither a model-quality evaluation nor proof of live
+restricted-worker dispatch. For a reproducible Markdown run with real host workers,
+see [the live-ingestion E2E guide](../../docs/LIVE_INGESTION_E2E.md).
 
 ## What is covered
 

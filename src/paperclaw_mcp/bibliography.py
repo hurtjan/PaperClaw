@@ -4,16 +4,17 @@ import re
 import unicodedata
 from typing import Any
 
-from .diagnostics import reject
+from .diagnostics import Concerns, reject
 from .markup import (
     TOKEN,
     Element,
-    added_markers,
     ensure_preserved,
     marker_attributes,
     parse_elements,
+    reject_disallowed_markers,
     strip_markers,
 )
+from .identifiers import merge_fields
 from .patch import addressed_units, apply_fragments, render_addressed
 
 _FIELD_NAMES = {
@@ -28,6 +29,7 @@ _FIELD_NAMES = {
     "doi": "doi",
     "arxiv": "arxiv",
 }
+_EMPTY_ENRICHMENT_MIN_ENTRIES = 5
 _HANDLE = re.compile(r"bib_[a-z0-9][a-z0-9_:-]*")
 _NUMERIC_LABEL = re.compile(
     r"^\s*(?:[-*]\s*)?(?:\[(?P<bracket>\d+)\]|(?P<plain>\d+)[.)])"
@@ -46,13 +48,6 @@ def _numeric_label(printed: str) -> re.Match[str] | None:
     if plain is not None and 1800 <= int(plain) <= 2199:
         return None
     return match
-
-
-def _marker_name(marker: str) -> str:
-    match = TOKEN.fullmatch(marker)
-    if match is None:
-        return ""
-    return match.group("open") or match.group("close") or ""
 
 
 def _slug(value: str, *, words: int = 4) -> str:
@@ -88,6 +83,7 @@ def _observed_type(entries: list[Element]) -> str:
 def _validate_entry_shapes(
     entries: list[Element],
     bibliography_type: str,
+    concerns: Concerns,
 ) -> None:
     invalid: list[Element] = []
     for entry in entries:
@@ -105,7 +101,7 @@ def _validate_entry_shapes(
         elif bibliography_type == "author" and not _leading_author(entry.text):
             invalid.append(entry)
     if invalid:
-        reject(
+        concerns.flag(
             "incomplete_bibliography_entry",
             "Each bibliography marker must contain one complete entry in the declared style.",
             units=tuple(f"L{entry.first + 1}" for entry in invalid),
@@ -122,7 +118,7 @@ def _validate_entry_shapes(
         and bibliography_type in {"title", "unknown"}
     ]
     if ambiguous:
-        reject(
+        concerns.flag(
             "ambiguous_same_line_bibliography_entries",
             "Title or unknown-style entries must use separate source units.",
             units=tuple(ambiguous),
@@ -163,11 +159,14 @@ def _candidate_handle(
 
 def _canonical_handles(
     entries: list[Element],
-    bibliography_type: str,
+    bibliography_types: list[str],
 ) -> list[str]:
     counts: dict[str, int] = {}
     handles: list[str] = []
-    for ordinal, entry in enumerate(entries, 1):
+    for ordinal, (entry, bibliography_type) in enumerate(
+        zip(entries, bibliography_types, strict=True),
+        1,
+    ):
         candidate = _candidate_handle(entry, bibliography_type, ordinal)
         count = counts.get(candidate, 0) + 1
         counts[candidate] = count
@@ -248,7 +247,11 @@ def accept_bibliography_index(
     revision_id: str,
     *,
     require_coverage: bool = True,
+    waived: frozenset[str] = frozenset(),
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
+    concerns = Concerns(
+        waived if require_coverage else waived | {"unmarked_bibliography_text"}
+    )
     before = addressed_units(addressed_structure)
     after = apply_fragments(
         content,
@@ -257,13 +260,13 @@ def accept_bibliography_index(
         allow_whitespace_variance=True,
     )
     ensure_preserved(before, after)
-    for marker in added_markers(before, after):
-        if _marker_name(marker) != "bib":
-            reject(
-                "marker_not_allowed_in_bibliography_index",
-                "Bibliography indexing may add only <pc-bib> entry markers.",
-                received=marker,
-            )
+    reject_disallowed_markers(
+        before,
+        after,
+        allowed={"bib"},
+        code="marker_not_allowed_in_bibliography_index",
+        message="Bibliography indexing may add only <pc-bib> entry markers.",
+    )
 
     elements = parse_elements(after)
     entries = [element for element in elements if element.name == "bib"]
@@ -285,12 +288,34 @@ def accept_bibliography_index(
             )
 
     missing = _unmarked_units(after, structure_records, elements)
-    if require_coverage and missing:
-        reject(
+    if missing:
+        concerns.flag(
             "unmarked_bibliography_text",
             "Nonblank bibliography text remains outside a bibliography entry.",
             units=missing,
         )
+
+    # Each region is typed on its own, so a paper may combine, say, numeric
+    # chapter notes with an author-year reference list.
+    region_types: dict[str, str] = {}
+    for region in structure_records["bibliographies"]:
+        region_entries = [
+            entry
+            for entry in entries
+            if _region_for(structure_records, entry) is region
+        ]
+        region_declared = region.get("type", "unknown")
+        region_observed = _observed_type(region_entries)
+        region_resolved = (
+            region_observed if region_declared == "unknown" else region_declared
+        )
+        if region_declared not in {"unknown", "mixed"} and region_observed not in {
+            "unknown",
+            region_declared,
+        }:
+            region_resolved = "mixed"
+        _validate_entry_shapes(region_entries, region_resolved, concerns)
+        region_types[region["region_id"]] = region_resolved
 
     declared_types = {
         region.get("type", "unknown")
@@ -298,16 +323,20 @@ def accept_bibliography_index(
     }
     declared = declared_types.pop() if len(declared_types) == 1 else "mixed"
     observed = _observed_type(entries)
-    resolved = observed if declared == "unknown" else declared
-    if declared not in {"unknown", "mixed"} and observed not in {
-        "unknown",
-        declared,
-    }:
-        resolved = "mixed"
-    _validate_entry_shapes(entries, resolved)
+    resolved_types = set(region_types.values())
+    resolved = resolved_types.pop() if len(resolved_types) == 1 else "mixed"
 
     ordered = sorted(entries, key=lambda item: (item.first, item.open_start))
-    handles = _canonical_handles(ordered, resolved)
+    handles = _canonical_handles(
+        ordered,
+        [
+            region_types.get(
+                (_region_for(structure_records, entry) or {}).get("region_id", ""),
+                resolved,
+            )
+            for entry in ordered
+        ],
+    )
     canonical = _replace_entry_handles(after, ordered, handles)
     canonical_entries = [
         element
@@ -323,6 +352,9 @@ def accept_bibliography_index(
                 f"L{index + 1}"
                 for index in range(entry.first, entry.last + 1)
             ],
+            "region_id": (_region_for(structure_records, entry) or {}).get(
+                "region_id"
+            ),
             "fields": {},
             "status": "indexed",
         }
@@ -341,18 +373,10 @@ def accept_bibliography_index(
             "declared": declared,
             "observed": observed,
             "resolved": resolved,
+            "regions": region_types,
         },
         "references": references,
-        "warnings": (
-            [
-                {
-                    "code": "unmarked_bibliography_text",
-                    "source_units": list(missing),
-                }
-            ]
-            if missing
-            else []
-        ),
+        "warnings": concerns.settle(),
     }
     return (
         render_addressed(canonical),
@@ -403,13 +427,13 @@ def accept_bibliography_enrichment(
         allow_whitespace_variance=True,
     )
     ensure_preserved(before, after)
-    for marker in added_markers(before, after):
-        if _marker_name(marker) not in _FIELD_NAMES:
-            reject(
-                "marker_not_allowed_in_bibliography_enrichment",
-                "Bibliography enrichment may add only optional metadata field markers.",
-                received=marker,
-            )
+    reject_disallowed_markers(
+        before,
+        after,
+        allowed=set(_FIELD_NAMES),
+        code="marker_not_allowed_in_bibliography_enrichment",
+        message="Bibliography enrichment may add only optional metadata field markers.",
+    )
 
     existing_fields = {
         (element.name, element.text, element.first, element.last)
@@ -443,6 +467,7 @@ def accept_bibliography_enrichment(
         for reference in indexed_records["references"]
     }
     references: list[dict[str, Any]] = []
+    worker_field_count = 0
     for entry in entries:
         handle = entry.attributes.get("id", "")
         if handle not in prior:
@@ -476,15 +501,27 @@ def accept_bibliography_enrichment(
                     and len(value) == 4
                     else value
                 )
+        merged, field_sources = merge_fields(normalized_fields, entry.text)
         references.append(
             {
                 **prior[handle],
                 "printed_text": entry.text,
-                "fields": normalized_fields,
+                "fields": merged,
+                "field_sources": field_sources,
                 "status": "enriched" if normalized_fields else "indexed",
             }
         )
+        worker_field_count += bool(normalized_fields)
 
+    warnings = list(indexed_records.get("warnings") or [])
+    if len(references) >= _EMPTY_ENRICHMENT_MIN_ENTRIES and not worker_field_count:
+        warnings.append(
+            {
+                "code": "bibliography_enrichment_empty",
+                "message": "The worker marked no metadata fields; fields come from the server parser only.",
+                "entries": len(references),
+            }
+        )
     records = {
         **indexed_records,
         "document": {
@@ -493,14 +530,13 @@ def accept_bibliography_enrichment(
             "status": "complete",
         },
         "references": references,
+        "warnings": warnings,
     }
     return (
         render_addressed(after),
         records,
         {
             "bibliography_entries": len(references),
-            "enriched_entries": sum(
-                bool(reference["fields"]) for reference in references
-            ),
+            "enriched_entries": worker_field_count,
         },
     )

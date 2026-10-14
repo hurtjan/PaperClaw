@@ -1,8 +1,8 @@
 # Structure and bibliography-boundary task
 
 Mark the printed document title, optional document authors and year, every
-section heading, and the exact outer boundaries of each References or
-Bibliography region. Return only addressed markup fragments.
+section heading, and the exact outer boundaries of each reference list region.
+Return only addressed markup fragments.
 
 Use only the four task MCP tools on this task ID. Call `get_task(task_id)` once
 per attempt, read the assigned source ranges with `read_task_lines` in windows
@@ -24,9 +24,25 @@ Final printed reference.</pc-bibliography>
 ```
 
 The bibliography opening and closing fragments mark one continuous region; do
-not copy the intervening lines into the response. Put `<pc-bibliography>`
-immediately before its printed heading and `</pc-bibliography>` immediately
-after the final printed bibliography character.
+not copy the intervening lines into the response.
+
+A reference list is the printed list of works the paper cites or recommends,
+whatever its heading says: "References", "Bibliography", "Works cited",
+"Literature", "Further reading", "Sources", "Notes and references", or a
+heading in another language. Decide by content (a run of bibliographic
+entries), not by the heading wording.
+
+- Put `<pc-bibliography>` immediately before the list's printed heading and
+  mark that heading with a nested `<pc-heading>` inside the region, as the
+  first thing in the region.
+- If the list has no printed heading, open the region immediately before its
+  first entry. Do not invent a heading.
+- Put `</pc-bibliography>` immediately after the final printed character of
+  the list's final entry.
+- If the paper has several separate lists (for example one per chapter, or
+  notes followed by references), mark each one as its own region. Do not
+  merge them, and do not include body text between them.
+- Footnotes or endnotes that are mostly commentary are not a reference list.
 
 Bibliography `type` is a hint for downstream workers. Use one of:
 
@@ -44,7 +60,17 @@ Rules:
 - Document author and year markers are optional when unclear.
 - Mark at most one printed four-digit document year.
 - Mark every printed section heading with paired `<pc-heading>` tags.
-- Mark every bibliography region, including its heading and all entries.
+- Mark every reference list region, including its heading and all entries.
 - Do not add bibliography-item, bibliography-field, or citation markers.
 - After `retry_required`, reacquire the task and correct the reported structure.
+- If the paper has no reference list, mark none. The server will ask you to
+  confirm; if the paper really has none, resubmit unchanged with `confirm=true`.
 - Never rewrite, correct, join, split, or omit source text.
+
+## Ending the task
+
+Always end by calling `submit_task`: with your answer, or, if you cannot
+complete the task, with `decline={"code": ..., "reason": "<short why>"}` and
+content `""`. Never stop without submitting. Codes: `cannot_complete` (any
+task) and, on the structure task only, `not_a_paper` (the source is not a
+scholarly paper, for example a bare list of IDs). A decline ends your claim.

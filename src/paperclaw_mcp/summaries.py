@@ -4,9 +4,9 @@ import json
 import re
 from typing import Any
 
-from .diagnostics import reject
+from .diagnostics import Concerns, Diagnostic, ProposalValidationError, reject
 from .markup import strip_markers
-from .patch import addressed_units
+from .patch import addressed_units, canonical_substring
 
 
 def _object(content: str) -> dict[str, Any]:
@@ -31,11 +31,68 @@ def _unit_number(unit: Any) -> int | None:
     return int(unit[1:])
 
 
+def _evidence_block(
+    block: Any,
+    *,
+    visible_lines: list[str],
+    allowed_lines: set[int],
+    field: str,
+) -> dict[str, Any]:
+    if not isinstance(block, dict) or set(block) != {"source_units", "quote"}:
+        reject(
+            "invalid_summary_evidence",
+            "Each evidence block must contain exactly source_units and quote.",
+        )
+    raw_units = block["source_units"]
+    if not isinstance(raw_units, list) or not raw_units:
+        reject(
+            "invalid_source_units",
+            "Evidence source_units must be a non-empty list.",
+        )
+    numbers = [_unit_number(unit) for unit in raw_units]
+    if any(number is None for number in numbers):
+        reject(
+            "invalid_source_units",
+            "Evidence source_units must contain L-number anchors.",
+        )
+    line_numbers = [number for number in numbers if number is not None]
+    if line_numbers != list(range(line_numbers[0], line_numbers[-1] + 1)):
+        reject(
+            "noncontiguous_source_units",
+            "Evidence source_units must be unique and contiguous.",
+            units=tuple(str(unit) for unit in raw_units),
+        )
+    if any(number not in allowed_lines for number in line_numbers):
+        reject(
+            "source_evidence_outside_task_scope",
+            "Summary evidence uses source units outside this task's ranges.",
+            units=tuple(str(unit) for unit in raw_units),
+        )
+    source_text = "\n".join(visible_lines[number - 1] for number in line_numbers)
+    quote = block["quote"]
+    canonical = canonical_substring(source_text, quote) if isinstance(quote, str) else None
+    if canonical is None:
+        reject(
+            "source_evidence_mismatch",
+            "Evidence quote must be one exact, unambiguous substring of its source units.",
+            units=tuple(str(unit) for unit in raw_units),
+            source_text=source_text,
+            received=quote if isinstance(quote, str) else None,
+            hint=(
+                "Remove all pc-* tags (keep their inner text) and any [L#] "
+                "prefix; quote an exact substring of the visible source text."
+            ),
+            field=field,
+        )
+    return {"source_units": list(raw_units), "quote": canonical}
+
+
 def _evidence(
     value: Any,
     *,
     visible_lines: list[str],
     allowed_lines: set[int],
+    label: str = "evidence",
 ) -> list[dict[str, Any]]:
     if not isinstance(value, list) or not value:
         reject(
@@ -43,48 +100,22 @@ def _evidence(
             "Every summary must cite at least one exact source evidence block.",
         )
     result: list[dict[str, Any]] = []
-    for block in value:
-        if not isinstance(block, dict) or set(block) != {"source_units", "quote"}:
-            reject(
-                "invalid_summary_evidence",
-                "Each evidence block must contain exactly source_units and quote.",
+    failures: list[Diagnostic] = []
+    for index, block in enumerate(value, 1):
+        try:
+            result.append(
+                _evidence_block(
+                    block,
+                    visible_lines=visible_lines,
+                    allowed_lines=allowed_lines,
+                    field=f"{label} #{index}",
+                )
             )
-        raw_units = block["source_units"]
-        if not isinstance(raw_units, list) or not raw_units:
-            reject(
-                "invalid_source_units",
-                "Evidence source_units must be a non-empty list.",
-            )
-        numbers = [_unit_number(unit) for unit in raw_units]
-        if any(number is None for number in numbers):
-            reject(
-                "invalid_source_units",
-                "Evidence source_units must contain L-number anchors.",
-            )
-        line_numbers = [number for number in numbers if number is not None]
-        if line_numbers != list(range(line_numbers[0], line_numbers[-1] + 1)):
-            reject(
-                "noncontiguous_source_units",
-                "Evidence source_units must be unique and contiguous.",
-                units=tuple(str(unit) for unit in raw_units),
-            )
-        if any(number not in allowed_lines for number in line_numbers):
-            reject(
-                "source_evidence_outside_task_scope",
-                "Summary evidence uses source units outside this task's ranges.",
-                units=tuple(str(unit) for unit in raw_units),
-            )
-        source_text = "\n".join(visible_lines[number - 1] for number in line_numbers)
-        quote = block["quote"]
-        if not isinstance(quote, str) or not quote or source_text.count(quote) != 1:
-            reject(
-                "source_evidence_mismatch",
-                "Evidence quote must be one exact, unambiguous substring of its source units.",
-                units=tuple(str(unit) for unit in raw_units),
-                source_text=source_text,
-                received=quote if isinstance(quote, str) else None,
-            )
-        result.append({"source_units": list(raw_units), "quote": quote})
+        except ProposalValidationError as exc:
+            # Keep scanning so one retry can fix every failing evidence block.
+            failures.extend(exc.diagnostics)
+    if failures:
+        raise ProposalValidationError(*failures)
     return result
 
 
@@ -132,6 +163,11 @@ def _summary_record(
             value["evidence"],
             visible_lines=visible_lines,
             allowed_lines=allowed_lines,
+            label=(
+                f"{expected_section_id} evidence"
+                if expected_section_id is not None
+                else "paper evidence"
+            ),
         ),
         "limitations": [item.strip() for item in limitations],
     }
@@ -147,8 +183,11 @@ def accept_summaries(
     allowed_ranges: list[dict[str, int]],
     content: str,
     revision_id: str,
+    *,
+    waived: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Validate one paper or bounded section-summary task."""
+    concerns = Concerns(waived)
     payload = _object(content)
     visible_lines = [
         strip_markers(line)
@@ -165,23 +204,33 @@ def accept_summaries(
                 "invalid_summary_payload",
                 "The paper-summary task must return exactly one paper object.",
             )
-        paper = _summary_record(
-            payload["paper"],
-            visible_lines=visible_lines,
-            allowed_lines=allowed_lines,
-            expected_section_id=None,
-        )
+        if payload["paper"] is None:
+            concerns.flag(
+                "missing_paper_summary",
+                "The paper summary is null. Return a source-grounded paper "
+                "summary; confirm only if the paper cannot be summarized.",
+            )
+            paper = None
+        else:
+            paper = _summary_record(
+                payload["paper"],
+                visible_lines=visible_lines,
+                allowed_lines=allowed_lines,
+                expected_section_id=None,
+            )
+        warnings = concerns.settle()
         return (
             {
                 "document": {
                     "revision_id": revision_id,
                     "stage": "summaries",
-                    "status": "complete",
+                    "status": "complete" if paper is not None else "missing",
                 },
                 "paper": paper,
                 "sections": [],
+                "warnings": warnings,
             },
-            {"paper_summaries": 1, "section_summaries": 0},
+            {"paper_summaries": int(paper is not None), "section_summaries": 0},
         )
 
     if assignment_kind != "sections":
@@ -193,6 +242,7 @@ def accept_summaries(
         )
     expected_ids = [section["section_id"] for section in assigned_sections]
     submitted_by_id: dict[str, Any] = {}
+    duplicated = False
     for item in payload["sections"]:
         if not isinstance(item, dict) or not isinstance(item.get("section_id"), str):
             reject(
@@ -200,28 +250,36 @@ def accept_summaries(
                 "Every section summary must include its assigned section_id.",
             )
         if item["section_id"] in submitted_by_id:
-            reject(
-                "summary_section_coverage_mismatch",
-                "Return exactly one summary for each assigned section_id.",
-            )
+            duplicated = True
+            continue
         submitted_by_id[item["section_id"]] = item
-    if set(submitted_by_id) != set(expected_ids):
-        reject(
+    if duplicated or set(submitted_by_id) != set(expected_ids):
+        concerns.flag(
             "summary_section_coverage_mismatch",
             "Return exactly one summary for each assigned section_id and no others.",
             expected=" ".join(expected_ids),
             received=" ".join(submitted_by_id),
         )
 
-    records = [
-        _summary_record(
-            submitted_by_id[section_id],
-            visible_lines=visible_lines,
-            allowed_lines=allowed_lines,
-            expected_section_id=section_id,
-        )
-        for section_id in expected_ids
-    ]
+    records: list[dict[str, Any]] = []
+    failures: list[Diagnostic] = []
+    for section_id in expected_ids:
+        if section_id not in submitted_by_id:
+            continue
+        try:
+            records.append(
+                _summary_record(
+                    submitted_by_id[section_id],
+                    visible_lines=visible_lines,
+                    allowed_lines=allowed_lines,
+                    expected_section_id=section_id,
+                )
+            )
+        except ProposalValidationError as exc:
+            # Report every failing section at once so one retry can fix them all.
+            failures.extend(exc.diagnostics)
+    if failures:
+        raise ProposalValidationError(*failures)
     return (
         {
             "document": {
@@ -231,6 +289,7 @@ def accept_summaries(
             },
             "paper": None,
             "sections": records,
+            "warnings": concerns.settle(),
         },
         {"paper_summaries": 0, "section_summaries": len(records)},
     )

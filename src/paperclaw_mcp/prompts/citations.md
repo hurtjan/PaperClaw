@@ -6,9 +6,16 @@ from a validated declaration and used only as a hint, and a revision-local
 bibliography reference catalog. Bibliography ranges are excluded. Return only
 addressed markup fragments.
 
+When the paper has several reference lists, the catalog gives each reference
+a `region_id` and lists the regions with their headings and line ranges.
+Resolve each citation against the list that belongs to it, usually the list
+of the chapter or part the citation appears in; the same printed label (such
+as `[1]`) can appear in several lists with different handles.
+
 Use only the four task MCP tools on this task ID. Call `get_task(task_id)` once
 per attempt, read every allowed range with `read_task_lines` in windows of at
-most 200 lines, and renew the lease before it expires.
+most 200 lines, and renew the lease before it expires. Each read must fit
+entirely inside one allowed range; read multiple ranges one at a time.
 
 Resolved single reference:
 
@@ -63,7 +70,9 @@ Rules:
 - Preserve citation punctuation.
 - Do not mark ordinary years, percentages, equations, table or figure
   references, or question numbers.
-- Never add or modify structure or bibliography markers.
+- Never add or modify structure or bibliography markers, and never repeat a
+  `pc-*` marker that is already in the source (such as `<pc-heading>`); add only
+  `<pc-cite>` and `</pc-cite>`.
 - When one source line contains separated citations, submit each complete
   `<pc-cite>...</pc-cite>` element on its own response line under the same
   address header. The MCP anchors and stitches them independently.
@@ -71,3 +80,10 @@ Rules:
   or corrected fragments; do not resubmit accepted fragments.
 - An empty submission is valid when the assigned range has no citations.
 - Never rewrite, correct, join, split, or omit source text inside a marked span.
+
+## Ending the task
+
+Always end by calling `submit_task`: with your answer, or, if you cannot
+complete the task, with `decline={"code": ..., "reason": "<short why>"}` and
+content `""`. Never stop without submitting.
+The decline code here is `cannot_complete`. A decline ends your claim.

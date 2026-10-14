@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass
 import re
 
@@ -21,6 +22,9 @@ ELEMENT_NAMES = (
     "doi",
     "arxiv",
     "cite",
+    "affil",
+    "orcid",
+    "email",
 )
 BIBLIOGRAPHY_TYPES = {
     "numeric",
@@ -39,6 +43,8 @@ TOKEN = re.compile(
 _ATTRIBUTE = re.compile(r' ([a-z][a-z-]*)="([^"<>\r\n]*)"')
 _POTENTIAL_MARKER = re.compile(r"</?pc-[^>\r\n]*(?:>|$)")
 _ALLOWED_ATTRIBUTES = {
+    "author": {"affils"},
+    "affil": {"key"},
     "bibliography": {"type"},
     "bib": {"id"},
     "cite": {"ref", "refs", "resolution"},
@@ -125,6 +131,45 @@ def added_markers(before: list[str], after: list[str]) -> list[str]:
         match.group(0) for line in after for match in TOKEN.finditer(line)
     )
     return list((accepted - existing).elements())
+
+
+def marker_name(marker: str) -> str:
+    match = TOKEN.fullmatch(marker)
+    if match is None:
+        return ""
+    return match.group("open") or match.group("close") or ""
+
+
+def added_marker_locations(
+    before: list[str], after: list[str]
+) -> list[tuple[int, str]]:
+    """Return (1-based line, marker) for every marker the submission added."""
+    located: list[tuple[int, str]] = []
+    for index, (old, new) in enumerate(zip(before, after), 1):
+        existing = Counter(match.group(0) for match in TOKEN.finditer(old))
+        accepted = Counter(match.group(0) for match in TOKEN.finditer(new))
+        located.extend(
+            (index, marker) for marker in (accepted - existing).elements()
+        )
+    return located
+
+
+def reject_disallowed_markers(
+    before: list[str],
+    after: list[str],
+    *,
+    allowed: Collection[str],
+    code: str,
+    message: str,
+) -> None:
+    """Reject every added marker outside ``allowed``, naming its line and text."""
+    diagnostics = [
+        Diagnostic(code, message, units=(f"L{line}",), received=marker)
+        for line, marker in added_marker_locations(before, after)
+        if marker_name(marker) not in allowed
+    ]
+    if diagnostics:
+        raise ProposalValidationError(*diagnostics)
 
 
 def ensure_preserved(before: list[str], after: list[str]) -> None:

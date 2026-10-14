@@ -80,6 +80,26 @@ def _whitespace_matches(
     ]
 
 
+def canonical_substring(source: str, text: str) -> str | None:
+    """Return the unique source slice equal to ``text`` up to whitespace runs.
+
+    Models cannot emit U+00A0 and collapse or alter whitespace runs, so a
+    submitted quote may differ from the source only by whitespace. The exact
+    source slice is returned so stored evidence always equals the source.
+    ``None`` means no match or an ambiguous one.
+    """
+    if not text:
+        return None
+    if source.count(text) == 1:
+        return text
+    if source.count(text) > 1:
+        return None
+    matches = _whitespace_matches(source, text, 0, len(source))
+    if len(matches) != 1:
+        return None
+    return source[matches[0][0] : matches[0][1]]
+
+
 def _whitespace_boundaries(submitted: str, canonical: str) -> list[int] | None:
     boundaries = [-1] * (len(submitted) + 1)
     submitted_offset = canonical_offset = 0

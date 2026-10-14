@@ -1,0 +1,40 @@
+{
+  "fixture": "The Lantern Network: A Small Synthetic Study",
+  "source": "source.md",
+  "staged_inbox_file": "lantern-network-synthetic.md",
+  "document": {
+    "title": "The Lantern Network: A Small Synthetic Study",
+    "authors": ["Mira Vale", "Tomas Reed"],
+    "year": 2025,
+    "heading_hierarchy": [
+      ["Abstract"],
+      ["1. Background"],
+      ["1. Background", "1.1 A bounded question"],
+      ["2. Design and observations"],
+      ["2. Design and observations", "2.1 What the measure captures"],
+      ["3. Descriptive results"],
+      ["3. Descriptive results", "3.1 Limits of interpretation"],
+      ["References"]
+    ]
+  },
+  "bibliography": {
+    "style": "author_year",
+    "entries": [
+      {"key": "vale_2021", "author": "Vale, Mira", "year": 2021},
+      {"key": "reed_2022", "author": "Reed, Tomas", "year": 2022}
+    ]
+  },
+  "citation_anchor_basis": "Each citation is located by its unique literal source.md fragment and named section; anchors are not PDF extraction line numbers.",
+  "citations": [
+    {"text": "(Vale, 2021)", "section": "1. Background", "source_anchor": "trusted guidance (Vale, 2021)", "references": ["vale_2021"]},
+    {"text": "Reed (2022)", "section": "1.1 A bounded question", "source_anchor": "session. Reed (2022)", "references": ["reed_2022"]},
+    {"text": "Vale (2021)", "section": "1.1 A bounded question", "source_anchor": "while Vale (2021) describes the volunteer role", "references": ["vale_2021"]},
+    {"text": "(Vale, 2021; Reed, 2022)", "section": "3. Descriptive results", "source_anchor": "causal impact (Vale, 2021; Reed, 2022)", "references": ["vale_2021", "reed_2022"]}
+  ],
+  "descriptive_claims": [
+    {"claim": "11 of 15 returned forms said advice was easier to locate", "denominator": "15 returned forms", "limitation": "descriptive; no comparison group; no causal impact claim"},
+    {"claim": "24 invitations and 15 completed follow-up forms", "denominator": "24 invitations", "limitation": "missing forms remain unknown"}
+  ],
+  "references_heading_after_main_text": true,
+  "references_entry_count": 2
+}

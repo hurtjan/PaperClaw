@@ -10,6 +10,14 @@ from paperclaw_mcp.service import IngestService
 def test_run_debug_survives_restart_and_correlates_worker_calls(ingest_service: IngestService) -> None:
     run = ingest_service.ingest(debug=True)
     task_id = run["ready_tasks"][0]["task_id"]
+    instruction = run["ready_tasks"][0]["worker_instruction"]
+    assert instruction == (
+        "You are a PaperClaw task agent. For run ID "
+        f"{run['run_id']}, pull assigned task ID {task_id} with get_task and execute "
+        "that task. Do nothing else."
+    )
+    global_ready = next(item for item in ingest_service.ready_tasks() if item["task_id"] == task_id)
+    assert global_ready["worker_instruction"] == instruction
     restarted = IngestService(ingest_service.settings)
     task = restarted.get_task(task_id)
     result = restarted.read_task_lines(task_id, 1, 2, task["claim_token"])

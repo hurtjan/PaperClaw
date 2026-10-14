@@ -1,9 +1,22 @@
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from paperclaw_mcp.config import Settings
 from paperclaw_mcp.service import ExtractedPdf, IngestService
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _offers_do_not_hide_tasks() -> Iterator[None]:
+    """Most tests poll the ready list repeatedly; disable offer suppression.
+
+    Tests of the once-only hand-out (tests/test_task_offers.py and the compact
+    snapshot tests) set ``service.offer_seconds`` explicitly.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PAPERCLAW_OFFER_SECONDS", "0")
+        yield
 
 
 @pytest.fixture

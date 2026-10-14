@@ -1,0 +1,36 @@
+Platform Signage and Evening Boarding Accuracy
+Ilyas, Maren
+Reeve, Tomas
+Sato, Lian
+2026
+
+Abstract
+This study measures how redesigned platform signage changed evening boarding
+accuracy at fictional interchange platforms. We score boarding accuracy as the
+share of riders who reach the intended service within the published dwell time.
+Wayfinding revisions are associated with a small accuracy gain, although the
+rollout was not randomized.
+
+1 Introduction
+Signage and fare design are the two levers most often discussed in transit
+planning. Reliability work on late-shift service (Voss, Ilyas, and Nadir 2026)
+frames the demand side; here we examine the information side. We ask whether a
+signage revision coincided with more accurate evening boarding.
+
+2 Methods
+We observed eight interchange platforms for twelve weeks before and after a
+signage revision. Boarding accuracy is the share of riders reaching the
+intended service inside the published dwell time. The precincts differ in
+layout, so we report the change as an association.
+
+3 Results
+Accuracy rose from 0.86 to 0.90 on redesigned platforms and was flat on
+comparison platforms. The gap is consistent with the wayfinding hypothesis but
+does not isolate it from concurrent schedule changes.
+
+4 Discussion
+Redesigned signage coincided with a modest accuracy gain. The result is useful
+for wayfinding planning and should not be treated as causal evidence.
+
+References
+Voss, Elian; Ilyas, Maren; Nadir, Priya. (2026). Late-Shift Transit Reliability and Fare Credits. Harborstead Transit Studies 7(2), 5-24. https://doi.org/10.5555/imagined.lstr.2026.7

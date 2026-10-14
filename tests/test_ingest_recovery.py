@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ctx_helpers import judgments
+from fm_helpers import answer_front_matter
 from paperclaw_mcp.config import Settings
 from paperclaw_mcp.markup import strip_markers
 from paperclaw_mcp.patch import addressed_units
@@ -45,6 +47,9 @@ def _finish_structured_enrichment(service: IngestService) -> None:
     while service.ready_tasks():
         task_info = service.ready_tasks()[0]
         task_id = task_info["task_id"]
+        if task_info["stage"] == "front_matter":
+            answer_front_matter(service, task_id)
+            continue
         task = service.get_task(task_id)
         revision_id = task_info["revision_id"]
         visible = [
@@ -55,27 +60,7 @@ def _finish_structured_enrichment(service: IngestService) -> None:
         ]
         assignment = task["assignment"]
         if assignment["kind"] == "citation_contexts":
-            payload = {
-                "contexts": [
-                    {
-                        "occurrence_id": item["occurrence_id"],
-                        "context": {
-                            "before": None,
-                            "current": {
-                                "source_units": item["source_units"],
-                                "text": "\n".join(
-                                    visible[int(unit[1:]) - 1]
-                                    for unit in item["source_units"]
-                                ),
-                            },
-                            "after": None,
-                        },
-                        "summary": "The source uses this citation in the marked statement.",
-                        "uncertainty": None,
-                    }
-                    for item in assignment["occurrences"]
-                ]
-            }
+            payload = judgments(assignment)
         elif assignment["kind"] == "paper":
             line = task["source"]["allowed_ranges"][0]["start_line"]
             payload = {
@@ -127,7 +112,7 @@ def test_empty_ready_queue_with_live_claim_is_waiting(
     assert restarted.ingest_resume(run["run_id"])["state"] == "waiting"
 
 
-def test_expired_claim_recovery_rejects_old_worker_without_spending_attempt(
+def test_expired_claim_recovery_rejects_old_worker_and_counts_the_attempt(
     ingest_service: IngestService,
 ) -> None:
     run = ingest_service.ingest()
@@ -140,7 +125,9 @@ def test_expired_claim_recovery_rejects_old_worker_without_spending_attempt(
     assert resumed["state"] == "runnable"
     replacement = restarted.get_task(task_id)
     assert replacement["claim_token"] != original["claim_token"]
-    assert replacement["attempt"] == original["attempt"] == 1
+    # Lease expiry costs the silent worker an attempt.
+    assert original["attempt"] == 1
+    assert replacement["attempt"] == 2
     assert restarted.submit_task(
         task_id,
         _STRUCTURE,
@@ -153,20 +140,33 @@ def test_expired_claim_recovery_rejects_old_worker_without_spending_attempt(
     )["outcome"] == "accepted"
 
 
-def test_hard_structure_failure_has_eight_attempts(
+def test_hard_structure_failure_degrades_after_eight_attempts(
     ingest_service: IngestService,
 ) -> None:
     run = ingest_service.ingest()
     task_id = run["ready_tasks"][0]["task_id"]
-    result = None
-    for attempt in range(1, 9):
+    for attempt in range(1, 8):
         task = ingest_service.get_task(task_id)
         assert task["max_attempts"] == 8
         result = ingest_service.submit_task(task_id, "", task["claim_token"])
+        assert result["outcome"] == "retry_required"
         assert result["attempt"] == attempt
-    assert result is not None
-    assert result["outcome"] == "aborted"
-    assert ingest_service.ingest_status(run["run_id"])["state"] == "blocked"
+
+    task = ingest_service.get_task(task_id)
+    result = ingest_service.submit_task(task_id, "", task["claim_token"])
+
+    # The paper keeps going with an empty structure instead of blocking the run.
+    assert result["outcome"] == "accepted_with_warnings"
+    status = ingest_service.ingest_status(run["run_id"])
+    assert status["state"] == "runnable"
+    assert status["blockers"] == []
+    codes = {
+        (issue["code"], issue["resolution"])
+        for issue in status["review"][0]["issues"]
+    }
+    assert ("empty_fragment_response", "retries_exhausted") in codes
+    assert ("invalid_title_count", "accepted_by_server") in codes
+    assert ("no_bibliography", "stage_skipped") in codes
 
 
 def test_repeated_missing_bibliography_boundary_is_derived(
@@ -190,6 +190,13 @@ def test_repeated_missing_bibliography_boundary_is_derived(
         first["claim_token"],
     )["outcome"] == "retry_required"
     second = ingest_service.get_task(task_id)
+    retry_instruction = " ".join(
+        item["instruction"] for item in second["previous_attempt"]["diagnostics"]
+    )
+    assert "complete corrected structure markup" in retry_instruction
+    assert "no structure fragments are retained" in retry_instruction
+    assert "exact contiguous source text" in retry_instruction
+    assert "complete title and bibliography markers" in retry_instruction
     result = ingest_service.submit_task(
         task_id,
         content,
@@ -226,6 +233,11 @@ def test_repeated_bibliography_failure_degrades_with_warning(
         first["claim_token"],
     )["outcome"] == "retry_required"
     second = ingest_service.get_task(bibliography_id)
+    retry_instruction = " ".join(
+        item["instruction"] for item in second["previous_attempt"]["diagnostics"]
+    )
+    assert "Correct only unresolved fragments" in retry_instruction
+    assert "accepted fragments are retained" in retry_instruction
     fallback = ingest_service.submit_task(
         bibliography_id,
         bad,
@@ -342,7 +354,7 @@ def test_citation_ranges_are_sharded_and_aggregated(tmp_path: Path) -> None:
         task["claim_token"],
     )["outcome"] == "accepted"
 
-    citation_tasks = service.ready_tasks()
+    citation_tasks = [t for t in service.ready_tasks() if t["stage"] == "citations"]
     assert [task["phase"] for task in citation_tasks] == ["main", "main", "main"]
     assert len(citation_tasks) == 3
     artifacts = []
@@ -376,4 +388,9 @@ def test_worker_report_does_not_override_database_acceptance(
         run["run_id"],
         [{"task_id": structure_id, "outcome": "completed"}],
     )
-    assert reported["state"] == "waiting"
+    # A `completed` report for a task still running means the worker ended
+    # without submitting: the claim is freed (never accepted) and re-offered.
+    assert reported["released_task_ids"] == [structure_id]
+    assert reported["state"] == "runnable"
+    assert reported["task_counts"]["retry_required"] == 1
+    assert reported["task_counts"]["accepted"] == 0

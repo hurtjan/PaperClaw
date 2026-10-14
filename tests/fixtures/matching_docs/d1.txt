@@ -1,0 +1,39 @@
+Late-Shift Transit Reliability and Fare Credits
+Voss, Elian
+Ilyas, Maren
+Nadir, Priya
+2026
+
+Abstract
+This report examines whether a weekday fare-credit pilot coincided with later
+evening boardings on a fictional municipal transit network. We compare eligible
+and ineligible routes before and after the credit began. The design is
+observational, so the estimate is reported as an association rather than a
+causal claim.
+
+1 Introduction
+Late-shift workers often face thin evening service. Prior work links platform
+signage to boarding accuracy (Ilyas, Reeve, and Sato 2026) and treats fare
+timing as a planning lever. We ask whether a small weekday credit coincided
+with later boardings in the fictional city of Harborstead while keeping the
+operational distinction between eligible and ineligible routes.
+
+2 Methods
+Harborstead Transit offered a two-unit credit on eligible routes from 22:00 to
+01:00, Monday through Thursday, beginning 1 March 2025. We assembled weekly tap
+counts for eight eligible and six ineligible routes. We report a difference in
+differences estimate and do not treat it as causal.
+
+3 Results
+Mean late-shift boardings on eligible routes rose from 1,248 to 1,328 per week,
+while ineligible routes were unchanged. The estimated change is descriptive and
+should not be read as the effect of the credit alone.
+
+4 Discussion
+The pilot coincided with a modest rise in late-shift boardings. Route
+eligibility, seasonal service changes, and voluntary survey participation limit
+inference. Platform signage research remains the closest antecedent for
+boarding accuracy, but the mechanism here is not isolated.
+
+References
+Ilyas, Maren; Reeve, Tomas; Sato, Lian. (2026). Platform Signage and Evening Boarding Accuracy. Journal of Imagined Transit Operations 9(1), 12-27.

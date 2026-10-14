@@ -3,17 +3,40 @@
     "paperclaw-coordinator": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "paperclaw-coordinator"]
+      "args": ["run", "paperclaw-coordinator"],
+      "env": {
+        "PAPERCLAW_PROJECT_ROOT": "${PAPERCLAW_PROJECT_ROOT:-.}",
+        "PAPERCLAW_CORPUS_DATABASE": "${PAPERCLAW_CORPUS_DATABASE:-}",
+        "PAPERCLAW_DEBUG": "${PAPERCLAW_DEBUG:-}",
+        "PAPERCLAW_TASK_LEASE_SECONDS": "${PAPERCLAW_TASK_LEASE_SECONDS:-}",
+        "PAPERCLAW_MAX_ATTEMPT_SECONDS": "${PAPERCLAW_MAX_ATTEMPT_SECONDS:-}",
+        "PAPERCLAW_OFFER_SECONDS": "${PAPERCLAW_OFFER_SECONDS:-}",
+        "PAPERCLAW_S2_API_KEY": "${PAPERCLAW_S2_API_KEY:-}",
+        "S2_API_KEY": "${S2_API_KEY:-}",
+        "PAPERCLAW_S2_MIN_INTERVAL": "${PAPERCLAW_S2_MIN_INTERVAL:-}"
+      }
     },
     "paperclaw-task": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "paperclaw-task"]
+      "args": ["run", "paperclaw-task"],
+      "env": {
+        "PAPERCLAW_PROJECT_ROOT": "${PAPERCLAW_PROJECT_ROOT:-.}",
+        "PAPERCLAW_CORPUS_DATABASE": "${PAPERCLAW_CORPUS_DATABASE:-}",
+        "PAPERCLAW_DEBUG": "${PAPERCLAW_DEBUG:-}",
+        "PAPERCLAW_TASK_LEASE_SECONDS": "${PAPERCLAW_TASK_LEASE_SECONDS:-}",
+        "PAPERCLAW_MAX_ATTEMPT_SECONDS": "${PAPERCLAW_MAX_ATTEMPT_SECONDS:-}",
+        "PAPERCLAW_OFFER_SECONDS": "${PAPERCLAW_OFFER_SECONDS:-}"
+      }
     },
     "paperclaw-query": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "paperclaw-query"]
+      "args": ["run", "paperclaw-query"],
+      "env": {
+        "PAPERCLAW_PROJECT_ROOT": "${PAPERCLAW_PROJECT_ROOT:-.}",
+        "PAPERCLAW_CORPUS_DATABASE": "${PAPERCLAW_CORPUS_DATABASE:-}"
+      }
     }
   }
 }

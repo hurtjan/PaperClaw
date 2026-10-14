@@ -1,0 +1,46 @@
+# Claude Code host notes
+
+`AGENTS.md` holds the host-neutral PaperClaw rules and Claude Code loads it as
+project instructions. If your Claude Code version does not, read `AGENTS.md`
+before any ingestion work. This file only maps those rules onto Claude Code.
+
+## MCP servers
+
+- `.mcp.json` registers `paperclaw-coordinator`, `paperclaw-task`, and
+  `paperclaw-query`; `.claude/settings.json` enables them. Each server takes
+  `PAPERCLAW_PROJECT_ROOT` (default `.`, the directory Claude Code was started
+  in, so start it from the repository root) and `PAPERCLAW_CORPUS_DATABASE`
+  (default `<root>/data/corpus.duckdb`) from Claude Code's own environment.
+  `uv` uses its normal cache; only the sandboxed Codex config pins
+  `UV_CACHE_DIR=/tmp/paperclaw-uv-cache`.
+- Servers read that environment only at startup. To target another root, such
+  as a live E2E root, start a new session with the variables set, for example
+  `PAPERCLAW_PROJECT_ROOT=<root> PAPERCLAW_CORPUS_DATABASE=<root>/data/corpus.duckdb claude`,
+  and confirm the servers in `/mcp`.
+- `paperclaw-coordinator.ingest` in `AGENTS.md` is the Claude Code tool
+  `mcp__paperclaw-coordinator__ingest`; task and query tools follow the same
+  `mcp__<server>__<tool>` pattern.
+
+## Ingestion
+
+The coordinator protocol, including the Claude Code dispatch rules (Agent tool,
+`subagent_type`, worker ids, Codex option), is served by
+`paperclaw-coordinator.ingest` as `coordinator_instructions`; follow it. The
+`paperclaw-task` tools are visible in this session through the shared server
+but are never called from the coordinator.
+
+## Research questions
+
+Corpus/paper questions: use `paperclaw-query` (`mcp__paperclaw-query__*`); call
+its `guide` tool first and follow it (include that in subagent briefs).
+
+## Permissions
+
+`.claude/settings.json` pre-allows the four task tools, every coordinator tool
+except `finalize_revision`, and all query tools, so workers are not stopped by
+permission prompts or the auto-mode classifier. `finalize_revision` publishes to
+the corpus and asks each time.
+
+## Live E2E
+
+See the Claude Code section of `docs/LIVE_INGESTION_E2E.md`.
