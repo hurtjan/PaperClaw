@@ -2297,25 +2297,37 @@ class IngestService(ServerModeMixin, RerunMixin):
     def _revision_issues_comments(
         self, database: Any, revision_id: str
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        issues = [
-            {"task_id": task_id, **issue}
-            for task_id, value in database.execute(
-                """SELECT task_id, issues FROM tasks
-                   WHERE revision_id = ? AND issues IS NOT NULL
-                   ORDER BY created_at, task_id""",
-                [revision_id],
-            ).fetchall()
-            for issue in json.loads(value)
-        ]
+        return self._revisions_issues_comments(database, [revision_id])[revision_id]
+
+    def _revisions_issues_comments(
+        self, database: Any, revision_ids: list[str]
+    ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        """Issues and comments of several revisions in two queries."""
+        found: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {
+            revision_id: ([], []) for revision_id in revision_ids
+        }
+        if not revision_ids:
+            return found
+        marks = ", ".join("?" * len(revision_ids))
+        for revision_id, task_id, value in database.execute(
+            f"""SELECT revision_id, task_id, issues FROM tasks
+                WHERE revision_id IN ({marks}) AND issues IS NOT NULL
+                ORDER BY created_at, task_id""",
+            revision_ids,
+        ).fetchall():
+            found[revision_id][0].extend(
+                {"task_id": task_id, **issue} for issue in json.loads(value)
+            )
         self._ensure_comments(database)
-        comments = [
-            {"task_id": row[0], "kind": row[1], "comment": row[2]}
-            for row in database.execute(
-                "SELECT task_id, kind, comment FROM revision_comments WHERE revision_id = ? ORDER BY created_at, comment_id",
-                [revision_id],
-            ).fetchall()
-        ]
-        return issues, comments
+        for revision_id, task_id, kind, comment in database.execute(
+            f"""SELECT revision_id, task_id, kind, comment FROM revision_comments
+                WHERE revision_id IN ({marks}) ORDER BY created_at, comment_id""",
+            revision_ids,
+        ).fetchall():
+            found[revision_id][1].append(
+                {"task_id": task_id, "kind": kind, "comment": comment}
+            )
+        return found
 
     def _full_snapshot(
         self,
@@ -2326,12 +2338,118 @@ class IngestService(ServerModeMixin, RerunMixin):
     ) -> dict[str, Any]:
         run = self._require_run(database, run_id)
         waiver = bool(run[6])
-        rows = database.execute(
-            """SELECT t.task_id, t.revision_id, t.stage, t.state, t.attempts,
+        now = _utcnow()
+        # Load: the only reads; derive and render below work on these values.
+        rows = self._snapshot_task_rows(database, run_id)
+        revisions = database.execute(
+            """SELECT DISTINCT r.source_id, r.ingest_id, r.revision_id, r.status
+               FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
+               JOIN revisions r ON r.revision_id = t.revision_id WHERE rt.run_id = ?
+                 AND r.status <> 'superseded'
+               ORDER BY r.revision_id""",
+            [run_id],
+        ).fetchall()
+        imports, failed_files = self._load_imports(database, run_id)
+        review_inputs = self._load_review_inputs(database, revisions)
+        worker_rows = database.execute(
+            "SELECT task_id, worker_id, outcome FROM run_workers WHERE run_id = ? ORDER BY created_at, association_id",
+            [run_id],
+        ).fetchall()
+        superseded = self._superseded_view(database, run_id)
+        # Derive: plain data only, no database handle.
+        counts, ready, tasks, recoverable, attention_tasks = self._scan_tasks(
+            rows, run_id, waiver, now
+        )
+        matching_pending = [
+            revision_id
+            for _, _, revision_id, status in revisions
+            if status == "matching_pending"
+        ]
+        pending = imports["queued"] + imports["converting"]
+        blockers = self._run_blockers(
+            run, rows, recoverable, matching_pending, imports, failed_files
+        )
+        state = self._derive_state(
+            run, rows, revisions, counts, ready, recoverable, pending,
+            imports["failed"], blockers,
+        )
+        new_ready = [item for item in ready if not item["offered"]]
+        # Persist: the only writes of a snapshot (run state; offers when asked).
+        self._persist_snapshot(database, run_id, run, state, new_ready, now, offer, peek)
+        # Render.
+        action, next_call = self._next_action(
+            run_id, run, state, new_ready, pending, counts, recoverable,
+            matching_pending, peek,
+        )
+        review = self._snapshot_review(revisions, review_inputs, attention_tasks)
+        instruction = _coordinator_section(
+            "delegate_ready_tasks_waiver"
+            if waiver and action == "delegate_ready_tasks"
+            else action
+        )
+        return {
+            "run_id": run_id,
+            "state": state,
+            "scan_complete": run[2],
+            "imports": imports,
+            "isolation_waiver": waiver,
+            "open_tasks": self._open_tasks(tasks),
+            "created_at": _timestamp(run[5]),
+            "imported": [
+                {"source_id": row[0], "ingest_id": row[1], "revision_id": row[2]}
+                for row in revisions
+            ],
+            "ready_tasks": ready,
+            "tasks": tasks,
+            "task_counts": {**counts, "offered_unclaimed": len(ready) - len(new_ready)},
+            "attention": attention_tasks,
+            "worker_outcomes": [
+                {"task_id": row[0], "worker_id": row[1], "outcome": row[2]}
+                for row in worker_rows
+            ],
+            "blockers": blockers,
+            "review": review,
+            **({"superseded": superseded} if superseded else {}),
+            "debug": {
+                "enabled": run[1],
+                "trace_path": str(self.settings.run_debug_trace(run_id))
+                if run[1]
+                else None,
+                "host_events": "explicit record_run_event only",
+            },
+            "next": {
+                "action": action,
+                "next_call": next_call,
+                "dispatch_policy": self._dispatch_policy(waiver),
+                "terminal": state == "completed",
+                "instruction": instruction,
+                "terminal_meaning": _coordinator_section(
+                    "terminal_completed"
+                    if state == "completed"
+                    and (
+                        rows
+                        or any(item[3] == "not_a_paper" for item in revisions)
+                    )
+                    else "terminal_empty"
+                    if state == "completed"
+                    else "terminal_incomplete"
+                ),
+                "worker_outcomes_rule": _coordinator_section(
+                    "worker_outcomes_rule"
+                ),
+            },
+            "cookbook": _cookbook(waiver),
+        }
+
+    @staticmethod
+    def _snapshot_task_rows(database: Any, run_id: str) -> list[tuple[Any, ...]]:
+        """Task rows of the run's live revisions; the last column is the ready rule."""
+        return database.execute(
+            f"""SELECT t.task_id, t.revision_id, t.stage, t.state, t.attempts,
                       t.max_attempts, t.lease_expires_at,
-                      t.claim_token IS NOT NULL, parent.state, t.phase,
+                      t.claim_token IS NOT NULL, t.phase,
                       t.scope_start, t.scope_end, t.warning_count, t.offered_at,
-                      t.dependency_task_id
+                      COALESCE({_READY_PREDICATE}, false)
                FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
                JOIN revisions rev ON rev.revision_id = t.revision_id
                LEFT JOIN tasks parent ON parent.task_id = t.dependency_task_id
@@ -2339,12 +2457,16 @@ class IngestService(ServerModeMixin, RerunMixin):
                ORDER BY (t.stage = 'front_matter'), t.created_at, t.task_id""",
             [run_id],
         ).fetchall()
+
+    def _scan_tasks(
+        self, rows: list[tuple[Any, ...]], run_id: str, waiver: bool, now: Any
+    ) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+        """(state counts, ready tasks, task list, recoverable task ids, attention entries)."""
         counts = dict.fromkeys(_TASK_STATES, 0)
-        ready: list[dict[str, str]] = []
+        ready: list[dict[str, Any]] = []
         tasks: list[dict[str, Any]] = []
         recoverable: list[str] = []
         attention_tasks: list[dict[str, Any]] = []
-        now = _utcnow()
         offer_cutoff = now - timedelta(seconds=self.offer_seconds)
         for (
             task_id,
@@ -2355,13 +2477,12 @@ class IngestService(ServerModeMixin, RerunMixin):
             maximum,
             expires,
             claimed,
-            dependency,
             phase,
             scope_start,
             scope_end,
             warning_count,
             offered_at,
-            dependency_id,
+            is_ready,
         ) in rows:
             counts[state] = counts.get(state, 0) + 1
             kind = self._stage_kind(stage)
@@ -2395,14 +2516,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                         "attempts": attempts,
                     }
                 )
-            if (
-                state in {"pending", "retry_required"}
-                and attempts < maximum
-                and (
-                    dependency_id is None
-                    or dependency in {"accepted", "accepted_with_warnings"}
-                )
-            ):
+            if is_ready:
                 ready.append(
                     {
                         "task_id": task_id,
@@ -2421,21 +2535,60 @@ class IngestService(ServerModeMixin, RerunMixin):
                 not claimed or expires is None or expires <= now
             ):
                 recoverable.append(task_id)
-        revisions = database.execute(
-            """SELECT DISTINCT r.source_id, r.ingest_id, r.revision_id, r.status
-               FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-               JOIN revisions r ON r.revision_id = t.revision_id WHERE rt.run_id = ?
-                 AND r.status <> 'superseded'
-               ORDER BY r.revision_id""",
+        return counts, ready, tasks, recoverable, attention_tasks
+
+    @staticmethod
+    def _load_imports(
+        database: Any, run_id: str
+    ) -> tuple[dict[str, int], list[tuple[str, str]]]:
+        """(import counts by state, failed (source_name, error) rows)."""
+        imports = dict.fromkeys(("queued", "converting", "imported", "failed"), 0)
+        for import_state, import_count in database.execute(
+            "SELECT state, count(*) FROM run_imports WHERE run_id = ? GROUP BY state",
             [run_id],
-        ).fetchall()
-        superseded = self._superseded_view(database, run_id)
-        # not_a_paper revisions are excluded from the run; listed under review.
-        fully_accepted = all(
-            status in {"ready_to_finalize", "ready_to_finalize_with_warnings", "maintenance"}
-            for _, _, _, status in revisions
-            if status != "not_a_paper"
+        ).fetchall():
+            if import_state in imports:
+                imports[import_state] = import_count
+        failed_files = (
+            database.execute(
+                "SELECT source_name, error FROM run_imports WHERE run_id = ? AND state = 'failed' ORDER BY source_name",
+                [run_id],
+            ).fetchall()
+            if imports["failed"]
+            else []
         )
+        return imports, failed_files
+
+    def _load_review_inputs(
+        self, database: Any, revisions: list[tuple[Any, ...]]
+    ) -> dict[str, dict[str, Any]]:
+        """Per revision: the not_a_paper reason, or its issues, comments and match review."""
+        live = [rid for _, _, rid, status in revisions if status != "not_a_paper"]
+        issues_comments = self._revisions_issues_comments(database, live)
+        loaded: dict[str, dict[str, Any]] = {}
+        for _, _, revision_id, status in revisions:
+            if status == "not_a_paper":
+                loaded[revision_id] = {
+                    "reason": self._not_a_paper_reason(database, revision_id)
+                }
+                continue
+            issues, comments = issues_comments[revision_id]
+            loaded[revision_id] = {
+                "issues": issues,
+                "comments": comments,
+                "matches": self._match_review(database, revision_id),
+            }
+        return loaded
+
+    @staticmethod
+    def _run_blockers(
+        run: tuple[Any, ...],
+        rows: list[tuple[Any, ...]],
+        recoverable: list[str],
+        matching_pending: list[str],
+        imports: dict[str, int],
+        failed_files: list[tuple[str, str]],
+    ) -> list[dict[str, Any]]:
         blockers: list[dict[str, Any]] = []
         if not run[2]:
             blockers.append({"code": "scan_incomplete", "error_type": run[4]})
@@ -2445,11 +2598,6 @@ class IngestService(ServerModeMixin, RerunMixin):
             blockers.append(
                 {"code": "expired_or_unleased_tasks", "task_ids": recoverable}
             )
-        matching_pending = [
-            revision_id
-            for _, _, revision_id, status in revisions
-            if status == "matching_pending"
-        ]
         if matching_pending:
             blockers.append(
                 {
@@ -2467,36 +2615,37 @@ class IngestService(ServerModeMixin, RerunMixin):
         ]
         if exhausted:
             blockers.append({"code": "attempts_exhausted", "task_ids": exhausted})
-        imports = dict.fromkeys(("queued", "converting", "imported", "failed"), 0)
-        for import_state, import_count in database.execute(
-            "SELECT state, count(*) FROM run_imports WHERE run_id = ? GROUP BY state",
-            [run_id],
-        ).fetchall():
-            if import_state in imports:
-                imports[import_state] = import_count
-        pending = imports["queued"] + imports["converting"]
-        failed_imports = imports["failed"]
-        if failed_imports:
+        if imports["failed"]:
             blockers.append(
                 {
                     "code": "import_failed",
                     "files": [
                         {"source_name": name, "error": error}
-                        for name, error in database.execute(
-                            "SELECT source_name, error FROM run_imports WHERE run_id = ? AND state = 'failed' ORDER BY source_name",
-                            [run_id],
-                        ).fetchall()
+                        for name, error in failed_files
                     ],
                 }
             )
-        new_ready = [item for item in ready if not item["offered"]]
-        offered_unclaimed = len(ready) - len(new_ready)
-        if offer:
-            for item in new_ready:
-                database.execute(
-                    "UPDATE tasks SET offered_at = ? WHERE task_id = ?",
-                    [now, item["task_id"]],
-                )
+        return blockers
+
+    @staticmethod
+    def _derive_state(
+        run: tuple[Any, ...],
+        rows: list[tuple[Any, ...]],
+        revisions: list[tuple[Any, ...]],
+        counts: dict[str, int],
+        ready: list[dict[str, Any]],
+        recoverable: list[str],
+        pending: int,
+        failed_imports: int,
+        blockers: list[dict[str, Any]],
+    ) -> str:
+        """The run state; adds the catch-all blocker when nothing else explains 'blocked'."""
+        # not_a_paper revisions are excluded from the run; listed under review.
+        fully_accepted = all(
+            status in {"ready_to_finalize", "ready_to_finalize_with_warnings", "maintenance"}
+            for _, _, _, status in revisions
+            if status != "not_a_paper"
+        )
         accepted_count = counts["accepted"] + counts["accepted_with_warnings"]
         if not run[2] and not pending and not failed_imports:
             state = "blocked"
@@ -2519,12 +2668,35 @@ class IngestService(ServerModeMixin, RerunMixin):
             state = "blocked"
             if not blockers:
                 blockers.append({"code": "unsatisfied_dependencies_or_missing_stages"})
+        return state
+
+    @staticmethod
+    def _persist_snapshot(
+        database: Any,
+        run_id: str,
+        run: tuple[Any, ...],
+        state: str,
+        new_ready: list[dict[str, Any]],
+        now: Any,
+        offer: bool,
+        peek: bool,
+    ) -> None:
+        """Write the derived run state (not when peeking) and mark new ready tasks offered (only when offering)."""
+        if offer:
+            for item in new_ready:
+                database.execute(
+                    "UPDATE tasks SET offered_at = ? WHERE task_id = ?",
+                    [now, item["task_id"]],
+                )
         if state != run[0] and not peek:
             database.execute(
                 "UPDATE ingest_runs SET state = ?, updated_at = current_timestamp, finished_at = CASE WHEN ? = 'completed' THEN current_timestamp ELSE NULL END WHERE run_id = ?",
                 [state, state, run_id],
             )
-        policy = {
+
+    @staticmethod
+    def _dispatch_policy(waiver: bool) -> dict[str, Any]:
+        return {
             "worker_agent": "Use each ready_tasks entry's worker_agent.",
             "one_task_per_worker": True,
             "worker_input": _coordinator_section("worker_input"),
@@ -2537,6 +2709,20 @@ class IngestService(ServerModeMixin, RerunMixin):
                 "capability_preflight_waiver" if waiver else "capability_preflight"
             ),
         }
+
+    @staticmethod
+    def _next_action(
+        run_id: str,
+        run: tuple[Any, ...],
+        state: str,
+        new_ready: list[dict[str, Any]],
+        pending: int,
+        counts: dict[str, int],
+        recoverable: list[str],
+        matching_pending: list[str],
+        peek: bool,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """(action, next_call) for the coordinator."""
         next_call: dict[str, Any] | None = {
             "tool": "ingest_continue",
             "arguments": {"run_id": run_id, "worker_outcomes": []},
@@ -2576,14 +2762,19 @@ class IngestService(ServerModeMixin, RerunMixin):
                 if action != "operator_intervention"
                 else None
             )
-        worker_rows = database.execute(
-            "SELECT task_id, worker_id, outcome FROM run_workers WHERE run_id = ? ORDER BY created_at, association_id",
-            [run_id],
-        ).fetchall()
+        return action, next_call
+
+    @staticmethod
+    def _snapshot_review(
+        revisions: list[tuple[Any, ...]],
+        loaded: dict[str, dict[str, Any]],
+        attention_tasks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Revisions that need a look; not_a_paper ones also join the attention list."""
         review: list[dict[str, Any]] = []
         for source_id, _, revision_id, status in revisions:
             if status == "not_a_paper":
-                reason = self._not_a_paper_reason(database, revision_id)
+                reason = loaded[revision_id]["reason"]
                 review.append(
                     {
                         "revision_id": revision_id,
@@ -2601,8 +2792,9 @@ class IngestService(ServerModeMixin, RerunMixin):
                     }
                 )
                 continue
-            issues, comments = self._revision_issues_comments(database, revision_id)
-            matches = self._match_review(database, revision_id)
+            issues = loaded[revision_id]["issues"]
+            comments = loaded[revision_id]["comments"]
+            matches = loaded[revision_id]["matches"]
             attention = matches is not None and (
                 matches["probable"]
                 or (matches["self"] or {}).get("decision") == "match"
@@ -2621,9 +2813,13 @@ class IngestService(ServerModeMixin, RerunMixin):
                         **({"matches": matches} if matches is not None else {}),
                     }
                 )
+        return review
+
+    @staticmethod
+    def _open_tasks(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         open_tasks = []
         for task in tasks:
-            if task["state"] in successful:
+            if task["state"] in {"accepted", "accepted_with_warnings"}:
                 continue
             row = dict(task)
             if row["lease_expires_at"] is None:
@@ -2631,65 +2827,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             if not row["warning_count"]:
                 del row["warning_count"]
             open_tasks.append(row)
-        cookbook = _cookbook(waiver)
-        instruction = _coordinator_section(
-            "delegate_ready_tasks_waiver"
-            if waiver and action == "delegate_ready_tasks"
-            else action
-        )
-        return {
-            "run_id": run_id,
-            "state": state,
-            "scan_complete": run[2],
-            "imports": imports,
-            "isolation_waiver": waiver,
-            "open_tasks": open_tasks,
-            "created_at": _timestamp(run[5]),
-            "imported": [
-                {"source_id": row[0], "ingest_id": row[1], "revision_id": row[2]}
-                for row in revisions
-            ],
-            "ready_tasks": ready,
-            "tasks": tasks,
-            "task_counts": {**counts, "offered_unclaimed": offered_unclaimed},
-            "attention": attention_tasks,
-            "worker_outcomes": [
-                {"task_id": row[0], "worker_id": row[1], "outcome": row[2]}
-                for row in worker_rows
-            ],
-            "blockers": blockers,
-            "review": review,
-            **({"superseded": superseded} if superseded else {}),
-            "debug": {
-                "enabled": run[1],
-                "trace_path": str(self.settings.run_debug_trace(run_id))
-                if run[1]
-                else None,
-                "host_events": "explicit record_run_event only",
-            },
-            "next": {
-                "action": action,
-                "next_call": next_call,
-                "dispatch_policy": policy,
-                "terminal": state == "completed",
-                "instruction": instruction,
-                "terminal_meaning": _coordinator_section(
-                    "terminal_completed"
-                    if state == "completed"
-                    and (
-                        rows
-                        or any(item[3] == "not_a_paper" for item in revisions)
-                    )
-                    else "terminal_empty"
-                    if state == "completed"
-                    else "terminal_incomplete"
-                ),
-                "worker_outcomes_rule": _coordinator_section(
-                    "worker_outcomes_rule"
-                ),
-            },
-            "cookbook": cookbook,
-        }
+        return open_tasks
 
     @staticmethod
     def _should_wait(snapshot: dict[str, Any]) -> bool:
@@ -2970,6 +3108,9 @@ class IngestService(ServerModeMixin, RerunMixin):
 
         return ArxivService(self.settings).fetch(ids, prefer, force)
 
+    # SET fragment that drops a task's claim, lease and offer (the old token is stale).
+    _CLAIM_CLEARED = "claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL, offered_at = NULL"
+
     def _end_attempt(
         self,
         database: Any,
@@ -2993,10 +3134,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         attempt = attempts if counted else attempts + 1
         state = "aborted" if attempt >= maximum else "retry_required"
         database.execute(
-            """UPDATE tasks
-               SET attempts = ?, state = ?, claim_token = NULL, claimed_at = NULL,
-                   lease_expires_at = NULL, offered_at = NULL
-               WHERE task_id = ?""",
+            f"UPDATE tasks SET attempts = ?, state = ?, {self._CLAIM_CLEARED} WHERE task_id = ?",
             [attempt, state, task_id],
         )
         if not counted:
@@ -3045,10 +3183,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             # A second independent worker agrees: exclude the revision.
             attempt = attempts + 1
             database.execute(
-                """UPDATE tasks
-                   SET attempts = ?, state = 'excluded', claim_token = NULL,
-                       claimed_at = NULL, lease_expires_at = NULL, offered_at = NULL
-                   WHERE task_id = ?""",
+                f"UPDATE tasks SET attempts = ?, state = 'excluded', {self._CLAIM_CLEARED} WHERE task_id = ?",
                 [attempt, task_id],
             )
             self._record_submission(
@@ -3056,11 +3191,9 @@ class IngestService(ServerModeMixin, RerunMixin):
                 [{"code": code, "reason": reason}],
             )
             database.execute(
-                """UPDATE tasks
-                   SET state = 'excluded', claim_token = NULL, claimed_at = NULL,
-                       lease_expires_at = NULL, offered_at = NULL
-                   WHERE revision_id = ? AND task_id <> ?
-                     AND state NOT IN ('accepted', 'accepted_with_warnings')""",
+                f"""UPDATE tasks SET state = 'excluded', {self._CLAIM_CLEARED}
+                    WHERE revision_id = ? AND task_id <> ?
+                      AND state NOT IN ('accepted', 'accepted_with_warnings')""",
                 [revision_id, task_id],
             )
             database.execute(
@@ -3114,11 +3247,10 @@ class IngestService(ServerModeMixin, RerunMixin):
             },
         ]
         database.execute(
-            """UPDATE tasks
+            f"""UPDATE tasks
                SET state = 'accepted_with_warnings', accepted_at = current_timestamp,
                    accepted_content = '', warning_count = ?, issues = CAST(? AS JSON),
-                   claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL,
-                   offered_at = NULL
+                   {self._CLAIM_CLEARED}
                WHERE task_id = ?""",
             [(warning_count or 0) + 1, json.dumps(merged), task_id],
         )
@@ -3166,7 +3298,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 else "pending"
             )
             database.execute(
-                "UPDATE tasks SET state = ?, claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL, offered_at = NULL WHERE task_id = ?",
+                f"UPDATE tasks SET state = ?, {self._CLAIM_CLEARED} WHERE task_id = ?",
                 [state, task_id],
             )
         database.execute(
@@ -3290,11 +3422,8 @@ class IngestService(ServerModeMixin, RerunMixin):
         settled = []
         for task_id, revision_id, stage, token, reason in plans:
             try:
-                outcome = self.submit_task(
-                    task_id, "", token, failure_reason=reason
-                ).get("outcome")
+                self.submit_task(task_id, "", token, failure_reason=reason)
             except Exception as exc:  # leave the task visibly exhausted
-                outcome = None
                 reason = f"{reason} (settle error {type(exc).__name__})"
             with self._database() as database:
                 state = database.execute(
@@ -3364,67 +3493,86 @@ class IngestService(ServerModeMixin, RerunMixin):
         results = []
         for revision_id in ready:
             try:
-                with self._database() as database:
-                    if database.execute(
-                        "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred' "
-                        "AND created_at > current_timestamp::TIMESTAMP - to_seconds(CAST(? AS DOUBLE))",
-                        [revision_id, float(LOCK_RETRY_GATE_SECONDS)],
-                    ).fetchone()[0]:
-                        continue  # lock deferral still cooling down; other callers cannot advance the counter
-                with self._database() as database:
-                    reason, review_notes = self._review_verdict(database, revision_id, policy)
-                if reason is not None:
-                    # Held for a human: stays ready_to_finalize for manual finalize.
-                    with self._database() as database:
-                        self._add_comment(
-                            database, revision_id, "needs_review", f"needs_review: {reason}"
-                        )
-                    results.append({"revision_id": revision_id, "result": "needs_review"})
-                    continue
-                with self._database() as database:
-                    for text_note in review_notes:
-                        self._add_comment(database, revision_id, "note", text_note)
-                    for stage_name in self._skipped_stages(database, revision_id):
-                        self._add_comment(
-                            database, revision_id, "note", f"note: stage {stage_name} skipped"
-                        )
-                try:
-                    outcome = self.finalize_revision(revision_id)
-                    kind, text = "auto_finalize_done", f"auto-finalized: {outcome.get('publication_state')}"
-                except Exception as exc:
-                    if "is a duplicate of" in str(exc):
-                        with self._database() as database:
-                            self._add_comment(
-                                database, revision_id, "needs_review", "needs_review: duplicate"
-                            )
-                        results.append({"revision_id": revision_id, "result": "needs_review"})
-                        continue
-                    if any(m in str(exc) for m in LOCK_MARKERS):
-                        # corpus lock held by another process: leave the revision ready_to_finalize and let
-                        # the next tick retry (the tick interval is the backoff). The counter is the number
-                        # of open finalize_deferred comments on the revision (durable, reset by renaming).
-                        with self._database() as database:
-                            n = database.execute(
-                                "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred'",
-                                [revision_id],
-                            ).fetchone()[0] + 1
-                            if n < LOCK_RETRY_LIMIT:
-                                self._add_comment(
-                                    database, revision_id, "finalize_deferred",
-                                    f"auto_finalize_deferred: lock (attempt {n}/{LOCK_RETRY_LIMIT})",
-                                )
-                                continue
-                    kind, text = "auto_finalize_failed", f"failed: auto-finalize: {type(exc).__name__}: {exc}"
-                with self._database() as database:
-                    database.execute(
-                        "UPDATE revision_comments SET kind = 'finalize_deferred_closed' "
-                        "WHERE revision_id = ? AND kind = 'finalize_deferred'", [revision_id],
-                    )
-                    self._add_comment(database, revision_id, kind, text)
-                results.append({"revision_id": revision_id, "result": kind})
+                result = self._auto_finalize_one(revision_id, policy)
             except Exception:  # one revision's error must not abort the pass for the others
                 _LOG.exception("auto-finalize pass failed for %s (run %s)", revision_id, run_id)
+                continue
+            if result is not None:
+                results.append(result)
         return results
+
+    def _auto_finalize_one(
+        self, revision_id: str, policy: dict[str, Any] | None
+    ) -> dict[str, str] | None:
+        """Auto-finalize one revision; its result row, or None when nothing is recorded
+        (lock deferral still cooling down, or a fresh lock deferral)."""
+        # No connection may be open across finalize_revision: it takes the project lock itself.
+        with self._database() as database:
+            if database.execute(
+                "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred' "
+                "AND created_at > current_timestamp::TIMESTAMP - to_seconds(CAST(? AS DOUBLE))",
+                [revision_id, float(LOCK_RETRY_GATE_SECONDS)],
+            ).fetchone()[0]:
+                return None  # lock deferral still cooling down; other callers cannot advance the counter
+            reason, review_notes = self._review_verdict(database, revision_id, policy)
+            if reason is not None:
+                # Held for a human: stays ready_to_finalize for manual finalize.
+                self._add_comment(
+                    database, revision_id, "needs_review", f"needs_review: {reason}"
+                )
+                return {"revision_id": revision_id, "result": "needs_review"}
+            for text_note in review_notes:
+                self._add_comment(database, revision_id, "note", text_note)
+            for stage_name in self._skipped_stages(database, revision_id):
+                self._add_comment(
+                    database, revision_id, "note", f"note: stage {stage_name} skipped"
+                )
+        try:
+            outcome = self.finalize_revision(revision_id)
+        except Exception as exc:
+            with self._database() as database:
+                return self._record_finalize_error(database, revision_id, exc)
+        with self._database() as database:
+            return self._record_finalize_result(
+                database, revision_id, "auto_finalize_done",
+                f"auto-finalized: {outcome.get('publication_state')}",
+            )
+
+    def _record_finalize_error(
+        self, database: Any, revision_id: str, exc: Exception
+    ) -> dict[str, str] | None:
+        message = str(exc)
+        if "is a duplicate of" in message:
+            self._add_comment(database, revision_id, "needs_review", "needs_review: duplicate")
+            return {"revision_id": revision_id, "result": "needs_review"}
+        if any(m in message for m in LOCK_MARKERS):
+            # corpus lock held by another process: leave the revision ready_to_finalize and let
+            # the next tick retry (the tick interval is the backoff). The counter is the number
+            # of open finalize_deferred comments on the revision (durable, reset by renaming).
+            n = database.execute(
+                "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred'",
+                [revision_id],
+            ).fetchone()[0] + 1
+            if n < LOCK_RETRY_LIMIT:
+                self._add_comment(
+                    database, revision_id, "finalize_deferred",
+                    f"auto_finalize_deferred: lock (attempt {n}/{LOCK_RETRY_LIMIT})",
+                )
+                return None
+        return self._record_finalize_result(
+            database, revision_id, "auto_finalize_failed",
+            f"failed: auto-finalize: {type(exc).__name__}: {exc}",
+        )
+
+    def _record_finalize_result(
+        self, database: Any, revision_id: str, kind: str, text: str
+    ) -> dict[str, str]:
+        database.execute(
+            "UPDATE revision_comments SET kind = 'finalize_deferred_closed' "
+            "WHERE revision_id = ? AND kind = 'finalize_deferred'", [revision_id],
+        )
+        self._add_comment(database, revision_id, kind, text)
+        return {"revision_id": revision_id, "result": kind}
 
     @staticmethod
     def _skipped_stages(database: Any, revision_id: str) -> list[str]:
@@ -3694,10 +3842,10 @@ class IngestService(ServerModeMixin, RerunMixin):
             database.execute(
                 "DELETE FROM run_review_fingerprints WHERE run_id = ?", [run_id]
             )
-            for revision_id, digest in current.items():
-                database.execute(
+            if current:
+                database.executemany(
                     "INSERT INTO run_review_fingerprints VALUES (?, ?, ?)",
-                    [run_id, revision_id, digest],
+                    [[run_id, revision_id, digest] for revision_id, digest in current.items()],
                 )
         everything = full_review or reset
         changed = [
@@ -3762,9 +3910,9 @@ class IngestService(ServerModeMixin, RerunMixin):
                 row = database.execute(
                     "SELECT action FROM run_last_action WHERE run_id = ?", [run_id]
                 ).fetchone()
-                database.execute("DELETE FROM run_last_action WHERE run_id = ?", [run_id])
                 database.execute(
-                    "INSERT INTO run_last_action VALUES (?, ?)", [run_id, nxt["action"]]
+                    "INSERT OR REPLACE INTO run_last_action VALUES (?, ?)",
+                    [run_id, nxt["action"]],
                 )
             if not fresh and row and row[0] == nxt["action"]:
                 short = {"action": nxt["action"], "next_call": nxt.get("next_call")}
@@ -3792,7 +3940,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             run = self._require_run(database, run_id)
             if reopen_revision is not None:
                 self._reopen_revision(database, run_id, reopen_revision)
-            recovered = self._recover(database, run_id)
+            recovered = self._recover_and_plan(database, run_id, force_matching=True)
             # The coordinator may have lost what it was shown: re-offer.
             database.execute(
                 """UPDATE tasks SET offered_at = NULL
@@ -3800,7 +3948,6 @@ class IngestService(ServerModeMixin, RerunMixin):
                      AND task_id IN (SELECT task_id FROM run_tasks WHERE run_id = ?)""",
                 [run_id],
             )
-            self._plan_pending_matching(database, run_id, only_run=True)
             database.execute(
                 "UPDATE ingest_runs SET blocked_reason = NULL, updated_at = current_timestamp WHERE run_id = ?",
                 [run_id],
@@ -3813,11 +3960,9 @@ class IngestService(ServerModeMixin, RerunMixin):
             except Exception as exc:
                 self._record_run_error(run_id, exc)
                 raise
-        self._settle_pass(run_id)
-        with self._database() as database:
-            # A server run must not mark its ready tasks offered: the dispatcher
-            # would then skip them for the whole offer window.
-            result = self._snapshot(database, run_id, peek=dispatch == "server")
+        # A server run must not mark its ready tasks offered: the dispatcher
+        # would then skip them for the whole offer window.
+        result = self._settle_and_snapshot(run_id, peek=dispatch == "server")
         if recovered:
             result["recovered_task_ids"] = recovered
         # A resume shows the whole review once; continues then send deltas.
@@ -3828,6 +3973,112 @@ class IngestService(ServerModeMixin, RerunMixin):
             self.register_server_run(run_id)
             result = self._server_reply(result, run_id)
         return result
+
+    def _record_worker_outcomes(
+        self, database: Any, run_id: str, worker_outcomes: list[dict]
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Validate and store the coordinator's worker reports; (recorded, released task ids)."""
+        recorded: list[dict[str, Any]] = []
+        released: list[str] = []
+        for item in worker_outcomes:
+            if not isinstance(item, dict) or set(item) - {
+                "task_id",
+                "worker_id",
+                "outcome",
+            }:
+                raise ValidationError(
+                    "worker outcomes permit only task_id, worker_id and outcome; never forward source evidence or tokens"
+                )
+            task_id, outcome, worker_id = (
+                item.get("task_id"),
+                item.get("outcome"),
+                item.get("worker_id"),
+            )
+            if (
+                not isinstance(task_id, str)
+                or not isinstance(outcome, str)
+                or outcome not in _WORKER_OUTCOMES
+                or (worker_id is not None and not isinstance(worker_id, str))
+            ):
+                raise ValidationError(
+                    "invalid worker outcome: expected task_id, optional worker_id, and completed/failed/interrupted/lost/capability_unavailable/task_unavailable"
+                )
+            if (
+                database.execute(
+                    "SELECT 1 FROM run_tasks WHERE run_id = ? AND task_id = ?",
+                    [run_id, task_id],
+                ).fetchone()
+                is None
+            ):
+                raise ValidationError("worker task does not belong to this run")
+            duplicate = (
+                worker_id is not None
+                and database.execute(
+                    "SELECT 1 FROM run_workers WHERE run_id = ? AND task_id = ? AND worker_id = ?",
+                    [run_id, task_id, worker_id],
+                ).fetchone()
+                is not None
+            )
+            database.execute(
+                "INSERT INTO run_workers(association_id, run_id, task_id, worker_id, outcome) VALUES (?, ?, ?, ?, ?)",
+                [self._identifier("worker"), run_id, task_id, worker_id, outcome],
+            )
+            if outcome in _RELEASING_OUTCOMES and not duplicate:
+                # The coordinator reports a worker only after the host says
+                # it ended, so a task still `running` here was left without
+                # a submit (this holds for `completed` too: a worker that
+                # submitted would have moved the task out of `running`).
+                # Free the claim now instead of waiting out the lease.
+                # Choice: the report cannot name which claim it covers, so
+                # a still-running task is released (a repeated report from
+                # the same worker_id is ignored). The release counts as a
+                # used attempt so a worker that always stops cannot loop.
+                held = database.execute(
+                    "SELECT state, attempts, max_attempts FROM tasks WHERE task_id = ?",
+                    [task_id],
+                ).fetchone()
+                if held is not None and held[0] == "running":
+                    self._end_attempt(
+                        database,
+                        task_id,
+                        held[1],
+                        held[2],
+                        "released_on_report",
+                        "released_on_report",
+                        f"worker reported {outcome} without submitting",
+                    )
+                    released.append(task_id)
+            recorded.append(
+                {"task_id": task_id, "worker_id": worker_id, "outcome": outcome}
+            )
+            if outcome in {"failed", "interrupted", "lost"}:
+                # The worker never claimed it: offer it again at once.
+                database.execute(
+                    "UPDATE tasks SET offered_at = NULL WHERE task_id = ? AND state IN ('pending', 'retry_required')",
+                    [task_id],
+                )
+            if outcome == "capability_unavailable":
+                database.execute(
+                    "UPDATE ingest_runs SET blocked_reason = 'worker_capability_unavailable' WHERE run_id = ?",
+                    [run_id],
+                )
+        return recorded, released
+
+    def _recover_and_plan(
+        self, database: Any, run_id: str, force_matching: bool
+    ) -> list[str]:
+        """Release dead claims of the run, then plan matching for its pending revisions."""
+        recovered = self._recover(database, run_id)
+        self._plan_pending_matching(
+            database, run_id, only_run=True, force=force_matching
+        )
+        return recovered
+
+    def _settle_and_snapshot(self, run_id: str, peek: bool = False) -> dict[str, Any]:
+        """Settle and auto-finalize, then take the compact snapshot of the result."""
+        self._settle_pass(run_id)
+        with self._database() as database:
+            return self._snapshot(database, run_id, peek=peek)
 
     @_traced
     def ingest_continue(
@@ -3842,111 +4093,21 @@ class IngestService(ServerModeMixin, RerunMixin):
         self._revive_converter(run_id)
         with self._database() as database:
             self._require_run(database, run_id)
-            recorded: list[dict[str, Any]] = []
-            released: list[str] = []
-            for item in worker_outcomes:
-                if not isinstance(item, dict) or set(item) - {
-                    "task_id",
-                    "worker_id",
-                    "outcome",
-                }:
-                    raise ValidationError(
-                        "worker outcomes permit only task_id, worker_id and outcome; never forward source evidence or tokens"
-                    )
-                task_id, outcome, worker_id = (
-                    item.get("task_id"),
-                    item.get("outcome"),
-                    item.get("worker_id"),
-                )
-                if (
-                    not isinstance(task_id, str)
-                    or not isinstance(outcome, str)
-                    or outcome not in _WORKER_OUTCOMES
-                    or (worker_id is not None and not isinstance(worker_id, str))
-                ):
-                    raise ValidationError(
-                        "invalid worker outcome: expected task_id, optional worker_id, and completed/failed/interrupted/lost/capability_unavailable/task_unavailable"
-                    )
-                if (
-                    database.execute(
-                        "SELECT 1 FROM run_tasks WHERE run_id = ? AND task_id = ?",
-                        [run_id, task_id],
-                    ).fetchone()
-                    is None
-                ):
-                    raise ValidationError("worker task does not belong to this run")
-                duplicate = (
-                    worker_id is not None
-                    and database.execute(
-                        "SELECT 1 FROM run_workers WHERE run_id = ? AND task_id = ? AND worker_id = ?",
-                        [run_id, task_id, worker_id],
-                    ).fetchone()
-                    is not None
-                )
-                database.execute(
-                    "INSERT INTO run_workers(association_id, run_id, task_id, worker_id, outcome) VALUES (?, ?, ?, ?, ?)",
-                    [self._identifier("worker"), run_id, task_id, worker_id, outcome],
-                )
-                if outcome in _RELEASING_OUTCOMES and not duplicate:
-                    # The coordinator reports a worker only after the host says
-                    # it ended, so a task still `running` here was left without
-                    # a submit (this holds for `completed` too: a worker that
-                    # submitted would have moved the task out of `running`).
-                    # Free the claim now instead of waiting out the lease.
-                    # Choice: the report cannot name which claim it covers, so
-                    # a still-running task is released (a repeated report from
-                    # the same worker_id is ignored). The release counts as a
-                    # used attempt so a worker that always stops cannot loop.
-                    held = database.execute(
-                        "SELECT state, attempts, max_attempts FROM tasks WHERE task_id = ?",
-                        [task_id],
-                    ).fetchone()
-                    if held is not None and held[0] == "running":
-                        self._end_attempt(
-                            database,
-                            task_id,
-                            held[1],
-                            held[2],
-                            "released_on_report",
-                            "released_on_report",
-                            f"worker reported {outcome} without submitting",
-                        )
-                        released.append(task_id)
-                recorded.append(
-                    {"task_id": task_id, "worker_id": worker_id, "outcome": outcome}
-                )
-                if outcome in {"failed", "interrupted", "lost"}:
-                    # The worker never claimed it: offer it again at once.
-                    database.execute(
-                        "UPDATE tasks SET offered_at = NULL WHERE task_id = ? AND state IN ('pending', 'retry_required')",
-                        [task_id],
-                    )
-                if outcome == "capability_unavailable":
-                    database.execute(
-                        "UPDATE ingest_runs SET blocked_reason = 'worker_capability_unavailable' WHERE run_id = ?",
-                        [run_id],
-                    )
-            recovered = self._recover(database, run_id)
-            self._plan_pending_matching(
-                database, run_id, only_run=True, force=False
+            recorded, released = self._record_worker_outcomes(
+                database, run_id, worker_outcomes
             )
-            result = self._snapshot(database, run_id)
+            recovered = self._recover_and_plan(database, run_id, force_matching=False)
             total = database.execute(
                 "SELECT count(*) FROM run_workers WHERE run_id = ?", [run_id]
             ).fetchone()[0]
-        if self._settle_pass(run_id):
-            with self._database() as database:
-                result = self._snapshot(database, run_id)
+        result = self._settle_and_snapshot(run_id)
         if wait_seconds > 0 and self._should_wait(result):
             self._await_change(run_id, wait_seconds)
             with self._database() as database:
-                recovered += self._recover(database, run_id)
-                self._plan_pending_matching(
-                    database, run_id, only_run=True, force=False
+                recovered += self._recover_and_plan(
+                    database, run_id, force_matching=False
                 )
-            self._settle_pass(run_id)
-            with self._database() as database:
-                result = self._snapshot(database, run_id)
+            result = self._settle_and_snapshot(run_id)
         self._apply_review_delta(run_id, result, full_review)
         result["recorded_outcomes"] = recorded
         result["worker_outcome_count"] = total
