@@ -69,6 +69,14 @@ class FinalizeMixin:
         self._refuse_superseded(revision_id)
         with self._database() as database:
             row = ingest_store.target_publication_row(database, revision_id)
+            archived = ingest_store.archived_row(database, revision_id) if row is None else None
+        if archived is not None:
+            if archived[0] != "published":
+                raise ValidationError(f"revision {revision_id} is archived ({archived[0]}); it cannot be finalized")
+            return {
+                "publication_id": archived[1], "state": "already_finalized", "revision_id": revision_id,
+                "ingestion_state": "archived", "publication_state": "already_finalized",
+            }
         extra: dict[str, Any] = {}
         if row and row[0]:
             # Step 5b target mode: duplicates with other pubs raise; never forced to 'separate'.
@@ -102,6 +110,7 @@ class FinalizeMixin:
         archived = self._archive_source(revision_id)
         if result["state"] != "skipped_duplicate":
             try:  # the corpus has everything now; a failed cleanup must not fail the finalize
+                self._save_state_at_finalize(revision_id)  # the rows go to the paper's folder first
                 with self._database() as database:
                     ingest_store.slim_finalized_revision(database, revision_id)
             except Exception as exc:

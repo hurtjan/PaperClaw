@@ -150,6 +150,7 @@ class LegacyRerunMixin:
         if dispatch not in {"host", "server"}:
             raise ValidationError('dispatch must be "server" or "host"')
         policy = self._ap_policy_arg({"hold_probable_links": False} if autopilot else None, dispatch)
+        self._archive_quietly()  # type: ignore[attr-defined]  # papers of finished runs leave the ingestion database first
         candidates, no_text, missing = self._legacy_targets(publication_ids)
         skipped: list[dict[str, str]] = [{"publication_id": p, "reason": "not a legacy publication"} for p in missing]
         skipped += [{"publication_id": p, "reason": "no readable text"} for p in no_text]

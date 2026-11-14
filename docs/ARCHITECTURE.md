@@ -112,7 +112,8 @@ already point at a stub are not re-pointed when the real paper arrives.
 | `autopilot.py` | autopilot policy, holds, escalation events, status file |
 | `runwait.py` | background waiter a session runs to be woken by autopilot events |
 | `ingest_store.py` | every SQL statement of the service against the ingestion database |
-| `database.py` | ingestion database schema and `locked_connection` |
+| `database.py` | ingestion database schema, `locked_connection`, file compaction |
+| `service_archive.py` | per-paper state files; finished papers leave the ingestion database |
 | `artifacts.py` | write-once artifact files |
 | `task_rules.py` | error type and the "task is ready" rule shared by service, dispatcher, autopilot |
 | `worker_replies.py`, `diagnostic_fixes.py` | what a worker sees: compact diagnostics with fix instructions, assignment wire form |
@@ -139,7 +140,7 @@ already point at a stub are not re-pointed when the real paper arrives.
 | `engine.py`, `chain.py`, `chain_graph.py`, `tablechain.py`, `rows.py` | the small script language of `run`: pipelines, row chains, citation-graph steps |
 | `search_index.py` | rebuildable full-text index in its own file |
 | `visibility.py` | the one rule for which publications a result may show |
-| `guide.py`, `cli.py` | the query guide; `paperclaw index`, which builds the search index |
+| `guide.py`, `cli.py` | the query guide; `paperclaw index` (search index) and `paperclaw tidy` (ingestion database) |
 
 Dependency direction: `server` → `service*` → stage modules, `ingest_store`, `corpus`. Stage
 modules and `matching`/`identifiers` import no database code. `ingest_store` imports only
@@ -164,23 +165,37 @@ commit, per stage the tasks, attempts, prompt hashes and worker profiles, and th
 effort of each profile. Import reads the source hashes from the corpus as well, so a file that
 was published is not imported again even when the ingestion database is new.
 
-Finalize then clears the paper's bulky working rows from the ingestion database
-(`ingest_store.slim_finalized_revision`): match candidates, assignments and decisions, except
-the self match and forward matches to a revision that is not finalized yet (`rev:` targets),
-and the text of submissions and accepted task content. Run, revision, task, source and comment
-rows stay; they are small and the run still reads them. A failed clean-up is logged and
-reported as `cleanup_error`; the paper is published regardless.
+The ingestion database holds only papers that are being worked on. A paper leaves it in two
+steps, and its rows are kept as one file in the paper's own folder,
+`data/artifacts/<revision_id>/ingestion_state.json.gz`:
 
-The ingestion database is therefore disposable once its revisions are finalized. Deleting it
-earlier loses the revisions that are not finalized yet (finalize needs their status, match
-decisions and artifacts). Deleting it at any time loses what exists nowhere else:
+1. **At finalize** every row of the revision is written to that file, then the bulky ones are
+   cleared (`ingest_store.slim_finalized_revision`): match candidates, assignments and
+   decisions, except the self match and forward matches to a revision that is not published
+   yet (`rev:` targets), and the text of submissions and accepted task content. A failed
+   clean-up is logged and reported as `cleanup_error`; the paper is published regardless.
+2. **After its run** the remaining rows are written to the file and deleted
+   (`service_archive.archive_finished`). This happens at the start of every new run and with
+   `paperclaw tidy`. A revision goes when none of its runs is still working (no open task, no
+   queued import, and for an autopilot run the `done` report is out) and it is published, or
+   removed, not a paper or superseded. Revisions that wait for a decision stay. Afterwards the
+   file is rebuilt when most of it is free space, because DuckDB never shrinks a file.
 
-- rejected submissions and their diagnostics, run history, escalations;
-- review comments, finalize outcomes such as `skipped_duplicate` (and with them the source hash
-  of a skipped file), and identity-review decisions that were not applied.
+What stays per archived paper is one row in `archived_revisions` (revision, run, outcome,
+publication, source name and hash): import uses the hash, and tools answer "archived, published
+as ..." instead of "unknown revision". Run rows (`ingest_runs`, policy, run-level reports) stay
+too; they are a few rows per run. `paperclaw tidy --restore <revision_id>` inserts a paper's
+rows again from its file.
+
+While a run works, its finalized papers keep their small rows (tasks, comments, worker
+records): the run's status, the autopilot's counts and late worker reports read them.
+
+Deleting the ingestion database loses the papers that are not finalized yet (finalize needs
+their status, match decisions and artifacts), and the ledger of archived revisions; a removed or
+not-a-paper file would then be imported again. Published papers lose nothing.
 
 Papers finalized before provenance existed carry only the revision id (and `origin` for
-legacy imports); their source hashes are in the ingestion database only.
+legacy imports) in the corpus.
 
 ### Locks
 

@@ -1450,6 +1450,21 @@ class CorpusStore:
         finally:
             con.close()
 
+    def published_revisions(self, revision_ids: list[str]) -> dict[str, str]:
+        """revision_id -> publication_id for those of the given revisions that are in the corpus."""
+        if not revision_ids or not self.path.is_file():
+            return {}
+        with self._read_connection() as con:
+            if not con.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_name = 'publication_revisions'"
+            ).fetchone():
+                return {}
+            marks = ",".join("?" * len(revision_ids))
+            return dict(con.execute(
+                f"SELECT revision_id, publication_id FROM publication_revisions WHERE revision_id IN ({marks})",
+                revision_ids,
+            ).fetchall())
+
     def source_hashes(self) -> set[str]:
         """SHA-256 of every source file a published revision came from (import skips these).
         Empty when the corpus does not exist yet."""
@@ -1596,6 +1611,15 @@ class CorpusStore:
         if target_mode:
             provenance["origin"] = "legacy_rerun"
         with self._connection() as con:
+            # A `rev:` target that is already published resolves through the corpus: its row may
+            # have left the ingestion database (archived after its run).
+            wanted = sorted({str(i.get("target_id"))[4:] for i in matches.get("decisions", [])
+                             if str(i.get("target_id") or "").startswith("rev:")})
+            if wanted:
+                marks = ",".join("?" * len(wanted))
+                rev_targets.update(con.execute(
+                    f"SELECT revision_id, publication_id FROM publication_revisions WHERE revision_id IN ({marks})",
+                    wanted).fetchall())
             if target_mode:
                 if schema_version(con) < 10:
                     raise ValueError("target_publication_id needs schema v10")

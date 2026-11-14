@@ -11,17 +11,20 @@ exclusive `flock` on `<db>.lock`, opens a fresh connection, runs the body in one
 lock.  So a service call is atomic and serialized across threads and processes; nested use
 from the same process would wait on itself.  Wait/hold times are kept for the last ~200
 acquisitions (`lock_stats_line`) and per tool call (`lock_trace_reset`, `lock_trace_take`);
-a wait over 2 s or a hold over 1 s logs a warning.  This module holds no SQL beyond schema
-and migrations; queries live in ingest_store.py.  The separate corpus database is in corpus.py.
+a wait over 2 s or a hold over 1 s logs a warning.  `compact_database` rebuilds the file when
+most of it is free space.  This module holds no SQL beyond schema and migrations; queries live
+in ingest_store.py.  The separate corpus database is in corpus.py.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import os
 import threading
 import time
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 import duckdb
 
@@ -489,3 +492,55 @@ def locked_connection(path: Path):
                 logging.getLogger(__name__).warning(
                     "run DB lock: waited %.1f s, held %.1f s", wait, hold
                 )
+
+
+def compact_database(path: Path, min_free_bytes: int = 16 * 1024 * 1024) -> dict[str, Any]:
+    """Rebuild the database file when at least half of it, and at least `min_free_bytes`, is free
+    space. DuckDB never returns freed blocks to the file system, so deletes alone leave the file
+    large and every connection slow to open. Runs under the project lock: export, import into a
+    new file, compare the row count of every table, then replace the old file."""
+    import shutil
+    import tempfile
+
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    if not path.exists():
+        return {"compacted": False, "reason": "no database"}
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            connection = connect(path)
+            try:
+                connection.execute("CHECKPOINT")
+                block, total, free = connection.execute(
+                    "SELECT block_size, total_blocks, free_blocks FROM pragma_database_size()").fetchone()
+                before = path.stat().st_size
+                if free * block < min_free_bytes or free * 2 < total:
+                    return {"compacted": False, "bytes": before, "free_bytes": free * block}
+                tables = [r[0] for r in connection.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY 1").fetchall()]
+                counts = {t: connection.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in tables}
+                work = Path(tempfile.mkdtemp(prefix=".compact-", dir=path.parent))
+                try:
+                    connection.execute(f"EXPORT DATABASE '{work / 'export'}' (FORMAT PARQUET)")
+                    connection.close()
+                    fresh = work / path.name
+                    target = duckdb.connect(str(fresh))
+                    try:
+                        target.execute(f"IMPORT DATABASE '{work / 'export'}'")
+                        target.execute("CHECKPOINT")
+                        copied = {t: target.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in tables}
+                    finally:
+                        target.close()
+                    if copied != counts:
+                        raise RuntimeError("compaction changed row counts; the database was left as it was")
+                    os.replace(fresh, path)
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
+                return {"compacted": True, "bytes_before": before, "bytes": path.stat().st_size}
+            finally:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

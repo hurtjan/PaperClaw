@@ -12,6 +12,7 @@ the behaviour comes from mixins, one file each:
   service_matching.py  matching tasks: planning, payloads, decisions
   service_identity.py  identity review runs over corpus targets
   service_legacy.py    re-running legacy publications as target revisions
+  service_archive.py   per-paper state files; finished papers leave the ingestion database
   dispatch.py (ServerModeMixin) and rerun.py (RerunMixin): server-side worker dispatch and
   stage re-runs.
 Shared constants and helpers live in service_common.py; all ingestion-database SQL lives in
@@ -48,12 +49,13 @@ from .service_submit import SubmitMixin
 from .service_matching import MatchingMixin
 from .service_identity import IdentityReviewMixin
 from .service_legacy import LegacyRerunMixin
+from .service_archive import ArchiveMixin
 from .service_common import ExtractedPdf, _coordinator_section, _coordinator_sections  # noqa: F401
 from .task_rules import ValidationError  # noqa: F401
 from .worker_replies import _worker_diagnostics  # noqa: F401
 
 
-class IngestService(RunFlowMixin, ImportMixin, TaskPlanningMixin, SnapshotMixin, FinalizeMixin, TaskServingMixin, SubmitMixin, MatchingMixin, IdentityReviewMixin, LegacyRerunMixin, ServerModeMixin, RerunMixin):
+class IngestService(RunFlowMixin, ImportMixin, TaskPlanningMixin, SnapshotMixin, FinalizeMixin, TaskServingMixin, SubmitMixin, MatchingMixin, IdentityReviewMixin, LegacyRerunMixin, ArchiveMixin, ServerModeMixin, RerunMixin):
     """The ingestion service: state, setup and tracing here, behaviour in the mixin classes."""
 
     def __init__(

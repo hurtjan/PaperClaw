@@ -53,3 +53,16 @@ def test_rev_target_links_to_target_pub_when_citer_finalizes_first(tmp_path: Pat
     assert _links(tmp_path) == [("r1", LEGACY)]
     assert _rows(tmp_path, "SELECT count(*) FROM publications WHERE publication_id LIKE 'pub_rev_%'") == [(0,)]
 # Normal mode (rev:<id> -> pub_<id>) is unchanged: test_finalize_links.py deferred-link tests.
+
+
+def test_rev_target_resolves_through_the_corpus_when_the_target_revision_was_archived(tmp_path: Path) -> None:
+    _setup(tmp_path)
+    _fin(tmp_path, "rev_a", LEGACY)
+    db = connect(tmp_path / "workflow.duckdb")
+    try:  # rev_a left the ingestion database after its run
+        db.execute("DELETE FROM revisions WHERE revision_id = 'rev_a'")
+    finally:
+        db.close()
+    assert _fin(tmp_path, "rev_b", LEGACY_B)["links"]["created"] == 1
+    assert _links(tmp_path) == [("r1", LEGACY)]
+    assert _rows(tmp_path, "SELECT count(*) FROM publications WHERE publication_id LIKE 'pub_rev_%'") == [(0,)]

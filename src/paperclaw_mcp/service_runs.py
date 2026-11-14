@@ -61,6 +61,7 @@ class RunFlowMixin:
         targets = [(run_id, self.settings.run_debug_trace(run_id))] if enabled else []
 
         def start() -> dict[str, Any]:
+            self._archive_quietly()  # papers of finished runs leave the ingestion database first
             with self._database() as database:
                 ingest_store.insert_run(database, run_id, enabled, isolation_waiver)
                 if policy is not None:

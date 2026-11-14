@@ -198,10 +198,11 @@ def insert_source(
 
 
 def source_hash_known(database: Any, digest: str) -> bool:
+    """True when a revision of this file is in the database or was archived from it."""
     return (
         database.execute("SELECT 1 FROM sources WHERE sha256 = ?", [digest]).fetchone()
         is not None
-    )
+    ) or archived_hash_known(database, digest)
 
 
 def source_id_by_hash(database: Any, digest: str) -> str | None:
@@ -1808,3 +1809,220 @@ def trace_runs_open(database: Any) -> list[tuple[Any, ...]]:
     return database.execute(
         "SELECT run_id, debug FROM ingest_runs WHERE state <> 'completed'"
     ).fetchall()
+
+
+# ---- archive: a finished paper leaves the ingestion database --------------------------------
+
+# Tables that hold rows of one revision, in the order they can be inserted again.
+# (table, WHERE clause over :rev) ; task-scoped tables go through the revision's tasks.
+_TASKS_OF = "task_id IN (SELECT task_id FROM tasks WHERE revision_id = ?)"
+_REVISION_TABLES: tuple[tuple[str, str], ...] = (
+    ("sources", "source_id IN (SELECT source_id FROM revisions WHERE revision_id = ?)"),
+    ("revisions", "revision_id = ?"),
+    ("tasks", "revision_id = ?"),
+    ("task_submissions", _TASKS_OF),
+    ("run_tasks", _TASKS_OF),
+    ("run_workers", _TASKS_OF),
+    ("match_candidates", "revision_id = ?"),
+    ("match_assignments", "revision_id = ?"),
+    ("match_decisions", "revision_id = ?"),
+    ("revision_comments", "revision_id = ?"),
+    ("run_escalations", "revision_id = ?"),
+    ("finalize_outcomes", "revision_id = ?"),
+    ("run_imports", "revision_id = ?"),
+)
+_OPEN_TASK_STATES = "('pending', 'running', 'retry_required', 'blocked')"
+_DEAD_REVISION_STATES = "('removed', 'not_a_paper', 'superseded')"
+
+
+def _tables(database: Any) -> set[str]:
+    return {r[0] for r in database.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'").fetchall()}
+
+
+def ensure_archive_ledger(database: Any) -> None:
+    database.execute(
+        """CREATE TABLE IF NOT EXISTS archived_revisions (
+               revision_id VARCHAR PRIMARY KEY,
+               run_id VARCHAR,
+               outcome VARCHAR NOT NULL,
+               publication_id VARCHAR,
+               source_name VARCHAR,
+               sha256 VARCHAR,
+               archived_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+           )"""
+    )
+
+
+def archive_candidates(database: Any) -> list[tuple[Any, ...]]:
+    """(revision_id, status) of revisions none of whose runs is still working, oldest first.
+
+    A run is still working while it has an open task of a live revision, a queued or converting
+    import, or, for an autopilot run, no open 'done' report. Identity-review revisions
+    ('maintenance') are never candidates. Whether a ready revision is published is the caller's
+    question to the corpus."""
+    have = _tables(database)
+    busy = [
+        f"""SELECT rt.run_id FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
+            JOIN revisions r ON r.revision_id = t.revision_id
+            WHERE t.state IN {_OPEN_TASK_STATES} AND r.status NOT IN {_DEAD_REVISION_STATES}""",
+        "SELECT run_id FROM run_imports WHERE state IN ('queued', 'converting')",
+    ]
+    if {"run_policy", "run_escalations"} <= have:
+        busy.append(
+            """SELECT p.run_id FROM run_policy p WHERE NOT EXISTS (
+                   SELECT 1 FROM run_escalations e WHERE e.run_id = p.run_id AND e.scope = 'run'
+                     AND e.kind = 'done' AND e.resolved_at IS NULL)"""
+        )
+    return database.execute(
+        f"""WITH busy AS ({' UNION '.join(busy)})
+            SELECT r.revision_id, r.status FROM revisions r
+            WHERE r.status <> 'maintenance' AND NOT EXISTS (
+                SELECT 1 FROM tasks t JOIN run_tasks rt ON rt.task_id = t.task_id
+                WHERE t.revision_id = r.revision_id AND rt.run_id IN (SELECT run_id FROM busy))
+            ORDER BY r.created_at, r.revision_id"""
+    ).fetchall()
+
+
+def revision_state_dump(database: Any, revision_id: str) -> dict[str, dict[str, Any]]:
+    """Every row of the revision, per table as {"columns": [...], "rows": [[...]]} with values as
+    text, numbers, booleans or None, so the result can be written as JSON and inserted again."""
+    have = _tables(database)
+    dump: dict[str, dict[str, Any]] = {}
+    for table, where in _REVISION_TABLES:
+        if table not in have:
+            continue
+        cursor = database.execute(f'SELECT * FROM "{table}" WHERE {where}', [revision_id])
+        columns = [d[0] for d in cursor.description]
+        rows = [
+            [v if v is None or isinstance(v, (str, int, float, bool)) else str(v) for v in row]
+            for row in cursor.fetchall()
+        ]
+        if rows:
+            dump[table] = {"columns": columns, "rows": rows}
+    return dump
+
+
+def revision_state_restore(database: Any, dump: dict[str, dict[str, Any]], tables: tuple[str, ...]) -> None:
+    """Insert dumped rows of the named tables again; rows that are already there are left alone."""
+    for table in tables:
+        part = dump.get(table)
+        if not part:
+            continue
+        columns = ", ".join(f'"{c}"' for c in part["columns"])
+        marks = ", ".join("?" * len(part["columns"]))
+        database.executemany(
+            f'INSERT INTO "{table}"({columns}) VALUES ({marks}) ON CONFLICT DO NOTHING', part["rows"]
+        )
+
+
+# DuckDB checks a foreign key against rows deleted earlier in the same transaction, so a
+# revision leaves in three transactions: rows that point at tasks, the tasks, the revision.
+RESTORE_STEPS: tuple[tuple[str, ...], ...] = (
+    ("sources",), ("revisions",), ("tasks",),
+    tuple(t for t, _ in _REVISION_TABLES if t not in {"sources", "revisions", "tasks"}),
+)
+
+
+def delete_revision_leaves(database: Any, revision_id: str) -> None:
+    """Step 1 of 3: rows that hang off the revision or its tasks. Matches that wait for a revision
+    which is not published yet (`rev:` targets) stay; `delete_stale_rev_matches` drops them later."""
+    have = _tables(database)
+    for table, where in _REVISION_TABLES:
+        if table in {"sources", "revisions", "tasks", "match_decisions"} or table not in have:
+            continue
+        database.execute(f'DELETE FROM "{table}" WHERE {where}', [revision_id])
+    database.execute(
+        """DELETE FROM match_decisions WHERE revision_id = ?
+             AND NOT (direction = 'forward' AND decision = 'match' AND target_id LIKE 'rev:%'
+                      AND substr(target_id, 5) IN (SELECT revision_id FROM revisions))""",
+        [revision_id],
+    )
+
+
+def delete_revision_tasks(database: Any, revision_id: str) -> None:
+    """Step 2 of 3."""
+    database.execute("DELETE FROM tasks WHERE revision_id = ?", [revision_id])
+
+
+def delete_revision_row(database: Any, revision_id: str) -> str | None:
+    """Step 3 of 3: the revision row; returns its source id when no other revision uses it."""
+    row = database.execute("SELECT source_id FROM revisions WHERE revision_id = ?", [revision_id]).fetchone()
+    database.execute("DELETE FROM revisions WHERE revision_id = ?", [revision_id])
+    if row is None:
+        return None
+    shared = database.execute("SELECT 1 FROM revisions WHERE source_id = ?", [row[0]]).fetchone()
+    return None if shared else row[0]
+
+
+def delete_source(database: Any, source_id: str) -> None:
+    database.execute(
+        "DELETE FROM sources WHERE source_id = ? AND source_id NOT IN (SELECT source_id FROM revisions)",
+        [source_id],
+    )
+
+
+def delete_stale_rev_matches(database: Any) -> int:
+    """Waiting `rev:` matches whose revision and target revision have both left."""
+    return database.execute(
+        """DELETE FROM match_decisions
+           WHERE target_id LIKE 'rev:%'
+             AND revision_id NOT IN (SELECT revision_id FROM revisions)
+             AND substr(target_id, 5) NOT IN (SELECT revision_id FROM revisions)"""
+    ).fetchone()[0]
+
+
+def record_archived(
+    database: Any, revision_id: str, run_id: str | None, outcome: str, publication_id: str | None,
+    source_name: str | None, digest: str | None,
+) -> None:
+    ensure_archive_ledger(database)
+    database.execute(
+        """INSERT INTO archived_revisions(revision_id, run_id, outcome, publication_id, source_name, sha256)
+           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (revision_id) DO NOTHING""",
+        [revision_id, run_id, outcome, publication_id, source_name, digest],
+    )
+
+
+def archived_row(database: Any, revision_id: str) -> tuple[Any, ...] | None:
+    """(outcome, publication_id, run_id) of an archived revision, else None."""
+    if "archived_revisions" not in _tables(database):
+        return None
+    return database.execute(
+        "SELECT outcome, publication_id, run_id FROM archived_revisions WHERE revision_id = ?", [revision_id]
+    ).fetchone()
+
+
+def archived_hash_known(database: Any, digest: str) -> bool:
+    if "archived_revisions" not in _tables(database):
+        return False
+    return database.execute(
+        "SELECT 1 FROM archived_revisions WHERE sha256 = ?", [digest]).fetchone() is not None
+
+
+def archived_counts(database: Any, run_id: str) -> dict[str, int]:
+    """Archived revisions of the run by outcome."""
+    if "archived_revisions" not in _tables(database):
+        return {}
+    return dict(database.execute(
+        "SELECT outcome, count(*) FROM archived_revisions WHERE run_id = ? GROUP BY 1 ORDER BY 1", [run_id]
+    ).fetchall())
+
+
+def restore_cleared_text(database: Any, dump: dict[str, dict[str, Any]]) -> None:
+    """Put back the submission and accepted texts that finalize cleared, from a dump made before."""
+    for table, key, column in (("task_submissions", "submission_id", "content"), ("tasks", "task_id", "accepted_content")):
+        part = dump.get(table)
+        if not part:
+            continue
+        k, c = part["columns"].index(key), part["columns"].index(column)
+        rows = [[row[c], row[k]] for row in part["rows"] if row[c]]
+        if rows:
+            database.executemany(
+                f'UPDATE "{table}" SET "{column}" = ? WHERE "{key}" = ? AND "{column}" = \'\'', rows
+            )
+
+
+def forget_archived(database: Any, revision_id: str) -> None:
+    if "archived_revisions" in _tables(database):
+        database.execute("DELETE FROM archived_revisions WHERE revision_id = ?", [revision_id])

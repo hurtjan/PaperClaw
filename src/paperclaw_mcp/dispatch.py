@@ -631,6 +631,8 @@ class ServerModeMixin(AutopilotMixin):
         """Record a finished worker process; free a claim it left behind (this
         counts as a used attempt) and re-offer the task. Returns the task state."""
         with self._database() as database:  # type: ignore[attr-defined]
+            if database.execute("SELECT 1 FROM tasks WHERE task_id = ?", [task_id]).fetchone() is None:
+                return "unknown"  # the paper was archived; nothing to record against
             database.execute(
                 "INSERT INTO run_workers(association_id, run_id, task_id, worker_id, outcome) VALUES (?, ?, ?, ?, ?)",
                 [self._identifier("worker"), run_id, task_id, worker_id, outcome],  # type: ignore[attr-defined]

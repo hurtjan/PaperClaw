@@ -13,6 +13,7 @@ It runs locally, as three MCP servers and one command-line tool:
 | `paperclaw-task` | `get_task`, `read_task_lines`, `renew_task_lease`, `submit_task` | one worker agent per task |
 | `paperclaw-query` | `guide`, `run`, `start`: read-only questions to the corpus | any session or research agent |
 | `paperclaw index` | build the full-text search index next to the corpus | people and scripts |
+| `paperclaw tidy` | move finished papers out of the ingestion database and compact its file (every new run does this first) | people and scripts |
 
 ## Install and start
 
@@ -45,8 +46,8 @@ server's `guide` first.
 |---|---|
 | `inbox/` | files waiting to be ingested |
 | `processed/` | sources of finalized papers |
-| `data/paperclaw.duckdb` | ingestion database: runs, revisions, tasks, submissions |
-| `data/artifacts/` | accepted stage outputs per revision (write-once files) |
+| `data/paperclaw.duckdb` | ingestion database: runs and the papers being worked on (revisions, tasks, submissions) |
+| `data/artifacts/` | per revision: accepted stage outputs (write-once files) and, once finished, its ingestion rows (`ingestion_state.json.gz`) |
 | `data/corpus.duckdb` | the corpus: what queries read |
 | `data/debug/` | per-run traces when a run is started with debug |
 | `src/paperclaw_mcp/` | the package; `prompts/` holds every worker and coordinator instruction |

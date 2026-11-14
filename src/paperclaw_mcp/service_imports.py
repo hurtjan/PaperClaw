@@ -393,7 +393,7 @@ class ImportMixin:
             )
             published = digest in self._published_hashes()
             with self._database() as database:
-                if published or ingest_store.source_id_by_hash(database, digest) is not None:
+                if published or ingest_store.source_hash_known(database, digest):
                     ingest_store.mark_import_skipped(database, import_id)
                     self._finish_scan(database, run_id)
                     return None

@@ -776,7 +776,7 @@ class SnapshotMixin:
                 return self._identity_view(database, row[0])
             row = ingest_store.revision_status_row(database, revision_id)
             if row is None:
-                raise ValidationError("unknown revision_id")
+                raise ValidationError(self._archived_note(database, revision_id) or "unknown revision_id")  # type: ignore[attr-defined]
             issues, comments = self._revision_issues_comments(database, revision_id)
             matches = self._match_review(database, revision_id)
         return self._detail(revision_id, row[0], issues, comments, matches, task_id, code)

@@ -208,8 +208,10 @@ def test_legacy_rerun_end_to_end_undo_and_rerun(tmp_path: Path, monkeypatch: pyt
     assert _q(service, "SELECT representative_revision_id FROM publications WHERE publication_id = ?", [X]) == [("legacy:x",)]
     assert _q(service, "SELECT status FROM publication_revisions WHERE revision_id = ?", [rev1]) == [("retired",)]
     assert counts() == before
+    # rev1 left the ingestion database when the next run was asked for (archived), so the corpus alone decides
+    assert undo.get("run_db") == "not tracked"
     with service._database() as db:
-        assert db.execute("SELECT count(*) FROM finalize_outcomes WHERE revision_id = ? AND outcome = 'undone'", [rev1]).fetchone()[0] == 1
+        assert db.execute("SELECT outcome FROM archived_revisions WHERE revision_id = ?", [rev1]).fetchone() == ("published",)
 
     # same bytes again: a NEW revision (the retired one is not reused), and finalize switches again
     reply2 = service.legacy_rerun(publication_ids=[X], autopilot=True, dispatch="server")
