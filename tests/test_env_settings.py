@@ -118,7 +118,7 @@ def test_debug_set_value_is_used(monkeypatch: pytest.MonkeyPatch, value: str, ex
 @pytest.mark.parametrize("blank", BLANK_VALUES)
 def test_task_lease_seconds_blank_uses_default(monkeypatch: pytest.MonkeyPatch, blank: str | None) -> None:
     _set(monkeypatch, "PAPERCLAW_TASK_LEASE_SECONDS", blank)
-    assert server._server_settings().task_lease_seconds == 900
+    assert server._server_settings().task_lease_seconds == 300
 
 
 def test_task_lease_seconds_set_value_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,7 +139,7 @@ def test_all_blank_environment_matches_unset_environment(monkeypatch: pytest.Mon
     unset = server._server_settings()
     for name in ENV_NAMES:
         monkeypatch.setenv(name, "")
-    assert server._server_settings() == unset == Settings(Path("."), debug=False, task_lease_seconds=900)
+    assert server._server_settings() == unset == Settings(Path("."), debug=False, task_lease_seconds=300)
     assert unset.corpus_database == Path(".") / "data" / "corpus.duckdb"
 
 
@@ -189,7 +189,7 @@ def test_mcp_config_env_with_unset_host_env_resolves_to_defaults(
             monkeypatch.setenv(key, _expand(value, {}))
     assert server._project_root() == Path(".")
     settings = server._server_settings()
-    assert settings == Settings(Path("."), debug=False, task_lease_seconds=900)
+    assert settings == Settings(Path("."), debug=False, task_lease_seconds=300)
     assert settings.corpus_database == Path(".") / "data" / "corpus.duckdb"
 
 
@@ -231,7 +231,8 @@ def test_claude_settings_allow_list_matches_server_tools(
 
     expected = {f"mcp__paperclaw-task__{tool}" for tool in task_tools}
     expected |= {
-        f"mcp__paperclaw-coordinator__{tool}" for tool in coordinator_tools - {"finalize_revision", "s2_fetch"}
+        f"mcp__paperclaw-coordinator__{tool}"
+        for tool in coordinator_tools - {"finalize_revision", "s2_fetch", "arxiv_fetch", "remove_publication", "identity_review_apply", "identity_review_undo", "run_authorize_finalize", "run_rerun_stage", "legacy_rerun", "legacy_rerun_undo"}
     }
     expected.add("mcp__paperclaw-query")  # every query tool is read-only
     assert set(allow) == expected
@@ -241,6 +242,12 @@ def test_claude_settings_never_allows_publication_or_broad_coordinator_rules() -
     allow = json.loads(CLAUDE_SETTINGS.read_text())["permissions"]["allow"]
     assert "mcp__paperclaw-coordinator__finalize_revision" not in allow
     assert "mcp__paperclaw-coordinator__s2_fetch" not in allow  # network pull asks every time
+    assert "mcp__paperclaw-coordinator__remove_publication" not in allow  # destructive, asks every time
+    assert "mcp__paperclaw-coordinator__identity_review_apply" not in allow  # corpus write, asks every time
+    assert "mcp__paperclaw-coordinator__identity_review_undo" not in allow
+    assert "mcp__paperclaw-coordinator__run_authorize_finalize" not in allow  # enables corpus writes, asks every time
+    assert "mcp__paperclaw-coordinator__legacy_rerun" not in allow  # spends tokens, asks every time
+    assert "mcp__paperclaw-coordinator__legacy_rerun_undo" not in allow
     assert "mcp__paperclaw-coordinator" not in allow
     assert "mcp__paperclaw-coordinator__*" not in allow
     assert all(rule.startswith("mcp__paperclaw-") for rule in allow)

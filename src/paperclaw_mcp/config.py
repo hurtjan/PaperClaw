@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import shutil
 from pathlib import Path
 
 
@@ -15,11 +16,39 @@ def env_value(name: str, default: str | None = None) -> str | None:
     return default if value is None or not value.strip() else value
 
 
+LOCAL_SECRETS_FILE = "paperclaw.local.yaml"
+
+
+def read_local_yaml_value(path: Path, key: str) -> str | None:
+    """Return the value of ``key`` from a flat ``name: value`` file, or None.
+
+    Deliberately minimal (no YAML dependency): blank lines and lines starting with
+    ``#`` are ignored, whitespace and one pair of surrounding quotes are stripped,
+    and a blank value counts as unset. A missing file is None. Never log the value.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, value = line.partition(":")
+        if not sep or name.strip() != key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1].strip()
+        return value or None
+    return None
+
+
 @dataclass(frozen=True)
 class Settings:
     root: Path
     debug: bool = False
-    task_lease_seconds: int = 900
+    task_lease_seconds: int = 300
     # How long a ready task already returned to the coordinator stays unlisted
     # while unclaimed (PAPERCLAW_OFFER_SECONDS; 0 disables the suppression).
     offer_seconds: int = field(
@@ -43,7 +72,58 @@ class Settings:
         default_factory=lambda: float(env_value("PAPERCLAW_S2_MIN_INTERVAL", "1.05"))
     )
 
+    # Hard cap on the serialized JSON of every task-tool response
+    # (PAPERCLAW_MAX_TASK_PAYLOAD_CHARS); hosts spill larger results to files.
+    max_task_payload_chars: int = field(
+        default_factory=lambda: int(env_value("PAPERCLAW_MAX_TASK_PAYLOAD_CHARS", "45000"))
+    )
+    # Pages a worker may fetch in parallel in one turn (4 x cap <= 200k chars).
+    max_parallel_pages: int = field(
+        default_factory=lambda: int(env_value("PAPERCLAW_MAX_PARALLEL_PAGES", "4"))
+    )
+    # Per-worker context budget in tokens used to size shards.
+    worker_context_tokens: int = field(
+        default_factory=lambda: int(env_value("PAPERCLAW_WORKER_CONTEXT_TOKENS", "100000"))
+    )
+
+    # Finalize revisions automatically once ready (PAPERCLAW_AUTO_FINALIZE=1).
+    auto_finalize: bool = field(
+        default_factory=lambda: env_value("PAPERCLAW_AUTO_FINALIZE", "0").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+    # Headless worker dispatch by the coordinator server.
+    max_workers: int = field(
+        default_factory=lambda: int(env_value("PAPERCLAW_MAX_WORKERS", "30"))
+    )
+    # Kill a worker that printed nothing for this long (PAPERCLAW_WORKER_STALL_SECONDS).
+    worker_stall_seconds: float = field(
+        default_factory=lambda: float(env_value("PAPERCLAW_WORKER_STALL_SECONDS", "180"))
+    )
+
+    # Hard limit on one PDF conversion child, in seconds:
+    # min(MAX, BASE + PER_PAGE * pages); BASE * 5 when the page count is unknown.
+    pdf_timeout_base: float = field(
+        default_factory=lambda: float(env_value("PAPERCLAW_PDF_TIMEOUT_BASE", "120"))
+    )
+    pdf_timeout_per_page: float = field(
+        default_factory=lambda: float(env_value("PAPERCLAW_PDF_TIMEOUT_PER_PAGE", "5"))
+    )
+    pdf_timeout_max: float = field(
+        default_factory=lambda: float(env_value("PAPERCLAW_PDF_TIMEOUT_MAX", "1800"))
+    )
+
+    @property
+    def claude_bin(self) -> str | None:
+        """Path of the `claude` CLI (PAPERCLAW_CLAUDE_BIN, else PATH), or None."""
+        configured = env_value("PAPERCLAW_CLAUDE_BIN")
+        if configured:
+            return configured if shutil.which(configured) else None
+        return shutil.which("claude")
+
     def __post_init__(self) -> None:
+        if self.max_task_payload_chars < 2000:
+            raise ValueError("max_task_payload_chars must be at least 2000")
         if self.s2_min_interval < 0:
             raise ValueError("s2_min_interval must not be negative")
         if self.task_lease_seconds <= 0:
@@ -52,11 +132,20 @@ class Settings:
             raise ValueError("offer_seconds must not be negative")
         if self.max_attempt_seconds <= 0:
             raise ValueError("max_attempt_seconds must be positive")
+        if self.pdf_timeout_base <= 0 or self.pdf_timeout_max <= 0:
+            raise ValueError("pdf timeouts must be positive")
+        if self.pdf_timeout_per_page < 0:
+            raise ValueError("pdf_timeout_per_page must not be negative")
 
     @property
     def s2_api_key(self) -> str | None:
-        """Semantic Scholar API key (PAPERCLAW_S2_API_KEY, else S2_API_KEY); None runs unauthenticated."""
-        return env_value("PAPERCLAW_S2_API_KEY") or env_value("S2_API_KEY")
+        """Semantic Scholar API key: PAPERCLAW_S2_API_KEY, else S2_API_KEY, else
+        ``s2_api_key`` in <root>/paperclaw.local.yaml; None runs unauthenticated."""
+        return (
+            env_value("PAPERCLAW_S2_API_KEY")
+            or env_value("S2_API_KEY")
+            or read_local_yaml_value(self.root / LOCAL_SECRETS_FILE, "s2_api_key")
+        )
 
     @property
     def inbox(self) -> Path:
@@ -82,6 +171,11 @@ class Settings:
     def corpus_database(self) -> Path:
         override = env_value("PAPERCLAW_CORPUS_DATABASE")
         return Path(override).expanduser() if override else self.data / "corpus.duckdb"
+
+    @property
+    def search_database(self) -> Path:
+        override = env_value("PAPERCLAW_SEARCH_DATABASE")
+        return Path(override).expanduser() if override else self.data / "search.duckdb"
 
     @property
     def debug_trace(self) -> Path | None:

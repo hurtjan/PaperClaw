@@ -15,6 +15,7 @@ authoritative; it is intentionally not duplicated here.
 Before any `finalize_revision`, show the user the run's `review` and wait for
 their go-ahead.
 
-Corpus/paper questions: use `paperclaw-query`; call its `guide` tool first and
-follow it (include that in subagent briefs). Its guide is served from
+Corpus/paper questions: use `paperclaw-query` (tools `guide`, `run`, `start`);
+call `guide` first and follow it. Subagents get these rules and a session key
+from `start`, and call `guide` first. The guide is served from
 `src/paperclaw_mcp/prompts/query.md`.

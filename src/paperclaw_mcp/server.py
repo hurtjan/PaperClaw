@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import shlex
 import sys
 from functools import lru_cache
 from importlib.resources import files
@@ -9,6 +9,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from .guide import guide_text
 from .config import Settings, env_value
 from .query import QueryService, compact
 from .service import IngestService
@@ -22,7 +23,9 @@ def _server_settings() -> Settings:
     return Settings(
         _project_root(),
         debug=env_value("PAPERCLAW_DEBUG") == "1",
-        task_lease_seconds=int(env_value("PAPERCLAW_TASK_LEASE_SECONDS", "900")),
+        task_lease_seconds=int(
+            env_value("PAPERCLAW_LEASE_SECONDS") or env_value("PAPERCLAW_TASK_LEASE_SECONDS", "300")
+        ),
     )
 
 
@@ -35,227 +38,260 @@ def _query_service() -> QueryService:
     return QueryService(settings.corpus_database)
 
 
-@lru_cache(maxsize=1)
-def _query_guide() -> str:
-    return files("paperclaw_mcp").joinpath("prompts", "query.md").read_text(encoding="utf-8")
+_QUERY_INSTRUCTIONS = (
+    "PaperClaw corpus query server (read-only).\n"
+    "Call the `guide` tool first; it is the usage guide.\n"
+    "Subagents you start must get these rules and the session key (from `start`), and call `guide` first.\n"
+    "Answer from the corpus only; before reading or searching anything outside it, ask the user and say what and why.\n"
+    "If the corpus has nothing relevant, say so; do not widen the search yourself."
+)
+
+
+def _query_guide(topic: str | None = None) -> str:
+    return guide_text(topic)
 
 
 def coordinator_server() -> FastMCP:
     service = _service()
+
+    def _dispatch_mode(requested: str | None) -> str:
+        if requested:
+            return requested
+        return "server" if service.settings.claude_bin else "host"
+
     server = FastMCP("paperclaw-coordinator")
 
-    @server.tool()
-    def ingest(debug: bool = True, isolation_waiver: bool = False) -> dict:
-        """Start a persistent inbox run (stable PDF, Markdown, or text files) with tracing unless debug=False is explicit. The response carries coordinator_instructions (the full coordinator protocol: dispatch, waiting, outcome reporting, resume, isolation, host-specific dispatch); follow it and each next.instruction, which is authoritative. Set isolation_waiver=True only for prepared synthetic roots on hosts that cannot enforce per-worker tool isolation; the server rejects it for any other root."""
-        return service.ingest(debug=debug, isolation_waiver=isolation_waiver)
+    @server.tool(structured_output=False)
+    def ingest(debug: bool = True, isolation_waiver: bool = False, dispatch: str | None = None, autopilot: dict | None = None) -> str:
+        """Start a persistent inbox run (stable PDF, Markdown, or text files) with tracing unless debug=False is explicit. The response carries coordinator_instructions (the full coordinator protocol: dispatch, waiting, outcome reporting, resume, isolation, host-specific dispatch); follow it and each next.instruction, which is authoritative. Set isolation_waiver=True only for prepared synthetic roots on hosts that cannot enforce per-worker tool isolation; the server rejects it for any other root. dispatch="server" (default when the claude CLI is found) makes the server launch and supervise headless workers and return digests from ingest_continue; dispatch="host" returns ready tasks for the host to dispatch (debugging). autopilot={...} (server dispatch only; {} = defaults) makes the run continue on its own, hold a revision or pause the run on unexpected events and write escalation events; the reply carries next.waiter_command (start it in the background; do not poll ingest_continue). Policy keys: max_workers, hold_after_content, hold_after_infra, systemic_same_error, systemic_window_minutes, systemic_fail_ratio, systemic_window_attempts, stuck_minutes, wake_hold_count, wake_hold_minutes. auto_finalize is rejected here: use run_authorize_finalize (asks permission)."""
+        return compact(service.shape_reply(service.ingest(debug=debug, isolation_waiver=isolation_waiver, dispatch=_dispatch_mode(dispatch), autopilot=autopilot), fresh=True))
 
-    @server.tool()
+    @server.tool(structured_output=False)
     def ingest_status(
-        run_id: str | None = None, verbose: bool = False, wait_seconds: float = 0
-    ) -> dict:
-        """Inspect a run or discover unfinished runs without revealing source evidence. Default is a compact snapshot; verbose=True adds the full task list, worker outcome history, imported revisions, debug info and cookbook. Without run_id the full cookbook is included. With run_id, wait_seconds (clamped to 90) blocks while nothing is ready until a task becomes ready or work changes state, or the time runs out."""
-        return service.ingest_status(run_id, verbose, wait_seconds)
+        run_id: str | None = None, verbose: bool = False, wait_seconds: float = 0,
+        full_review: bool = False,
+    ) -> str:
+        """Inspect a run or discover unfinished runs without revealing source evidence. For a server-dispatched run: the full text snapshot (every paper, its step, open tasks, blockers, decisions) without consuming deltas. Default is a compact snapshot whose review is a one-row-per-revision overview (full_review=true: detailed; call review_detail for one revision); verbose=True adds the full task list, worker outcome history, imported revisions, debug info and cookbook. Without run_id the full cookbook is included. With run_id, wait_seconds (clamped to 90) blocks while nothing is ready until a task becomes ready or work changes state, or the time runs out."""
+        out = service.ingest_status(run_id, verbose, wait_seconds, full_review)
+        return out if isinstance(out, str) else compact(service.shape_reply(out))
 
-    @server.tool()
-    def ingest_resume(run_id: str, reopen_revision: str | None = None) -> dict:
-        """Resume interrupted work, reclaiming expired/unleased claims without resetting attempts. Returns coordinator_instructions; follow it and next.instruction. Pass reopen_revision only when the user asks to process a revision that was excluded as not_a_paper."""
-        return service.ingest_resume(run_id, reopen_revision)
+    @server.tool(structured_output=False)
+    def ingest_resume(
+        run_id: str, reopen_revision: str | None = None, full_review: bool = False,
+        dispatch: str | None = None, instructions: bool = False,
+    ) -> str:
+        """Resume interrupted work, reclaiming expired/unleased claims without resetting attempts. Returns the next.instruction; the full coordinator_instructions only with instructions=true (pass it when you have not seen the protocol in this session). dispatch="host" switches the run to host dispatch and stops the server dispatcher for it; dispatch="server" switches back; omitted keeps the run's mode. Pass reopen_revision only when the user asks to process a revision that was excluded as not_a_paper. The review lists every revision once on resume; full_review=true is accepted for symmetry with ingest_continue."""
+        return compact(service.shape_reply(service.ingest_resume(run_id, reopen_revision, full_review, dispatch or service.run_mode(run_id) or _dispatch_mode(None), instructions), fresh=True))
 
-    @server.tool()
+    @server.tool(structured_output=False)
     def ingest_continue(
-        run_id: str, worker_outcomes: list[dict], wait_seconds: float = 0
-    ) -> dict:
-        """Record host worker statuses and return the compact snapshot whose next.instruction is the authoritative next step. wait_seconds (clamped to 90) blocks while nothing is ready until a task becomes ready or imports/tasks change state, or the time runs out."""
-        return service.ingest_continue(run_id, worker_outcomes, wait_seconds)
+        run_id: str,
+        worker_outcomes: list[dict],
+        wait_seconds: float = 0,
+        full_review: bool = False,
+    ) -> str:
+        """In a server-dispatched run: returns short plain text (grammar and step numbers: coordinator_instructions `## steps`): a header with task counts and step changes, legend/actionable lines, and a last `next: <action>` line. It returns early only when you must act (next is decide/done/nothing_to_do/dispatcher_stalled, a new blocker, a revision failure, or the first call); otherwise after wait_seconds (clamped to 90) with a heartbeat (header + `next: poll`, at most 200 chars): call again at once and write no text. worker_outcomes are ignored. Otherwise record host worker statuses and return the compact snapshot whose next.instruction is the authoritative next step. wait_seconds (clamped to 90) blocks while nothing is ready until a task becomes ready or imports/tasks change state, or the time runs out. review is an overview table {cols, rows} of only revisions whose status, issues or comments changed since the previous reply (plus review_unchanged: <n>); call review_detail for the issues of one revision; full_review=true returns every revision in detail. next.instruction is sent in full only when next.action changed."""
+        out = service.ingest_continue(run_id, worker_outcomes, wait_seconds, full_review)
+        return out if isinstance(out, str) else compact(service.shape_reply(out))
 
-    @server.tool()
-    def record_run_event(run_id: str, event: str, payload: dict) -> dict:
+    @server.tool(structured_output=False)
+    def review_detail(revision_id: str, task_id: str | None = None, code: str | None = None, view: str | None = None) -> str:
+        """Read-only detail for one revision: issues grouped by (task_id, code) with merged units and resolution counts, probable matches, self match and comments. Call it before finalize_revision and show the issues to the user; task_id/code narrow the issues. view="identity" with an identity review run id (or its revision id): the human queue, one line per pair."""
+        return compact(service.review_detail(revision_id, task_id, code, view))
+
+    @server.tool(structured_output=False)
+    def identity_review(dry_run: bool = True, dispatch: str | None = None, autopilot: dict | None = None) -> str:
+        """Re-verify suspected duplicate publications (link-only). dry_run=true (default): band/queue report, writes nothing. dry_run=false: start a maintenance run (poll it with ingest_continue like an ingest run; never finalized). Follow the `identity review` section of coordinator_instructions. autopilot={...} (dry_run=false, server dispatch): same autopilot policy as ingest (holds, pauses, waiter_command)."""
+        return compact(service.identity_review(dry_run=dry_run, dispatch=_dispatch_mode(dispatch), autopilot=autopilot))
+
+    @server.tool(structured_output=False)
+    def legacy_rerun(publication_ids: list[str] | None = None, limit: int | None = None, autopilot: bool = True, dispatch: str | None = None) -> str:
+        """Step 5b: re-run the pipeline on legacy publications' texts. Each text becomes a NEW revision of its existing legacy_pub_* (target mode; finalize switches the representative, nothing is deleted). Asks each time (spends tokens). Selects legacy pubs with readable text and no re-run in flight (publication_ids narrows, limit caps the batch), starts ONE autopilot run (autopilot=true, server dispatch; reply carries next.waiter_command) or imports only (autopilot=false: revisions returned for a manual run). Needs corpus schema >= 10. Returns run_id, revision_ids and skipped pubs with reasons."""
+        return compact(service.legacy_rerun(publication_ids=publication_ids, limit=limit, autopilot=autopilot, dispatch=_dispatch_mode(dispatch)))
+
+    @server.tool(structured_output=False)
+    def legacy_rerun_undo(publication_ids: list[str]) -> str:
+        """Undo a legacy re-run finalize (corpus write, asks each time): switch each publication back to its legacy revision and retire the new one. Returns per-publication results."""
+        return compact(service.legacy_rerun_undo(publication_ids))
+
+    @server.tool(structured_output=False)
+    def run_status(run_id: str | None = None) -> str:
+        """Short check-in on autopilot runs (all active ones when run_id is omitted): state running|paused|done|blocked, counts, held, oldest running task, last progress, dispatcher alive, backup."""
+        return compact(service.run_status(run_id))
+
+    @server.tool(structured_output=False)
+    def run_holds(run_id: str) -> str:
+        """Unresolved escalations (held revisions, run pauses) of an autopilot run, with their options."""
+        return compact(service.run_holds(run_id))
+
+    @server.tool(structured_output=False)
+    def run_resolve(escalation_id: str, action: str, note: str | None = None, policy: dict | None = None) -> str:
+        """Resolve an autopilot escalation. action: retry | retry_strong (failure/stuck holds; retry also re-attempts an auto_finalize_failed hold, e.g. after corpus lock conflicts), skip_revision (leave the revision unfinalized), resume_run | pause_run | stop_run, set_policy (policy={...} or a JSON note; max_workers, an integer >= 1, takes effect at the next tick and never kills running workers; auto_finalize is refused). escalation_id may be the run_id for run-level actions (pause_run/resume_run/stop_run/set_policy), which need no open escalation; pause_run lets running workers finish. There is no finalize action: use finalize_revision, or run_authorize_finalize for the whole run."""
+        return compact(service.run_resolve(escalation_id, action, note, policy))
+
+    @server.tool(structured_output=False)
+    def run_control(run_id: str, action: str, task_id: str | None = None, revision_id: str | None = None, kill: bool = False, then: str = "retry", note: str = "") -> str:
+        """Control an autopilot run without waiting for a hold. action: kill_task (task_id; kills the server's worker, counts one attempt; then=retry re-offers it, then=hold also holds the revision), hold_revision (revision_id; kill=true also kills its running workers), release_revision (revision_id; undoes hold_revision). Touches only the run database and worker processes, never the corpus."""
+        return compact(service.run_control(run_id, action, task_id, revision_id, kill, then, note))
+
+    @server.tool(structured_output=False)
+    def run_rerun_stage(run_id: str, revision_id: str, stage: str, strong: bool = False, note: str = "") -> str:
+        """Re-run one stage of a revision: clones the revision up to that stage and supersedes the old one. Spends LLM tokens and replaces a revision, so it asks permission each time; use it only when the user asks."""
+        return compact(service.rerun_stage(run_id, revision_id, stage, strong, note))
+
+    @server.tool(structured_output=False)
+    def run_authorize_finalize(run_id: str) -> str:
+        """Let an autopilot run publish ready revisions to the corpus on its own (asks permission each time). Backs up the corpus first (sha256 + zstd round trip), then turns auto_finalize on and releases the awaiting-finalize holds."""
+        return compact(service.run_authorize_finalize(run_id))
+
+    @server.tool(structured_output=False)
+    def identity_review_decide(pair_id: str, decision: str, confidence: str | None = None, reason: str | None = None, run_id: str | None = None) -> str:
+        """Manual decision for one pair (same + exact|probable, different + reason title|author|year|doi|junk|content|volume, or unsure); overrides any worker decision."""
+        return compact(service.identity_review_decide(pair_id, decision, confidence, reason, run_id))
+
+    @server.tool(structured_output=False)
+    def identity_review_apply(run_id: str, dry_run: bool = False) -> str:
+        """Write the run's decisions to the corpus as one undoable batch. Refuses while llm pairs are undecided; unsure/escalated/human pairs apply as unsure. dry_run=true counts only."""
+        return compact(service.identity_review_apply(run_id, dry_run))
+
+    @server.tool(structured_output=False)
+    def identity_review_undo(batch_id: str, dry_run: bool = False) -> str:
+        """Undo one identity review batch: supersedes its relations, re-pointed links and identifier moves, retires its new publications."""
+        return compact(service.identity_review_undo(batch_id, dry_run))
+
+    @server.tool(structured_output=False)
+    def record_run_event(run_id: str, event: str, payload: dict) -> str:
         """Explicitly forward a selected host event to this run's opt-in debug trace."""
-        return service.record_run_event(run_id, event, payload)
+        return compact(service.record_run_event(run_id, event, payload))
 
-    @server.tool()
-    def inbox_scan() -> list[dict[str, str]]:
+    @server.tool(structured_output=False)
+    def inbox_scan() -> str:
         """Import each new stable PDF, Markdown, or text file from the configured inbox."""
-        return service.inbox_scan()
+        return compact(service.inbox_scan())
 
-    @server.tool()
-    def task_list_ready() -> list[dict[str, str]]:
+    @server.tool(structured_output=False)
+    def task_list_ready() -> str:
         """List candidate task IDs; an empty list is not proof of run completion."""
-        return service.ready_tasks()
+        return compact(service.ready_tasks())
 
-    @server.tool()
-    def finalize_revision(revision_id: str, on_duplicate: str | None = None) -> dict:
+    @server.tool(structured_output=False)
+    def finalize_revision(revision_id: str, on_duplicate: str | None = None) -> str:
         """Publish one ready-to-finalize revision into the separate corpus store.
 
         Also commits its reference links. If the paper matched an already
         published one, finalize is blocked unless on_duplicate is 'skip'
         (publish nothing) or 'separate' (publish, related as same_work)."""
-        return service.finalize_revision(revision_id, on_duplicate)
+        return compact(service.finalize_revision(revision_id, on_duplicate))
 
-    @server.tool()
+    @server.tool(structured_output=False)
+    def remove_publication(
+        publication_id: str, reason: str, dry_run: bool = True,
+        repoint_to: str | None = None, backup: bool = True,
+    ) -> str:
+        """DESTRUCTIVE, needs explicit user approval: remove a publication finalized by mistake (e.g. a duplicate).
+
+        Always run with dry_run=True first and show the user the counts. A real run
+        deletes all its rows, backs up the corpus file first (returns the path),
+        and records an audit row. Other papers' links pointing at it are repointed
+        to repoint_to (link-only) or deleted (their references stay, unlinked).
+        Legacy and S2-stub ids are refused. The ingest revision is marked removed."""
+        return compact(service.remove_publication(publication_id, reason, dry_run, repoint_to, backup))
+
+    @server.tool(structured_output=False)
     def s2_fetch(
         mode: str, ids: list[str] | None = None, force: bool = False, limit: int | None = None, all: bool = False
-    ) -> dict:
-        """Pull Semantic Scholar evidence into the corpus, ONLY when the user explicitly asks (asks permission each time; never during ingestion or queries). mode: resolve (publications -> S2 ids/counts/open-access PDF), forward (citing papers of resolved publications, incremental; links unlinked references of corpus papers that cite corpus papers, origin s2), enrich_refs (unlinked bibliography references -> s2 records), counts (refresh citation counts), preprints (REQUIRES ids, publication ids incl. s2_<id> stubs or S2 ids, or all=true for every open-access PDF not yet ingested; downloads exactly those PDFs into inbox/ and reports per id downloaded/no_oa_link/already_ingested/already_in_inbox/error), rematch (no network: re-identify stored S2 citers with publications; citers matching nothing become s2_stub publications; a better target, e.g. a newly ingested paper, supersedes the old identification). forward also identifies its citers. refresh (re-fetch ALL S2 fields, stored whole in raw, for every stored S2 id: seeds, references, citers, stubs; POST /paper/batch, 500 per request; ids may be S2 ids or publication ids). ids restricts to publication/reference ids; force refetches cached results; limit caps the work. S2 data never overwrites printed data."""
-        return service.s2_fetch(mode, ids, force, limit, all)
-
-    @server.tool(structured_output=False)
-    def corpus_publication(publication_id: str) -> str:
-        """Read metadata for one finalized corpus publication. See the paperclaw-query guide tool for usage rules."""
-        return compact(service.corpus_publication(publication_id))
-
-    @server.tool(structured_output=False)
-    def corpus_citations(publication_id: str) -> str:
-        """Read citation occurrences without collapsing repeated mentions. See the paperclaw-query guide tool for usage rules."""
-        return compact(service.corpus_citations(publication_id))
-
-    @server.tool(structured_output=False)
-    def corpus_references(publication_id: str) -> str:
-        """Read a publication's bibliography with each reference's accepted link target (absent when unlinked). See the paperclaw-query guide tool for usage rules."""
-        query = _query_service()
-        return compact(query.references(publication_id) if query.path.is_file() else [])
-
-    @server.tool(structured_output=False)
-    def corpus_cited_by(publication_id: str, limit: int = 200, include_contexts: bool = False, include_s2: bool = True, offset: int = 0) -> str:
-        """List publications whose references link to this publication (read-only). Rows carry per-mention purpose/stance; include_contexts=True adds up to 3 text contexts per row. See the paperclaw-query guide tool for usage rules."""
-        query = _query_service()
-        if not query.path.is_file():
-            return compact({"publication_id": publication_id, "total": 0, "truncated": False, "citing": []})
-        return compact(query.cited_by(publication_id, limit=limit, include_contexts=include_contexts, include_s2=include_s2, offset=offset))
-
-    @server.tool(structured_output=False)
-    def corpus_summaries(publication_id: str) -> str:
-        """Read finalized paper and section summaries with evidence. See the paperclaw-query guide tool for usage rules."""
-        return compact(service.corpus_summaries(publication_id))
-
-    @server.tool(structured_output=False)
-    def corpus_analysis(
-        publication_id: str,
-        kind: str | None = None,
     ) -> str:
-        """Read preserved analysis or legacy claims, optionally filtered by kind. See the paperclaw-query guide tool for usage rules."""
-        return compact(service.corpus_analysis(publication_id, kind))
+        """Pull Semantic Scholar evidence into the corpus, ONLY when the user explicitly asks (asks permission each time; never during ingestion or queries). mode: resolve (publications -> S2 ids/counts/open-access PDF), forward (citing papers of resolved publications, incremental; links unlinked references of corpus papers that cite corpus papers, origin s2), enrich_refs (unlinked bibliography references -> s2 records), counts (refresh citation counts), preprints (REQUIRES ids, publication ids incl. s2_<id> stubs or S2 ids, or all=true for every open-access PDF not yet ingested; downloads exactly those PDFs into inbox/ and reports per id downloaded/no_oa_link/already_ingested/already_in_inbox/error), rematch (no network: re-identify stored S2 citers with publications; citers matching nothing become s2_stub publications; a better target, e.g. a newly ingested paper, supersedes the old identification). forward also identifies its citers. refresh (re-fetch ALL S2 fields, stored whole in raw, for every stored S2 id: seeds, references, citers, stubs; POST /paper/batch, 500 per request; ids may be S2 ids or publication ids). ids restricts to publication/reference ids; force refetches cached results; limit caps the work. S2 data never overwrites printed data."""
+        return compact(service.s2_fetch(mode, ids, force, limit, all))
 
     @server.tool(structured_output=False)
-    def corpus_search(query: str | list[str], limit: int = 20) -> str:
-        """Find publications by title or publication/revision identifier. See the paperclaw-query guide tool for usage rules."""
-        return compact(service.corpus_search(query, limit))
+    def arxiv_fetch(ids: list[str], prefer: str = "source", force: bool = False) -> str:
+        """Download arXiv papers into inbox/ ONLY when the user explicitly asks (asks permission each time; never during ingestion or queries). ids: arXiv ids (2105.01234, optional vN) or publication ids incl. s2_<id> stubs (resolved through their S2 ArXiv id). prefer 'source' (LaTeX tarball, falls back to the arXiv PDF when there is no source) or 'pdf'. Writes inbox/arxiv_<id>v<n>.tar.gz|pdf plus a .meta.json sidecar, paced at 3 s per request. Per id: fetched / already_in_corpus / already_fetched / no_arxiv_id / error. force refetches. Run ingest afterwards to import them."""
+        return compact(service.arxiv_fetch(ids, prefer, force))
 
     return server
 
 
 def task_server() -> FastMCP:
-    service = _service()
+    # No import-queue recovery here: it takes the run-DB lock before the MCP handshake,
+    # and under a long lock queue the worker's MCP startup timed out (server "failed").
+    service = IngestService(_server_settings(), background_imports=False)
     server = FastMCP("paperclaw-task")
 
-    @server.tool()
-    def get_task(task_id: str) -> dict:
-        """Acquire task instructions and a fenced, expiring claim token."""
-        return service.get_task(task_id)
+    @server.tool(structured_output=False)
+    def get_task(task_id: str) -> str:
+        """Acquire task instructions and a fenced, expiring claim token. Reply: one JSON line, then (when present) the first read as plain text."""
+        return service.wire(service.get_task(task_id))
 
-    @server.tool()
-    def read_task_lines(task_id: str, start_line: int, end_line: int, claim_token: str) -> dict:
-        """Read one bounded addressed range using the task's current unexpired claim."""
-        return service.read_task_lines(task_id, start_line, end_line, claim_token)
+    @server.tool(structured_output=False)
+    def read_task_lines(task_id: str, start_line: int, end_line: int, claim_token: str) -> str:
+        """Read an addressed range under the task's current claim. Reply is plain text: a `#task ... lines a-b [next=N]` header, then `L<n><TAB><text>` lines (blank lines omitted); cut to fit the size cap, continue from next=N. Errors are JSON."""
+        return service.wire(service.read_task_lines(task_id, start_line, end_line, claim_token))
 
-    @server.tool()
+    @server.tool(structured_output=False)
     def submit_task(
         task_id: str,
         content: str,
         claim_token: str,
         confirm: bool = False,
         decline: dict | None = None,
-    ) -> dict:
+    ) -> str:
         """Validate markup under the current claim; retries must acquire a new token.
 
         Set confirm=true only to stand by a submission after the server raised
         confirmable concerns about it (for example, no reference list).
 
-        Always end a task by calling this tool. If you cannot complete it, pass
+        Always end a task by calling this tool. Send either content or decline,
+        never both (both is an error and uses no attempt). decline is only for
+        giving up: if you cannot complete the task, pass
         decline={"code": ..., "reason": "<short why>"} with content "" instead
-        of stopping. Codes: "not_a_paper" (structure stage only: the source is
+        of stopping; never attach a decline to a real submission. Codes: "not_a_paper" (structure stage only: the source is
         not a scholarly paper, for example a bare ID list) and
         "cannot_complete" (any stage). A decline ends your claim; do not retry.
         """
-        return service.submit_task(task_id, content, claim_token, confirm, decline)
+        return service.wire(service.submit_task(task_id, content, claim_token, confirm, decline))
 
-    @server.tool()
-    def renew_task_lease(task_id: str, claim_token: str) -> dict:
+    @server.tool(structured_output=False)
+    def renew_task_lease(task_id: str, claim_token: str) -> str:
         """Extend a still-live claim; an expired or superseded token cannot be renewed, and a claim cannot outlive the per-attempt time cap."""
-        return service.renew_task_lease(task_id, claim_token)
+        return service.wire(service.renew_task_lease(task_id, claim_token))
 
     return server
 
 
 def query_server() -> FastMCP:
     service = _query_service()
-    server = FastMCP("paperclaw-query", instructions=_query_guide())
-
-    @server.tool()
-    def guide() -> str:
-        """Return the full usage guide for this corpus: scope rules, tools, flows, id semantics. Call it first."""
-        return _query_guide()
+    server = FastMCP("paperclaw-query", instructions=_QUERY_INSTRUCTIONS)
 
     @server.tool(structured_output=False)
-    def schema() -> str:
-        """Call guide first if you have not. Describe the available corpus projection tables and columns."""
-        return compact(service.schema())
+    def guide(topic: str | None = None) -> str:
+        """Return the short usage guide (job, scope rules, run/start, cheat sheet, recipes, cite rules). Call it first. topic: commands, graph, text, sql, chains, ids, session or cite for details."""
+        return _query_guide(topic)
+
+    from .commands import REGISTRY as _registry
+
+    run_description = (
+        "Call guide first if you have not. Run a read-only pipeline script. Paperclaw commands: " + ", ".join(_registry)
+        + " (search/passages find, read/context/section/outline/text show lines, cite/check ground answer tags, sql/schema query views). "
+        "Stages: where sort cols unique count_by head tail py ids body, out N; plus grep/sed/awk/cut/head/tail/sort/uniq/wc/tr; "
+        "joined by | ; && ||. `-` as an id argument = ids of the piped table. Output is TSV with a header, capped at 60 lines "
+        "(rest: `out N`). script may be a list of up to 4 scripts (sections `## [i/n]`). key: optional session key for overflow files. "
+        "input: text (<= 200k chars) used as stdin of the script's first command (of each script in a list), "
+        "e.g. run(\"check\", input=<report>) verifies its {src:...} tags."
+    )
+
+    @server.tool(structured_output=False, description=run_description)
+    def run(script: str | list[str], key: str | None = None, input: str | None = None) -> str:
+        from .engine import run_scripts
+
+        return run_scripts(script, key, service, input)
 
     @server.tool(structured_output=False)
-    def sql(query: str, max_rows: int = 50) -> str:
-        """Call guide first if you have not. Run a bounded, read-only SQL query against the corpus projection."""
-        return compact(service.sql(query, max_rows=max_rows))
+    def start(label: str | None = None) -> str:
+        """Start a query session and return its key; pass the key to run(key=) and to subagents."""
+        from .engine import run_scripts
 
-    @server.tool(structured_output=False)
-    def search(query: str | list[str], limit: int = 20) -> str:
-        """Call guide first if you have not. Search publication titles and identifiers in the corpus projection."""
-        return compact(service.search(query, limit=limit))
-
-    @server.tool(structured_output=False)
-    def publication(publication_id: str) -> str:
-        """Call guide first if you have not. Read one publication's projected metadata."""
-        return compact(service.publication(publication_id))
-
-    @server.tool(structured_output=False)
-    def citations(publication_id: str) -> str:
-        """Call guide first if you have not. Read citation occurrences (repeated mentions preserved) with each reference's linked target publication or null, plus sentence context and the judged purpose/stance/claim (null if not judged)."""
-        return compact(service.citations(publication_id))
-
-    @server.tool(structured_output=False)
-    def references(publication_id: str) -> str:
-        """Call guide first if you have not. Read a publication's bibliography with each reference's accepted link target (absent if unlinked)."""
-        return compact(service.references(publication_id))
-
-    @server.tool(structured_output=False)
-    def cited_by(publication_id: str, limit: int = 200, include_contexts: bool = False, include_s2: bool = True, offset: int = 0) -> str:
-        """Call guide first if you have not. List publications whose references link to this publication, with method and confidence, then (include_s2, default) S2-only citers with source "s2"; offset pages through both; total_printed/total_s2_only split the total. Each row lists its mentions' purpose/stance; include_contexts=True replaces that with up to 3 contexts per row (text, purpose, stance, claim, confidence; contexts_truncated flags the rest). by_purpose/by_stance count all judged linked mentions."""
-        return compact(service.cited_by(publication_id, limit=limit, include_contexts=include_contexts, include_s2=include_s2, offset=offset))
-
-    @server.tool(structured_output=False)
-    def rank(seeds: list[str] | None = None, limit: int = 50, reverse: bool = False, include_s2: bool = True,
-             exclude_seeds: bool = True, states: list[str] | None = None) -> str:
-        """Call guide first if you have not. PageRank over the citation graph (citing -> cited, unweighted, computed per call). seeds (publication ids) = personalized ranking around those papers; none = whole corpus. Forward (default) = influential works the seeds build on; reverse=True = newer works building on the seeds (incl. s2_stub = not yet ingested; also surveys). Zero-score nodes are omitted. states filters after ranking (e.g. rank(seeds, reverse=True, states=["s2_stub"]) = newer citing papers not ingested yet). Columnar rows: rank, id, score, state, year, first_author, title, in_printed, in_s2 (incoming edge counts); also iterations, converged, nodes, edges. Scores are relative within one call."""
-        return compact(service.rank(seeds=seeds, limit=limit, reverse=reverse, include_s2=include_s2, exclude_seeds=exclude_seeds, states=states))
-
-    @server.tool(structured_output=False)
-    def related(seeds: list[str], method: str = "cocited", limit: int = 50, include_s2: bool = True) -> str:
-        """Call guide first if you have not. Papers related to ALL seeds by shared links: method "cocited" = cited by the same papers that cite a seed; "coupling" = cite the same works a seed cites. Columnar rows: rank, id, shared (count), seeds (which seeds it relates to), state, year, first_author, title."""
-        return compact(service.related(seeds, method=method, limit=limit, include_s2=include_s2))
-
-    @server.tool(structured_output=False)
-    def summaries(publication_id: str) -> str:
-        """Call guide first if you have not. Read paper and section summaries with available evidence anchors."""
-        return compact(service.summaries(publication_id))
-
-    @server.tool(structured_output=False)
-    def analysis(publication_id: str, kind: str | None = None) -> str:
-        """Call guide first if you have not. Read projected analysis records, optionally filtered by kind."""
-        return compact(service.analysis(publication_id, kind=kind))
-
-    @server.resource("paperclaw://schema", mime_type="application/json")
-    def schema_resource() -> str:
-        """Expose the corpus projection schema as an MCP resource."""
-        return json.dumps(service.schema(), indent=2, default=str)
+        return run_scripts("start --label " + shlex.quote(label) if label else "start", None, service)
 
     return server
 

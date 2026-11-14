@@ -70,7 +70,7 @@ def seed(tmp_path: Path) -> CorpusStore:
             ("pub_c", "Gamma Citing Work", ["Lee, P."], 2022, "10.1001/c"),
         ):
             con.execute(
-                "INSERT INTO publications VALUES (?, ?, ?, CAST(? AS JSON), ?, 'x', '{}', current_timestamp, current_timestamp)",
+                "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, 'x', '{}', current_timestamp, current_timestamp)",
                 [pid, "rev_" + pid, title, json.dumps(authors), year],
             )
             corpus_module.write_publication_keys(con, pid, title, authors, year)
@@ -81,7 +81,7 @@ def seed(tmp_path: Path) -> CorpusStore:
             ("ref_c2", "b2", {"title": "Delta Unknown Survey", "authors": ["Wu, X."], "year": 2018, "doi": "10.9009/delta"}),
         ):
             con.execute(
-                "INSERT INTO bibliography_references VALUES (?, 'pub_c', ?, ?, CAST(? AS JSON), NULL, 'indexed', '{}')",
+                "INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance, revision_id) VALUES (?, 'pub_c', ?, ?, CAST(? AS JSON), NULL, 'indexed', '{}', 'rev_pub_c')",
                 [rid, handle, fields["title"], json.dumps(fields)],
             )
             corpus_module.write_reference_keys(con, rid, "pub_c", fields)

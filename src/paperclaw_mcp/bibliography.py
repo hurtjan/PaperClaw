@@ -103,7 +103,14 @@ def _validate_entry_shapes(
     if invalid:
         concerns.flag(
             "incomplete_bibliography_entry",
-            "Each bibliography marker must contain one complete entry in the declared style.",
+            f"Declared bibliography type is {bibliography_type}: "
+            + {
+                "numeric": "each entry must begin with its printed number or bracketed label",
+                "alphanumeric": "each entry must contain its printed alphanumeric label",
+                "author_year": "each entry must start with an author and contain a printed year",
+                "author": "each entry must start with an author name",
+            }.get(bibliography_type, "each entry must be complete")
+            + "; these entries do not.",
             units=tuple(f"L{entry.first + 1}" for entry in invalid),
         )
 
@@ -240,6 +247,17 @@ def _unmarked_units(
     return tuple(missing)
 
 
+def _without_region_wrappers(content: str) -> str:
+    """Drop echoed <pc-bibliography> / </pc-bibliography> tags from a submission;
+    the region markers already live in the source."""
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group("open") or match.group("close")
+        return "" if name == "bibliography" else match.group(0)
+
+    return TOKEN.sub(replace, content)
+
+
 def accept_bibliography_index(
     addressed_structure: str,
     structure_records: dict[str, Any],
@@ -254,7 +272,7 @@ def accept_bibliography_index(
     )
     before = addressed_units(addressed_structure)
     after = apply_fragments(
-        content,
+        _without_region_wrappers(content),
         before,
         allow_empty=True,
         allow_whitespace_variance=True,
@@ -406,7 +424,7 @@ def _without_submitted_entry_wrappers(
                 )
         return ""
 
-    return TOKEN.sub(replace, content)
+    return TOKEN.sub(replace, _without_region_wrappers(content))
 
 
 def accept_bibliography_enrichment(

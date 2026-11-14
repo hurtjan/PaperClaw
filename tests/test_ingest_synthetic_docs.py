@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Iterator
@@ -238,8 +239,9 @@ def test_ingest_strips_leading_utf8_bom_but_keeps_source_bytes(
     assert "\ufeff" not in json.dumps(task, ensure_ascii=False)
     first_line = service.read_task_lines(
         task["task_id"], 1, 1, task["claim_token"]
-    )["paper_text"]
-    assert first_line == expected_addressed.splitlines(keepends=True)[0]
+    ).split("\n")[1]
+    expected_first = expected_addressed.splitlines()[0]
+    assert first_line == "L1\t" + expected_first.removeprefix("[L1] ")
 
 
 @pytest.fixture(scope="module")
@@ -251,8 +253,8 @@ def fixture_runner() -> Iterator[Any]:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module  # dataclasses resolves string annotations via sys.modules
+    spec.loader.exec_module(module)
     try:
-        spec.loader.exec_module(module)
         yield module
     finally:
         sys.modules.pop(name, None)
@@ -311,8 +313,10 @@ def test_text_source_is_finalized_into_the_corpus(
     revision_id = run["imported"][0]["revision_id"]
     _drive_to_completion(fixture_runner, service, run["run_id"], fixture)
 
-    # Ingestion completion is not publication.
-    assert service.corpus_publication("pub_" + revision_id) is None
+    # Ingestion completion is not publication. The corpus file is written only by finalize, so it is absent here
+    # (checked for both params); the guard then makes this a check that no corpus file exists. publication()
+    # raises FileNotFoundError on a missing file, so the lookup is only reached once a corpus file exists.
+    assert (not service.settings.corpus_database.is_file() or service._corpus().publication("pub_" + revision_id) is None)
     with service._database() as database:
         status, extractor, version, pages = database.execute(
             "SELECT status, extractor, extractor_version, page_count FROM revisions WHERE revision_id = ?",
@@ -342,22 +346,22 @@ def test_text_source_is_finalized_into_the_corpus(
     assert (tmp_path / expected_path).read_bytes() == body
 
     document = fixture.expected["document"]
-    publication = service.corpus_publication(publication_id)
+    publication = service._corpus().publication(publication_id)
     assert publication is not None
     assert publication["revision_id"] == revision_id
     assert publication["title"] == document["title"]
     assert publication["authors"] == document["authors"]
     assert publication["year"] == document["year"]
-    assert publication["state"] == status
-    assert [row[0] for row in service.corpus_search(document["title"])["rows"]] == [publication_id]
+    assert publication["state"] == "finalized"
+    assert [row[0] for row in service._corpus().search_columnar(document["title"], limit=20, exclude_states=["retired"])["rows"]] == [publication_id]
 
     expected_citations = fixture.expected["citations"]["occurrences"]
-    citations = service.corpus_citations(publication_id)
+    citations = service._corpus().citations_for(publication_id)
     assert sorted(item["visible_text"] for item in citations) == sorted(
         item["visible_text"] for item in expected_citations
     )
     assert len(citations) == fixture.expected["citations"]["occurrence_count"]
-    summaries = service.corpus_summaries(publication_id)
+    summaries = service._corpus().summaries_for(publication_id)
     assert summaries["paper"]["summary"] == fixture.expected["summaries"]["whole_paper"]["summary"]
     assert summaries["sections"]
 
@@ -377,7 +381,7 @@ def test_text_source_is_finalized_into_the_corpus(
     assert again["publication_id"] == publication_id
     assert again["publication_state"] == "already_finalized"
     assert again["source_archive"] == {"state": "already_archived", "path": expected_path}
-    assert len(service.corpus_citations(publication_id)) == len(citations)
+    assert len(service._corpus().citations_for(publication_id)) == len(citations)
 
 
 def test_archive_leaves_missing_or_changed_inbox_files_alone(tmp_path: Path) -> None:
@@ -511,7 +515,7 @@ def test_run_completes_with_a_not_a_paper_revision_excluded(
                     payload = runner._summary_payload(fixture, task)
                 runner._submit(service, task, payload)
             outcomes.append({"task_id": task["task_id"], "outcome": "completed"})
-        result = service.ingest_continue(run_id, outcomes)
+        result = service.ingest_continue(run_id, outcomes, full_review=True)
         if result["state"] == "completed":
             break
     assert result["state"] == "completed", result

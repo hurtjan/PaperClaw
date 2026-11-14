@@ -19,21 +19,21 @@ switch that database or publish anything automatically.
 
 Example query flow:
 
-1. Call `search(query="climate", limit=10)` and select a returned
-   `publication_id`.
-2. Call `publication(publication_id)`, `citations(publication_id)`,
-   `summaries(publication_id)`, or `analysis(publication_id, kind="claim")`.
-3. For tabular inspection, read the `paperclaw://schema` resource (or call the
-   `schema` tool), then run:
+1. Call `guide()`, then `run("search climate --limit 10")` and select a
+   returned `id`.
+2. Call `run("pub ID")`, `run("citations ID")`, `run("summaries ID")`, or
+   `run("analysis ID --kind claim")`.
+3. For tabular inspection, run `run("schema")`, then:
 
    ```sql
    SELECT publication_id, title FROM publications LIMIT 10
    ```
 
-   Pass that query to `sql` with `max_rows=10`.
+   Pass it as `run("sql \"SELECT publication_id, title FROM publications LIMIT 10\"")`.
 
 The query server provides a bounded local view of the corpus projection. Its
-publication search is title/identifier discovery, and its SQL results are
+search is BM25 over the sidecar index `data/search.duckdb` (built by
+`paperclaw index`; substring fallback without it), and its SQL results are
 row-limited and read-only. It does not implement canonical reference-graph
 traversal, alias or match resolution, relationship inference, or graph
 analytics. Use the preserved projection tables and their provenance fields to

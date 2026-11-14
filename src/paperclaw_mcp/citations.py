@@ -18,6 +18,60 @@ from .patch import (
 )
 
 _HANDLE = re.compile(r"bib_[a-z0-9][a-z0-9_:-]*")
+# Printed bracketed numeric citations such as [16], [16, 96] or [3-5]; a
+# following "(", "[" or ":" means a Markdown link or reference definition.
+_NUMERIC_CITATION = re.compile(
+    r"(?<![\w\]])\[\s*\d{1,3}(?:\s*[,;\u2013\u2014-]\s*\d{1,3})*\s*\](?![(\[:])"
+)
+
+
+def _dropped_citations(
+    after: list[str],
+    elements: list[Any],
+    structure_records: dict[str, Any],
+    scope: list[dict[str, int]] | None = None,
+) -> list[tuple[int, str]]:
+    """Printed numeric citations outside bibliography regions that no
+    <pc-cite> span covers. With a non-empty ``scope`` (the task's inclusive
+    one-based ``start``/``end`` line ranges) only lines inside it are reported;
+    other shards own those lines."""
+    skipped: set[int] = set()
+    for region in structure_records.get("bibliographies", []):
+        first = int(region["content_start"][1:]) - 1
+        last = int(region["content_end"][1:]) - 1
+        skipped.update(range(first, last + 1))
+    covered: dict[int, list[tuple[int, int]]] = {}
+    for element in elements:
+        if element.name != "cite":
+            continue
+        for index in range(element.first, element.last + 1):
+            start = (
+                len(strip_markers(after[index][: element.open_start]))
+                if index == element.first
+                else 0
+            )
+            end = (
+                len(strip_markers(after[index][: element.close_start]))
+                if index == element.last
+                else len(strip_markers(after[index]))
+            )
+            covered.setdefault(index, []).append((start, end))
+    found: list[tuple[int, str]] = []
+    for index, line in enumerate(after):
+        if index in skipped:
+            continue
+        if scope and not any(
+            item["start"] <= index + 1 <= item["end"] for item in scope
+        ):
+            continue
+        visible = strip_markers(line)
+        for match in _NUMERIC_CITATION.finditer(visible):
+            if not any(
+                start <= match.start() and match.end() <= end
+                for start, end in covered.get(index, [])
+            ):
+                found.append((index, match.group(0)))
+    return found
 
 
 def _section_at(
@@ -40,7 +94,17 @@ def accept_citations(
     bibliography_records: dict[str, Any],
     content: str,
     revision_id: str,
+    *,
+    require_coverage: bool = True,
+    waived: frozenset[str] = frozenset(),
+    scope: list[dict[str, int]] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
+    # Partial candidates and the server fallback cannot judge coverage, so the
+    # concern is downgraded to a recorded warning there. ``scope`` limits the
+    # coverage check to this task's shard of the document.
+    concerns = Concerns(
+        waived if require_coverage else waived | {"citation_dropped"}
+    )
     before = addressed_units(addressed_bibliography)
     after = apply_fragments(
         content,
@@ -135,6 +199,17 @@ def accept_citations(
             record["section_id"] = section["section_id"]
         records.append(record)
 
+    for index, text in _dropped_citations(
+        after, elements, structure_records, scope
+    ):
+        concerns.flag(
+            "citation_dropped",
+            f"The source prints the citation {text} on this line but it is "
+            "not marked with <pc-cite>.",
+            units=(f"L{index + 1}",),
+            received=text,
+        )
+
     visible_lines = [strip_markers(line) for line in after]
     for record in records:
         record["context"] = cut_context(
@@ -154,6 +229,7 @@ def accept_citations(
         "bibliography_type": bibliography_records["bibliography_type"],
         "references": bibliography_records["references"],
         "occurrences": records,
+        "warnings": concerns.settle(),
     }
     metrics = {
         "bibliography_entries": len(bibliography_records["references"]),
@@ -270,6 +346,8 @@ def _heading_unit(section: dict[str, Any]) -> str | None:
     Structure records start each section's source_units at its heading line and
     carry no heading_unit; an explicit heading_unit still wins when present.
     """
+    if section.get("role") == "front_matter":
+        return None  # no heading line: its first unit is ordinary text
     if section.get("heading_unit"):
         return section["heading_unit"]
     units = section.get("source_units") or []

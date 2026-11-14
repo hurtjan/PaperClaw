@@ -34,3 +34,16 @@ def ingest_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IngestSer
         ),
     )
     return service
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paperclaw_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A session started on a live root exports these, and helpers such as
+    # tests/test_legacy_rerun.py `_corpus` would then write into that real root.
+    for name in (
+        "PAPERCLAW_PROJECT_ROOT",
+        "PAPERCLAW_CORPUS_DATABASE",
+        "PAPERCLAW_SEARCH_DATABASE",
+        "PAPERCLAW_OVERFLOW_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)

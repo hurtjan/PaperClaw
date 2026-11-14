@@ -260,6 +260,26 @@ diagnostics were enough for the worker to correct them in one resubmission.
 served by `ingest` (`coordinator.md`) carries the Claude Code dispatch rules; this
 subsection applies them to the isolated root.
 
+By default (`claude` CLI on PATH, or `PAPERCLAW_CLAUDE_BIN`) `ingest` uses
+`dispatch="server"`: the coordinator MCP launches headless `claude -p` workers
+itself (`PAPERCLAW_MAX_WORKERS`, default 30; an autopilot run's `max_workers` (integer >= 1, no cap) can be changed during the run with `run_resolve(action="set_policy", policy={"max_workers": N})` and applies at the next tick: raising starts more workers, lowering never kills running ones; stalled-worker watchdog
+Run-level actions (`pause_run`, `resume_run`, `stop_run`, `set_policy`) accept `escalation_id = <run_id>` and need no open escalation; `pause_run` lets running workers finish. Before an `/mcp` reconnect during a run: `pause_run`, wait for in-flight 0, reconnect, `run_status`, `resume_run`.
+`PAPERCLAW_WORKER_STALL_SECONDS`, default 180; logs in
+`<ROOT>/data/debug/<run_id>/<task_id>.jsonl`) and `ingest_continue` returns
+short text replies (header with task counts and step changes such as `p1→3`, actionable lines, last line `next: <action>`; a heartbeat when nothing needs the coordinator; step table in `coordinator.md` `## steps`), so steps below that dispatch workers by hand apply only with
+`ingest(dispatch="host")`. Leases are short (`PAPERCLAW_LEASE_SECONDS`, 300)
+and renewed by every worker call; `.mcp.json` sets `PAPERCLAW_AUTO_FINALIZE=1`
+for the coordinator.
+
+PDF conversion (docling) runs in a child process with a hard timeout:
+T = min(`PAPERCLAW_PDF_TIMEOUT_MAX` 1800, `PAPERCLAW_PDF_TIMEOUT_BASE` 120 +
+`PAPERCLAW_PDF_TIMEOUT_PER_PAGE` 5 × pages) seconds; 600 s when the page count
+can't be read. On a timeout or a docling status other than SUCCESS the import
+fails (`ingest_status` blocker `import_failed`) and the next file continues.
+`PAPERCLAW_PDF_CONVERT_CMD` and `PAPERCLAW_PDF_PAGES_CMD` are test hooks that
+replace the child commands. docling may contact huggingface.co on first use if
+its models are not cached yet.
+
 1. Start a new Claude Code session from the repository root, so `.mcp.json`,
    `.claude/settings.json`, `.claude/agents/`, and `CLAUDE.md` load, with the
    printed values in its environment:
@@ -357,10 +377,8 @@ exists for it yet. Finalization is optional. To enable readback, first call
 `finalize_revision` through the coordinator using the completed revision ID;
 Claude Code asks for permission because `.claude/settings.json` deliberately
 does not pre-allow it.
-After finalization the coordinator's `corpus_publication`, `corpus_citations`,
-`corpus_summaries`, `corpus_analysis`, and `corpus_search` tools can also read
-the isolated corpus. `schema` and bounded `sql` need a `paperclaw-query` MCP
-registration pointing to the same isolated root. The server entry point is
+After finalization, reading the isolated corpus needs a `paperclaw-query` MCP
+registration (`guide`, `run`, `start`) pointing to the same isolated root. The server entry point is
 `uv run paperclaw-query`; its environment must be set before it starts.
 
 - Claude Code: `paperclaw-query` is already registered in `.mcp.json` with the
@@ -388,9 +406,10 @@ registration pointing to the same isolated root. The server entry point is
   verifier session's MCP config. Restart the verifier session after saving its
   config.
 
-In the query MCP, call `schema` to inspect available tables, then use bounded
-read-only `sql` for bibliography and citation-context rows. Use `publication`,
-`citations`, and `summaries` for the corresponding records. Compare heading and
+In the query MCP, call `guide` first, then `run("schema")` to inspect the
+views, and bounded read-only `run("sql ...")` for bibliography and
+citation-context rows. Use `run` with `pub`, `citations`, and `summaries` for
+the corresponding records. Compare heading and
 citation readback where available, and confirm the 11/15 result remains
 explicitly about returned forms, 11/24 is not substituted as the denominator,
 and limitations and missing-response uncertainty remain represented. Some

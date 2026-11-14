@@ -148,9 +148,9 @@ def test_unknown_affiliation_key_is_rejected_when_strict_and_dropped_otherwise()
 def test_several_affiliations_need_keys_and_keys_are_unique() -> None:
     lines = ["Title", "Jan Hurt 1", "Hub", "Other"]
     missing = '@@ [L3] @@\n<pc-affil>Hub</pc-affil>\n@@ [L4] @@\n<pc-affil key="2">Other</pc-affil>'
-    with pytest.raises(ProposalValidationError) as error:
-        _accept(lines, '@@ [L2] @@\n<pc-author>Jan Hurt</pc-author> 1\n' + missing)
-    assert "affiliation_key_required" in _codes(error)
+    result = _accept(lines, '@@ [L2] @@\n<pc-author affils="u1,2">Jan Hurt</pc-author> 1\n' + missing)
+    assert [a["key"] for a in result["affiliations"]] == ["u1", "2"]
+    assert result["authors"][0]["affil_keys"] == ["u1", "2"]
     duplicate = '@@ [L3] @@\n<pc-affil key="1">Hub</pc-affil>\n@@ [L4] @@\n<pc-affil key="1">Other</pc-affil>'
     with pytest.raises(ProposalValidationError) as error:
         _accept(lines, '@@ [L2] @@\n<pc-author>Jan Hurt</pc-author> 1\n' + duplicate)
@@ -458,7 +458,7 @@ def _v2_corpus(path: Path) -> None:
         con.execute("INSERT INTO corpus_schema VALUES (2, current_timestamp)")
         for pid, authors in (("legacy_pub_a", ["A Smith 1,2 , B Jones 3"]), ("legacy_pub_b", ["Ruhnau, O.", "Qvist, S."])):
             con.execute(
-                "INSERT INTO publications VALUES (?, ?, 'T', CAST(? AS JSON), 2020, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
+                "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, 'T', CAST(? AS JSON), 2020, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
                 [pid, "legacy:" + pid, json.dumps(authors)],
             )
         # keys as the old code computed them: the digit from the raw string

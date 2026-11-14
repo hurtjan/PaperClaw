@@ -8,9 +8,12 @@ version = "0.1.0"
 description = "Local, canonical citation-ingest MCP services"
 requires-python = ">=3.11"
 dependencies = [
+  "bashkit>=0.19,<0.20",
   "docling>=2,<3",
   "duckdb>=1.1,<2",
   "mcp>=1.0,<2",
+  "pylatexenc>=2.10,<3",
+  "regex>=2024",
 ]
 
 [dependency-groups]
@@ -23,6 +26,7 @@ dev = [
 paperclaw-coordinator = "paperclaw_mcp.server:run_coordinator"
 paperclaw-task = "paperclaw_mcp.server:run_task"
 paperclaw-query = "paperclaw_mcp.server:run_query"
+paperclaw = "paperclaw_mcp.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/paperclaw_mcp"]
@@ -32,3 +36,5 @@ packages = ["src/paperclaw_mcp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["live: runs real headless claude workers (deselected unless -m live)"]
+addopts = "-m 'not live'"

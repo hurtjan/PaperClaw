@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ctx_helpers import judgments
+from ctx_helpers import judgments, section_rows
 from fm_helpers import answer_front_matter
 from paperclaw_mcp.config import Settings
 from paperclaw_mcp.markup import strip_markers
@@ -80,15 +80,13 @@ def _finish_structured_enrichment(service: IngestService) -> None:
                         "summary": "Source-grounded fixture section summary.",
                         "evidence": [
                             {
-                                "source_units": [section["source_units"][0]],
-                                "quote": visible[
-                                    int(section["source_units"][0][1:]) - 1
-                                ],
+                                "source_units": [f"L{section['first_line']}"],
+                                "quote": visible[section["first_line"] - 1],
                             }
                         ],
                         "limitations": [],
                     }
-                    for section in assignment["sections"]
+                    for section in section_rows(assignment)
                 ]
             }
         assert service.submit_task(
@@ -157,12 +155,13 @@ def test_hard_structure_failure_degrades_after_eight_attempts(
 
     # The paper keeps going with an empty structure instead of blocking the run.
     assert result["outcome"] == "accepted_with_warnings"
-    status = ingest_service.ingest_status(run["run_id"])
+    status = ingest_service.ingest_status(run["run_id"], full_review=True)
     assert status["state"] == "runnable"
     assert status["blockers"] == []
     codes = {
-        (issue["code"], issue["resolution"])
+        (issue["code"], resolution)
         for issue in status["review"][0]["issues"]
+        for resolution in issue["resolutions"]
     }
     assert ("empty_fragment_response", "retries_exhausted") in codes
     assert ("invalid_title_count", "accepted_by_server") in codes
@@ -321,6 +320,8 @@ def test_citation_ranges_are_sharded_and_aggregated(tmp_path: Path) -> None:
     body[249] = "Evidence Smith (2020)."
     text = "\n".join([*body, "References", "Smith. 2020. A Book."]) + "\n"
     service = _service(tmp_path, text)
+    # Budget math: ~19 chars per line, so 2800 chars per worker gives 3 shards.
+    service._shard_budget_chars = lambda kind, fixed: 2800  # type: ignore[method-assign]
     run = service.ingest()
     structure_id = run["ready_tasks"][0]["task_id"]
     structure = service.get_task(structure_id)
@@ -394,3 +395,35 @@ def test_worker_report_does_not_override_database_acceptance(
     assert reported["state"] == "runnable"
     assert reported["task_counts"]["retry_required"] == 1
     assert reported["task_counts"]["accepted"] == 0
+
+
+def test_many_bibliography_errors_reply_is_grouped_and_claim_stays_usable(
+    tmp_path: Path,
+) -> None:
+    refs = [f"Author{i}, A. {2000 + i % 20}. Title number {i} of a long book." for i in range(400)]
+    text = "\n\n".join(["Title", "Body text.", "References", *refs])
+    service = _service(tmp_path, text)
+    service.offer_seconds = 0
+    service.ingest()
+    ready = service.ready_tasks()[0]
+    structure = service.get_task(ready["task_id"])
+    units = addressed_units(service.store.read_text(ready["revision_id"], "normalized.txt"))
+    heading = next(i for i, u in enumerate(units, 1) if u.strip() == "References")
+    body = "\n".join(
+        ["@@ [L1] @@", "<pc-title>Title</pc-title>",
+         f"@@ [L{heading}] @@",
+         '<pc-bibliography type="author_year"><pc-heading>References</pc-heading>',
+         f"@@ [L{len(units)}] @@", units[-1] + "</pc-bibliography>"]
+    )
+    outcome = service.submit_task(ready["task_id"], body, structure["claim_token"])
+    assert outcome["outcome"] == "accepted", outcome
+    bibliography_id = service.ready_tasks()[0]["task_id"]
+    task = service.get_task(bibliography_id)
+    reply = service.submit_task(bibliography_id, "", task["claim_token"])
+    cap = service.settings.max_task_payload_chars
+    assert any(d.get("count", 0) > 100 for d in reply["diagnostics"])
+    assert reply.get("error") != "payload_too_large"
+    assert service._wire_size(reply) <= cap
+    again = service.get_task(bibliography_id)
+    assert "claim_token" in again
+    assert service._wire_size(again) <= cap

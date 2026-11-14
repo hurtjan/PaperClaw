@@ -73,9 +73,9 @@ def test_footnote_affiliation_at_line_ninety_is_offered_and_accepted_end_to_end(
         {"start_line": 90, "end_line": 91},
     ]
     footnote = service.read_task_lines(front_id, 90, 91, claimed["claim_token"])
-    assert footnote["paper_text"].split("\n")[0] == "[L90] 2 University of Example"
-    # a line between the two ranges is not readable by this task
-    assert "error" in service.read_task_lines(front_id, 61, 62, claimed["claim_token"])
+    assert footnote.split("\n")[1] == "L90\t2 University of Example"
+    # a line between the two ranges is readable as context only
+    assert "context-only" in service.read_task_lines(front_id, 61, 62, claimed["claim_token"]).split("\n")[0]
 
     result = service.submit_task(front_id, _FOOTNOTE_FRONT, claimed["claim_token"])
     assert result["outcome"] == "accepted" and result["artifact"] == "front_matter.records.json"

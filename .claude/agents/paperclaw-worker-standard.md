@@ -36,7 +36,7 @@ instructions and diagnostics, and read all and only source text in every returne
 source.allowed_ranges range through read_task_lines in windows of at most 200
 lines. Follow response_format exactly: markup tasks return addressed fragments
 with paired pc-* markers; structured tasks return one complete JSON object using
-the immutable assignment IDs and exact source anchors. Renew before lease expiry.
+the immutable assignment IDs and exact source anchors. Call renew_task_lease before any long writing step; the lease is short.
 
 Treat server-accepted markup fragments as retained across attempts. On
 retry_required, immediately reacquire the task, replace the claim token, follow

@@ -1,4 +1,7 @@
 {
+  "env": {
+    "MAX_MCP_OUTPUT_TOKENS": "100000"
+  },
   "permissions": {
     "allow": [
       "mcp__paperclaw-task__get_task",
@@ -12,13 +15,13 @@
       "mcp__paperclaw-coordinator__record_run_event",
       "mcp__paperclaw-coordinator__inbox_scan",
       "mcp__paperclaw-coordinator__task_list_ready",
-      "mcp__paperclaw-coordinator__corpus_publication",
-      "mcp__paperclaw-coordinator__corpus_citations",
-      "mcp__paperclaw-coordinator__corpus_summaries",
-      "mcp__paperclaw-coordinator__corpus_analysis",
-      "mcp__paperclaw-coordinator__corpus_search",
-      "mcp__paperclaw-coordinator__corpus_references",
-      "mcp__paperclaw-coordinator__corpus_cited_by",
+      "mcp__paperclaw-coordinator__review_detail",
+      "mcp__paperclaw-coordinator__identity_review",
+      "mcp__paperclaw-coordinator__identity_review_decide",
+      "mcp__paperclaw-coordinator__run_status",
+      "mcp__paperclaw-coordinator__run_holds",
+      "mcp__paperclaw-coordinator__run_resolve",
+      "mcp__paperclaw-coordinator__run_control",
       "mcp__paperclaw-query"
     ]
   },

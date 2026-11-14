@@ -29,6 +29,10 @@ _FOOTNOTE_CUE = re.compile(
     r"University|Universität|Institute|Institut|Department|School|College|Centre|"
     r"Center|Laboratory|Faculty|Hospital|GmbH|Inc\.|e-mail|email|@|ORCID|Corresponding author"
 )
+# A footnote line that opens with an affiliation marker (digit, star, dagger ...).
+_FOOTNOTE_KEY = re.compile(
+    r"^\s*(?:\^?[0-9*†‡§¶]{1,2}\^?|<sup>[^<]{1,4}</sup>)\s*[).:\]]?\s*[A-Z]"
+)
 _ALLOWED = {"author", "affil", "orcid", "email"}
 _KEY = re.compile(r"[A-Za-z0-9*†‡§¶#]+")
 _ORCID = re.compile(r"\b(\d{4}-\d{4}-\d{4}-\d{3}[\dXx])\b")
@@ -51,7 +55,13 @@ def front_matter_range(
     for region in structure_records.get("bibliographies") or []:
         last = min(last, int(region["start_unit"][1:]) - 1)
     for section in structure_records.get("sections") or []:
-        if section.get("role") in {"abstract", "other", "references", "bibliography"}:
+        if section.get("role") in {
+            "abstract",
+            "other",
+            "references",
+            "bibliography",
+            "front_matter",
+        }:
             continue
         units = section.get("source_units") or []
         if units:
@@ -88,7 +98,11 @@ def front_matter_scope(
     ranges = [primary]
     stop = min(total, MAX_FOOTNOTE_LINE, reference_start - 1)
     for number in range(primary[1] + 1, stop + 1):
-        if not _FOOTNOTE_CUE.search(units[number - 1]):
+        text = units[number - 1]
+        if not (
+            _FOOTNOTE_CUE.search(text)
+            or (len(text) <= 300 and _FOOTNOTE_KEY.match(text))
+        ):
             continue
         begin, end = ranges[-1]
         if begin > primary[1] and end == number - 1:
@@ -166,12 +180,21 @@ def accept_front_matter(
             key = None
         if key is None:
             if len(affils) > 1:
-                problem(
-                    "affiliation_key_required",
-                    "With several affiliations each <pc-affil> needs the printed key attribute.",
-                    element,
+                # Affiliations printed without a key (e.g. "(Harvard)" in the
+                # author line) get a server-assigned key u<N> in document
+                # order; authors may refer to it in affils="u1,u2".
+                key = f"u{len(affil_records) + 1}"
+                while key in seen_keys:
+                    key += "x"
+                warnings.append(
+                    {
+                        "code": "affiliation_key_assigned",
+                        "message": f"Unkeyed affiliation given server key '{key}'.",
+                        "units": [f"L{element.first + 1}"],
+                    }
                 )
-            key = ""
+            else:
+                key = ""
         if key in seen_keys:
             problem("duplicate_affiliation_key", f"Affiliation key '{key}' is used twice.", element)
             continue

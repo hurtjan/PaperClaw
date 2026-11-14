@@ -487,12 +487,12 @@ def test_no_rows_are_created_for_unmatched_references(converged: dict[str, Any])
 
 
 def test_review_lists_probable_matches_and_counts(converged: dict[str, Any]) -> None:
-    status = converged["service"].ingest_status(converged["run_id"])
+    status = converged["service"].ingest_status(converged["run_id"], full_review=True)
     entries = {item["revision_id"]: item for item in status["review"]}
     d3 = entries[converged["revisions"]["d3"]]["matches"]
     assert d3["counts"] == {"auto_none": 1, "worker_match": 1}
     assert [item["target_id"] for item in d3["probable"]] == [f"rev:{converged['revisions']['d1']}"]
-    assert d3["self"]["decision"] == "none"
+    assert "self" not in d3  # no self match: omitted
 
 
 def test_matching_task_payload_and_tier(fresh: dict[str, Any]) -> None:
@@ -502,7 +502,7 @@ def test_matching_task_payload_and_tier(fresh: dict[str, Any]) -> None:
     assert [task["worker_agent"] for task in ready] == ["paperclaw-worker-standard"]
     claimed = service.get_task(ready[0]["task_id"])
     assert claimed["response_format"] == "decision_lines"
-    assert claimed["accepted_fragment_count"] == 0
+    assert "accepted_fragment_count" not in claimed  # zero is omitted
     (reference,) = claimed["references"]
     assert reference["printed_text"].startswith("Voss, Elian")
     assert reference["fields"]["year"] == 2025
@@ -513,8 +513,8 @@ def test_matching_task_payload_and_tier(fresh: dict[str, Any]) -> None:
     # read_task_lines stays inside the reference's source line.
     first = reference["source_units"][0]
     line = int(first[1:])
-    assert "paper_text" in service.read_task_lines(ready[0]["task_id"], line, line, claimed["claim_token"])
-    assert service.read_task_lines(ready[0]["task_id"], 1, 1, claimed["claim_token"])["error"] == "invalid_line_range"
+    assert f"L{line}\t" in service.read_task_lines(ready[0]["task_id"], line, line, claimed["claim_token"])
+    assert "context-only" in service.read_task_lines(ready[0]["task_id"], 1, 1, claimed["claim_token"]).split("\n")[0]
 
 
 def test_unoffered_target_is_rejected_then_retry_accepts(fresh: dict[str, Any]) -> None:
@@ -545,7 +545,7 @@ def test_missing_and_malformed_lines_are_rejected(fresh: dict[str, Any]) -> None
     result = service.submit_task(task["task_id"], "DONE\n", claimed["claim_token"])
     assert result["outcome"] == "retry_required"
     assert any("decision" in item["instruction"] for item in result["diagnostics"])
-    assert _matching_tasks(fresh, "d3")[0][1] == "retry_required"
+    assert _matching_tasks(fresh, "d3")[0][1] == "running"  # claim stays open
 
 
 def test_exhausted_attempts_degrade_to_server_decision(fresh: dict[str, Any]) -> None:
@@ -561,8 +561,8 @@ def test_exhausted_attempts_degrade_to_server_decision(fresh: dict[str, Any]) ->
     assert (forward["origin"], forward["decision"]) == ("degraded", "none")  # stored score < 6.0
     assert _status(fresh, "d3") != "matching_pending"
     assert _matches(fresh, "d3")["document"]["status"] == "complete_with_degraded"
-    review = [i for i in service.ingest_status(fresh["run_id"])["review"] if i["revision_id"] == fresh["revisions"]["d3"]]
-    assert any(issue["resolution"] == "retries_exhausted" for issue in review[0]["issues"])
+    review = [i for i in service.ingest_status(fresh["run_id"], full_review=True)["review"] if i["revision_id"] == fresh["revisions"]["d3"]]
+    assert any("retries_exhausted" in issue["resolutions"] for issue in review[0]["issues"])
 
 
 def test_degrade_keeps_valid_worker_lines_and_decisive_scores_match(fresh: dict[str, Any]) -> None:
@@ -637,7 +637,7 @@ def test_self_match_against_corpus_publication_is_reported(tmp_path: Path) -> No
     )
     own = _decisions(session, "d4")["self"]
     assert (own["decision"], own["target"], own["origin"]) == ("match", "pub_same_work", "auto")
-    status = session["service"].ingest_status(session["run_id"])
+    status = session["service"].ingest_status(session["run_id"], full_review=True)
     (entry,) = status["review"]
     assert entry["matches"]["self"]["target_id"] == "pub_same_work"
 

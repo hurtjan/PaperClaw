@@ -6,19 +6,25 @@ from functools import lru_cache, wraps
 from importlib.metadata import version
 from importlib.resources import files
 from inspect import signature
-from io import BytesIO
+from pathlib import Path
+import hashlib
+import difflib
 import json
 import logging
 import os
+import re
 import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
 
 import duckdb
-from docling.datamodel.base_models import DocumentStream, InputFormat
-from docling.datamodel.pipeline_options import PdfPipelineOptions
-from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from .artifacts import ArtifactStore, sha256
 from .bibliography import (
@@ -26,11 +32,13 @@ from .bibliography import (
     accept_bibliography_index,
 )
 from .citations import accept_citation_contexts, accept_citations
-from .config import Settings
+from .config import Settings, env_value
 from . import matching
 from .corpus import CorpusStore, schema_version
-from .database import locked_connection
+from .database import lock_trace_reset, lock_trace_take, locked_connection
 from .debug import append_trace
+from .dispatch import ServerModeMixin
+from .rerun import RerunMixin
 from .diagnostics import CONFIRMABLE_CODES, ProposalValidationError
 from .markup import strip_markers
 from .patch import (
@@ -53,6 +61,11 @@ from .synthetic import (
 _LOG = logging.getLogger(__name__)
 
 
+LOCK_MARKERS = ("Could not set lock", "Conflicting lock")
+LOCK_RETRY_GATE_SECONDS = 30  # min age of the newest deferral before the next attempt
+LOCK_RETRY_LIMIT = 20  # consecutive lock failures before auto_finalize_failed
+
+
 class ValidationError(ValueError):
     pass
 
@@ -73,13 +86,48 @@ _STAGE_ARTIFACTS = {
     "front_matter": ("normalized.txt", "normalized.front_matter.txt"),
 }
 _STRUCTURED_KINDS = {"citation_contexts", "summaries"}
-_STANDARD_TIER_KINDS = {"citation_contexts", "summaries", "matching"}
+_STANDARD_TIER_KINDS = {"citation_contexts", "summaries", "matching", "identity_review"}
+_IDENTITY_SHARD = 20
+
+
+def _worker_agent_for(kind: str, attempts: int, maximum: int) -> str:
+    """Worker profile for a task: the last retries escalate to the strong tier."""
+    if attempts >= 1 and attempts >= maximum - 1:
+        return "paperclaw-worker-strong"
+    return (
+        "paperclaw-worker-standard"
+        if kind in _STANDARD_TIER_KINDS
+        else "paperclaw-worker-mini"
+    )
 _READY_STATUSES = ("ready_to_finalize", "ready_to_finalize_with_warnings")
-_MAX_TASK_LINE_READ = 200
+_TRUNCATION_MARKER = "...[truncated {} chars]"
+_PROTECTED_KEYS = frozenset({"claim_token", "instructions", "rules", "format"})
+_PAGED_ASSIGNMENT_RULE = (
+    "PAGED ASSIGNMENT: the assignment is too large for one response, so "
+    "`assignment` only lists `pages` (each {start_line, end_line, items}). `first_read` "
+    "(when present) is already the read of page 1. For every other page call "
+    "read_task_lines(task_id, page.start_line, page.end_line, claim_token): the reply "
+    "is a `#task` header line, one JSON line with that page's assignment items, then "
+    "the paper lines. If the header carries `next=N` the reply was cut at a line "
+    "boundary: call read_task_lines again from N up to the same page end_line. "
+    "Judge every item of every page, then submit ONE complete JSON object covering "
+    "all pages. The paper lines in those replies are optional context."
+)
+_LEGACY_FORMAT_NOTE = (
+    "LEGACY ASSIGNMENT FORMAT (this task predates the table format): the assignment "
+    "holds `occurrences` objects (occurrence_id, visible_text, "
+    "context{before,current,after}.text, reference_ids, handles) and `references` "
+    "objects; use the full `occurrence_id` in your answer. Ignore the description "
+    "of tables, `occ`, `ctx` and short ids below."
+)
 _MAX_ATTEMPTS = 8
 _SAME_ERROR_FALLBACK = 2
-_CITATION_SHARD_LINES = 200
-_SUMMARY_BATCH_LINES = 400
+_CHARS_PER_TOKEN = 3.5
+_CONTEXT_MARGIN = 0.15
+_SYSTEM_PROMPT_CHARS = 3000
+_PEAK_TARGET_TOKENS = 90000  # live peaks run ~15% above the estimate
+# What a worker re-emits per source char: citations repeat the lines as markup.
+_STAGE_FACTOR = {"citations": 2.5, "summaries": 1.6, "citation_contexts": 1.3}
 _TASK_STATES = (
     "pending",
     "retry_required",
@@ -170,12 +218,21 @@ def _cookbook(waiver: bool) -> dict[str, str]:
 
 
 _VISIBLE_TEXT_CODES = frozenset({"source_evidence_mismatch"})
-_MULTI_RANGE_READ_RULE = (
-    "This task has several allowed ranges: every read_task_lines call must fit "
-    "entirely inside ONE range in source.allowed_ranges (and span at most 200 "
-    "lines), so read the ranges one at a time; a read that spans two ranges or "
-    "the gap between them is rejected with invalid_line_range."
-)
+_CONFIRM_WHEN = {
+    "invalid_title_count": "the paper really prints no title, or several, there",
+    "invalid_year_count": "the entry really prints no year, or several",
+    "invalid_year": "the marked text is the printed year as written",
+    "missing_bibliography_boundary": "the paper prints no reference list",
+    "empty_bibliography_region": "the marked region really has no entries",
+    "incomplete_bibliography_entry": "these entries really have no printed label or author as the declared style requires (the style is wrong or the list is irregular)",
+    "ambiguous_same_line_bibliography_entries": "the entries really share one source line and cannot be split",
+    "unmarked_bibliography_text": "the unmarked lines are not reference entries (notes, headings, page furniture)",
+    "citation_context_coverage_mismatch": "the missing or extra occurrences really should not be answered",
+    "summary_section_coverage_mismatch": "the missing or extra sections really should not be answered",
+    "missing_paper_summary": "the paper has no summarizable content",
+    "missing_front_matter_authors": "the paper prints no authors",
+    "citation_dropped": "the named text is not an in-text citation (for example an equation or figure number)",
+}
 _DIAGNOSTIC_FIXES = {
     "artifact_already_exists": "Do not replace an existing canonical artifact.",
     "bibliography_entry_outside_region": "Mark entries only inside <pc-bibliography>.",
@@ -209,8 +266,9 @@ _DIAGNOSTIC_FIXES = {
     "mismatched_pc_marker": "Correct the opening and closing pc-* marker pair.",
     "missing_bibliography_boundary": "Mark every printed reference list with <pc-bibliography>, whatever its heading says (References, Further reading, Literature, Notes, ...), from its heading through its final entry. Mark each separate list as its own region.",
     "overlapping_fragments": "Submit non-overlapping markup fragments.",
-    "source_anchor_ambiguous": "Narrow the addressed range or include enough visible text to match once.",
-    "source_anchor_missing": "Copy the exact contiguous source text, including Markdown punctuation and URLs.",
+    "source_anchor_ambiguous": "Narrow the addressed range or include enough visible text to match once (matches_at lists every match).",
+    "source_anchor_missing": "Copy the exact contiguous source text, including Markdown punctuation and URLs; compare expected_around with submitted_around at diverges_at.",
+    "citation_dropped": "Mark the named citation with <pc-cite> (resubmit that line), or confirm only if it is not a citation.",
     "source_text_rewritten": "Restore the exact printed source text and add tags only.",
     "unclosed_pc_marker": "Add the matching closing pc-* marker.",
     "unknown_bibliography_id": "Preserve the canonical bibliography ID supplied by the indexing phase.",
@@ -245,7 +303,17 @@ _DIAGNOSTIC_FIXES = {
     "invalid_orcid": "Mark the printed ORCID iD (0000-0000-0000-0000).",
     "missing_front_matter_authors": "Mark every printed author name with <pc-author>.",
     "missing_match_decision": "Submit one decision line for every assigned handle; resubmit the complete set.",
+    "missing_identity_decision": "Submit one decision line for every offered pair handle; resubmit the complete set.",
+    "malformed_identity_decision": "A line is @@pNN@@ [same] [exact|probable], @@pNN@@ [different] [reason] or @@pNN@@ [unsure].",
+    "unknown_pair": "Use only the pair handles this task offered.",
+    "invalid_identity_detail": "[same] takes exact|probable; [different] takes a reason; [unsure] takes nothing.",
+    "duplicate_identity_decision": "Submit exactly one line per pair handle.",
 }
+
+
+# offered_at of a running task whose claim was kept after a rejected submission:
+# that attempt is already counted, so releasing the claim must not count again.
+_ATTEMPT_COUNTED = datetime(1970, 1, 1)
 
 
 def _utcnow() -> datetime:
@@ -254,6 +322,179 @@ def _utcnow() -> datetime:
 
 def _timestamp(value: datetime | None) -> str | None:
     return value.replace(tzinfo=timezone.utc).isoformat() if value is not None else None
+
+
+_MAX_REPLY_DIAGNOSTICS = 12
+_MAX_DIAGNOSTIC_STRING = 300
+
+
+def _compact_diagnostics(
+    items: list[dict[str, Any]], limit: int = _MAX_REPLY_DIAGNOSTICS
+) -> list[dict[str, Any]]:
+    """Group per-line diagnostics that share check, cause and instruction
+    (code + collapsed line runs + count + two examples), then bound the list."""
+
+    def short(value: Any) -> Any:
+        if isinstance(value, str) and len(value) > _MAX_DIAGNOSTIC_STRING:
+            return value[:_MAX_DIAGNOSTIC_STRING] + "..."
+        if isinstance(value, list):
+            return [short(v) for v in value[:8]]
+        if isinstance(value, dict):
+            return {
+                k: v if k == "instruction" else short(v)
+                for k, v in value.items()
+            }
+        return value
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("line"), str):
+            key = json.dumps(
+                [item.get("check"), item.get("cause"), item.get("instruction")],
+                sort_keys=True,
+                default=str,
+            )
+            groups.setdefault(key, []).append(item)
+        else:
+            out.append(item)
+    for members in groups.values():
+        if len(members) == 1:
+            out.append(members[0])
+            continue
+        first = members[0]
+        entry: dict[str, Any] = {
+            k: first[k] for k in ("check", "cause") if k in first
+        }
+        entry["lines"] = _line_runs([m["line"] for m in members])
+        entry["count"] = len(members)
+        entry["examples"] = [
+            {
+                k: v
+                for k, v in m.items()
+                if k
+                in (
+                    "line",
+                    "source_line",
+                    "expected_text",
+                    "diverges_at",
+                    "expected_around",
+                    "submitted_around",
+                    "matches_at",
+                    "citation",
+                    "closest_source_text",
+                    "closest_at",
+                    "note",
+                    "nearest_nonempty",
+                )
+            }
+            for m in members[:2]
+        ]
+        if "instruction" in first:
+            entry["instruction"] = first["instruction"]
+        out.append(entry)
+    kept = [short(item) for item in out[:limit]]
+    if len(out) > limit:
+        kept.append(
+            {
+                "omitted_diagnostics": len(out) - limit,
+                "total_diagnostics": len(out),
+                "note": "Fix these first, then resubmit; more may appear.",
+            }
+        )
+    return kept
+
+
+_ANCHOR_WINDOW = 40
+_ANCHOR_CODES = frozenset({"source_anchor_missing", "source_anchor_ambiguous"})
+
+
+def _anchor_detail(diagnostic: dict[str, Any]) -> dict[str, Any]:
+    """Where a submitted fragment stops matching (or where it matches twice)."""
+    source = diagnostic.get("source_text")
+    received = diagnostic.get("received")
+    units = diagnostic.get("units") or []
+    if not isinstance(source, str) or not isinstance(received, str) or not received:
+        return {}
+    first_line = (
+        int(units[0][1:])
+        if units and isinstance(units[0], str) and units[0][1:].isdigit()
+        else 1
+    )
+    if diagnostic.get("code") == "source_anchor_ambiguous":
+        places = []
+        position = source.find(received)
+        while position >= 0 and len(places) < 20:
+            line = source.count("\n", 0, position)
+            column = position - (source.rfind("\n", 0, position) + 1)
+            places.append(f"L{first_line + line}:{column}")
+            position = source.find(received, position + 1)
+        return {"matches_at": places}
+    low, high = 0, len(received)
+    while low < high:  # longest prefix of the submission found in the source
+        mid = (low + high + 1) // 2
+        if received[:mid] in source:
+            low = mid
+        else:
+            high = mid - 1
+    at = source.find(received[:low]) + low if low else 0
+    line = source.count("\n", 0, at)
+    column = at - (source.rfind("\n", 0, at) + 1)
+    return {
+        "diverges_at": f"submitted char {low}, source L{first_line + line}:{column}",
+        "expected_around": source[max(0, at - _ANCHOR_WINDOW) : at + _ANCHOR_WINDOW],
+        "submitted_around": received[
+            max(0, low - _ANCHOR_WINDOW) : low + _ANCHOR_WINDOW
+        ],
+    }
+
+
+def _closest_detail(diagnostic: dict[str, Any]) -> dict[str, Any]:
+    """Closest source text to a submitted quote that matches nowhere exactly."""
+    source = diagnostic.get("source_text")
+    received = diagnostic.get("received")
+    units = diagnostic.get("units") or []
+    if not isinstance(source, str) or not isinstance(received, str):
+        return {}
+    if not source.strip() or not received:
+        return {}
+    first_line = (
+        int(units[0][1:])
+        if units and isinstance(units[0], str) and units[0][1:].isdigit()
+        else 1
+    )
+    match = difflib.SequenceMatcher(None, source, received, autojunk=False
+                                    ).find_longest_match(0, len(source), 0, len(received))
+    start = max(0, min(match.a - match.b, len(source) - 1))
+    closest = source[start : start + len(received)]
+    common = 0
+    while (
+        common < min(len(closest), len(received))
+        and closest[common] == received[common]
+    ):
+        common += 1
+    at = start + common
+    line = source.count("\n", 0, start)
+    column = start - (source.rfind("\n", 0, start) + 1)
+    return {
+        "closest_source_text": closest[:300],
+        "closest_at": f"L{first_line + line}:{column}",
+        "diverges_at": f"submitted char {common}",
+        "expected_around": source[max(0, at - _ANCHOR_WINDOW) : at + _ANCHOR_WINDOW],
+        "submitted_around": received[
+            max(0, common - _ANCHOR_WINDOW) : common + _ANCHOR_WINDOW
+        ],
+    }
+
+
+def _nearest_nonempty(source_lines: list[str], index: int) -> tuple[int, str] | None:
+    for distance in range(0, len(source_lines)):
+        for candidate in (index - distance, index + distance):
+            if 0 <= candidate < len(source_lines):
+                text = strip_markers(source_lines[candidate])
+                if text.strip():
+                    return candidate + 1, text
+    return None
 
 
 def _worker_diagnostics(
@@ -277,8 +518,15 @@ def _worker_diagnostics(
             else None
         )
         units = diagnostic.get("units") or [None]
-        for unit in units:
+        anchor = _anchor_detail(diagnostic) if code in _ANCHOR_CODES else {}
+        if code in _VISIBLE_TEXT_CODES:
+            anchor = _closest_detail(diagnostic)
+        for position, unit in enumerate(units):
             item = items.setdefault(unit, {})
+            if anchor and position == 0:
+                item.update(anchor)
+            if code == "citation_dropped" and diagnostic.get("received"):
+                item["citation"] = diagnostic["received"]
             line_text = None
             if unit is not None:
                 item["line"] = unit
@@ -288,12 +536,30 @@ def _worker_diagnostics(
                     and unit[1:].isdigit()
                 ):
                     index = int(unit[1:]) - 1
+                    if code in _VISIBLE_TEXT_CODES and not (
+                        0 <= index < len(source_lines)
+                    ):
+                        item["note"] = f"{unit} is outside the source."
+                        near = _nearest_nonempty(
+                            source_lines, max(0, min(index, len(source_lines) - 1))
+                        )
+                        if near:
+                            item["nearest_nonempty"] = f"L{near[0]}: {near[1][:80]}"
                     if 0 <= index < len(source_lines):
                         line_text = source_lines[index]
                         if code in _VISIBLE_TEXT_CODES:
                             # Structured responses quote visible text, never tags.
-                            item["expected_text"] = strip_markers(line_text)
-                        else:
+                            visible = strip_markers(line_text)
+                            if visible.strip():
+                                item["expected_text"] = visible
+                            else:
+                                item["note"] = f"{unit} is empty."
+                                near = _nearest_nonempty(source_lines, index)
+                                if near:
+                                    item["nearest_nonempty"] = (
+                                        f"L{near[0]}: {near[1][:80]}"
+                                    )
+                        elif code not in _ANCHOR_CODES:
                             item["source_line"] = line_text
             field = diagnostic.get("field")
             if isinstance(field, str):
@@ -316,12 +582,25 @@ def _worker_diagnostics(
                 if detail not in line_details:
                     line_details.append(detail)
             line_fixes = fixes.setdefault(unit, [])
+            if isinstance(code, str):
+                checks = item.setdefault("check", [])
+                if code not in checks:
+                    checks.append(code)
+            message = diagnostic.get("message")
+            if isinstance(message, str) and message:
+                causes = item.setdefault("cause", [])
+                if message not in causes:
+                    causes.append(message)
             if fix not in line_fixes:
                 line_fixes.append(fix)
             if can_retry and code in CONFIRMABLE_CODES:
                 hint = (
-                    "If your submission is correct for this paper, reacquire "
-                    "the task and resubmit it unchanged with confirm=true."
+                    "Use confirm=true only if "
+                    + _CONFIRM_WHEN.get(
+                        code, "your submission is correct for this paper"
+                    )
+                    + ": resubmit it unchanged with "
+                    "confirm=true and the same claim_token. Otherwise change the markup as described."
                 )
                 if hint not in line_fixes:
                     line_fixes.append(hint)
@@ -341,8 +620,10 @@ def _worker_diagnostics(
             )
         elif can_retry and structured:
             suffix = (
-                "Submit one complete corrected JSON object; the whole response "
-                "is revalidated, so fix every listed line."
+                'Send only {"patch":...} with the corrected blocks (summaries: '
+                '[{"section_id":..., fields to replace}], paper: {fields}); the '
+                "server merges it into your last submission and revalidates the "
+                "whole. A full corrected JSON object is also accepted."
             )
         elif can_retry:
             suffix = "Correct only unresolved fragments; accepted fragments are retained."
@@ -351,6 +632,192 @@ def _worker_diagnostics(
         item["instruction"] = " ".join([*details[unit], *fixes[unit], suffix])
         result.append(item)
     return result
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _merge_ranges(scope: list[dict[str, int]]) -> list[dict[str, int]]:
+    """Sort allowed ranges and merge overlapping or touching ones."""
+    merged: list[dict[str, int]] = []
+    for item in sorted(scope, key=lambda r: (r["start"], r["end"])):
+        if merged and item["start"] <= merged[-1]["end"] + 1:
+            merged[-1]["end"] = max(merged[-1]["end"], item["end"])
+        else:
+            merged.append({"start": item["start"], "end": item["end"]})
+    return merged
+
+
+def _line_runs(units: list[str] | list[int]) -> str:
+    """["L3","L4","L5","L9"] -> "3-5,9"."""
+    numbers = sorted({int(str(u).lstrip("L")) for u in units})
+    runs: list[str] = []
+    index = 0
+    while index < len(numbers):
+        end = index
+        while end + 1 < len(numbers) and numbers[end + 1] == numbers[end] + 1:
+            end += 1
+        runs.append(
+            str(numbers[index])
+            if end == index
+            else f"{numbers[index]}-{numbers[end]}"
+        )
+        index = end + 1
+    return ",".join(runs)
+
+
+def _short_ids(ids: list[str]) -> tuple[str, dict[str, str]]:
+    """Common prefix (cut after an underscore) and full id -> short id."""
+    if not ids:
+        return "", {}
+    prefix = os.path.commonprefix(ids)
+    prefix = prefix[: prefix.rfind("_") + 1]
+    shorts = {full: full[len(prefix):] for full in ids}
+    if len(set(shorts.values())) != len(ids) or "" in shorts.values():
+        return "", {full: full for full in ids}
+    return prefix, shorts
+
+
+def _assignment_ids(assignment: dict[str, Any]) -> dict[str, Any]:
+    """Task-local short ids for the whole assignment (stable across pages)."""
+    if assignment.get("kind") != "citation_contexts":
+        return {}
+    occ_prefix, occ = _short_ids([o["occurrence_id"] for o in assignment["occurrences"]])
+    ref_prefix, ref = _short_ids([r["reference_id"] for r in assignment.get("references", [])])
+    return {"occ_prefix": occ_prefix, "occ": occ, "ref_prefix": ref_prefix, "ref": ref}
+
+
+def _view_assignment(
+    assignment: dict[str, Any], version: int, ids: dict[str, Any]
+) -> dict[str, Any]:
+    """Wire form of an assignment (v1: unchanged internal shape)."""
+    if version < 2:
+        return assignment
+    if assignment["kind"] != "citation_contexts":
+        rows = []
+        for section in assignment["sections"]:
+            rows.append(
+                [
+                    section["section_id"],
+                    section.get("heading") or "",
+                    section.get("role") or "",
+                    _line_runs(section.get("source_units") or []),
+                ]
+            )
+        return {
+            "kind": assignment["kind"],
+            "secs": {"cols": ["section_id", "heading", "role", "lines"], "rows": rows},
+        }
+    references = {r["reference_id"]: r for r in assignment.get("references", [])}
+    handle_of = {rid: r.get("handle") for rid, r in references.items()}
+    ctx_rows: list[list[str]] = []
+    ctx_index: dict[tuple[str, str], int] = {}
+
+    def ctx(block: Any) -> int | None:
+        if not isinstance(block, dict) or not block.get("text"):
+            return None
+        key = (_line_runs(block.get("source_units") or []), block["text"])
+        if key not in ctx_index:
+            ctx_index[key] = len(ctx_rows)
+            ctx_rows.append(list(key))
+        return ctx_index[key]
+
+    rows = []
+    unresolved_any = reason_any = False
+    for occurrence in assignment["occurrences"]:
+        context = occurrence.get("context") or {}
+        resolved = occurrence.get("reference_ids") or []
+        resolved_handles = {handle_of.get(r) for r in resolved}
+        unresolved = [
+            h for h in occurrence.get("handles") or [] if h not in resolved_handles
+        ]
+        status = occurrence.get("status") or "resolved"
+        reason = status.removeprefix("unresolved").lstrip("_")
+        unresolved_any = unresolved_any or bool(unresolved)
+        reason_any = reason_any or bool(reason)
+        rows.append(
+            [
+                ids["occ"].get(occurrence["occurrence_id"], occurrence["occurrence_id"]),
+                _line_runs(occurrence.get("source_units") or []),
+                occurrence.get("visible_text") or "",
+                ",".join(ids["ref"].get(r, r) for r in resolved),
+                " ".join(unresolved),
+                reason,
+                ctx(context.get("current")),
+                ctx(context.get("before")),
+                ctx(context.get("after")),
+            ]
+        )
+    columns = ["id", "line", "cited", "refs", "unres", "why", "cur", "bef", "aft"]
+    keep = [
+        i
+        for i, name in enumerate(columns)
+        if not (name == "unres" and not unresolved_any)
+        and not (name == "why" and not reason_any)
+    ]
+    view: dict[str, Any] = {
+        "kind": "citation_contexts",
+        "occ_prefix": ids["occ_prefix"],
+        "occ": {
+            "cols": [columns[i] for i in keep],
+            "rows": [[row[i] for i in keep] for row in rows],
+        },
+        "ctx": {"cols": ["lines", "text"], "rows": ctx_rows},
+    }
+    if references:
+        view["ref_prefix"] = ids["ref_prefix"]
+        view["refs"] = {
+            "cols": ["n", "handle", "printed"],
+            "rows": [
+                [
+                    ids["ref"].get(rid, rid),
+                    r.get("handle") or "",
+                    (r.get("printed_text") or "")[:200],
+                ]
+                for rid, r in references.items()
+            ],
+        }
+    return view
+
+
+def _expand_occurrence_ids(content: str, occurrences: list[dict[str, Any]]) -> str:
+    """Map short / prefixed ids in a submitted contexts object to full ids."""
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return content
+    if not isinstance(payload, dict) or not isinstance(payload.get("contexts"), list):
+        return content
+    fulls = [o["occurrence_id"] for o in occurrences]
+    prefix, shorts = _short_ids(fulls)
+    by_short = {short: full for full, short in shorts.items()}
+    changed = False
+    for item in payload["contexts"]:
+        if not isinstance(item, dict):
+            continue
+        value = item.get("occurrence_id")
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = str(value)
+        if not isinstance(value, str) or value in shorts:
+            continue
+        key = value.strip()
+        for candidate in (key, key.removeprefix("occ_"), key.removeprefix(prefix)):
+            if candidate in by_short:
+                item["occurrence_id"] = by_short[candidate]
+                changed = True
+                break
+    return _compact(payload) if changed else content
+
+
+def _capped(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Hard-cap the serialized size of a task-tool response (last-resort safety net)."""
+
+    @wraps(method)
+    def call(self: IngestService, *args: Any, **kwargs: Any) -> Any:
+        return self._enforce_cap(method(self, *args, **kwargs))
+
+    return call
 
 
 def _traced(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -368,6 +835,22 @@ def _traced(method: Callable[..., Any]) -> Callable[..., Any]:
     return call
 
 
+_IMPORT_SUFFIXES = frozenset({".pdf", ".md", ".txt", ".tex", ".gz", ".tgz"})
+_LATEX_SUFFIXES = frozenset({".tex", ".gz", ".tgz"})
+# PDF page count runs in a short child, never in the server process; the default
+# child is pdfconvert.py run by file path (the package __init__ imports all of service).
+_PDF_PAGES_TIMEOUT = 20.0
+_PDF_PAGE_COUNT_SNIPPET = (
+    "import sys\n"
+    "import pypdfium2\n"
+    "document = pypdfium2.PdfDocument(sys.argv[1])\n"
+    "with open(sys.argv[2], 'w', encoding='utf-8') as handle:\n"
+    "    handle.write(str(len(document)))\n"
+    "document.close()\n"
+)
+_PDF_CONVERT_SCRIPT = Path(__file__).with_name("pdfconvert.py")
+
+
 @dataclass(frozen=True)
 class ExtractedPdf:
     text: str
@@ -376,18 +859,21 @@ class ExtractedPdf:
     extractor_version: str
 
 
-class IngestService:
+class IngestService(ServerModeMixin, RerunMixin):
     def __init__(
         self, settings: Settings, background_imports: bool = False
     ) -> None:
         self.settings = settings
+        self._server_init()
         settings.prepare()
         self.store = ArtifactStore(settings.artifacts)
-        self._docling_converter: DocumentConverter | None = None
         # background_imports=False drains the import queue inside ingest() and
         # ingest_resume(); True converts one file at a time on a daemon thread.
         self._background_imports = background_imports
         self._thread_lock = threading.Lock()
+        self._format_column_ready = False
+        # Wire format given to NEW structured tasks; existing tasks keep theirs.
+        self.task_format = int(os.environ.get("PAPERCLAW_TASK_FORMAT", "2"))
         self._converter_thread: threading.Thread | None = None
         self._import_changed = threading.Event()
         self._owner = f"{os.getpid()}:{id(self):x}"
@@ -411,6 +897,24 @@ class IngestService:
 
     def _database(self):
         return locked_connection(self.settings.database)
+
+    def _ensure_format_column(self, database: Any) -> None:
+        """Per-task wire format: NULL/1 = legacy shape, 2 = table shape."""
+        if self._format_column_ready:
+            return
+        columns = {
+            row[1] for row in database.execute("PRAGMA table_info('tasks')").fetchall()
+        }
+        if "format_version" not in columns:
+            database.execute("ALTER TABLE tasks ADD COLUMN format_version INTEGER")
+        self._format_column_ready = True
+
+    @staticmethod
+    def _format_of(database: Any, task_id: str) -> int:
+        row = database.execute(
+            "SELECT format_version FROM tasks WHERE task_id = ?", [task_id]
+        ).fetchone()
+        return int(row[0]) if row and row[0] else 1
 
     def _corpus(self) -> CorpusStore:
         return CorpusStore(self.settings.corpus_database)
@@ -478,6 +982,7 @@ class IngestService:
                 run_id=run_id,
                 request_id=request_id,
             )
+        lock_trace_reset()
         try:
             result = operation()
         except BaseException as exc:
@@ -486,6 +991,7 @@ class IngestService:
                     path,
                     "tool.error",
                     {
+                        "db_lock": lock_trace_take(),
                         "tool": tool,
                         "error": {"type": type(exc).__name__, "message": str(exc)},
                     },
@@ -497,7 +1003,7 @@ class IngestService:
             append_trace(
                 path,
                 "tool.result",
-                {"tool": tool, "result": result},
+                {"tool": tool, "result": result, "db_lock": lock_trace_take()},
                 run_id=run_id,
                 request_id=request_id,
             )
@@ -539,30 +1045,172 @@ class IngestService:
         return normalized.rstrip("\n") + "\n"
 
     def _extract_pdf(self, content: bytes) -> ExtractedPdf:
-        if self._docling_converter is None:
-            options = PdfPipelineOptions()
-            options.do_ocr = False
-            options.do_table_structure = True
-            self._docling_converter = DocumentConverter(
-                format_options={
-                    InputFormat.PDF: PdfFormatOption(pipeline_options=options)
-                }
-            )
+        """Convert in a child process under a hard timeout (see pdfconvert.py).
+
+        A PDF that hangs or crashes docling costs only its own child: on timeout
+        the child's process group is killed and the import row fails with the reason.
+        """
+        workdir = Path(tempfile.mkdtemp(prefix="paperclaw-pdf-"))
         try:
-            result = self._docling_converter.convert(
-                DocumentStream(name="source.pdf", stream=BytesIO(content))
-            )
-            text = result.document.export_to_markdown()
-        except Exception as exc:
-            raise ValidationError("source is not a readable PDF") from exc
+            source = workdir / "source.pdf"
+            source.write_bytes(content)
+            pages = self._pdf_page_count(source, workdir)
+            limit = self._pdf_time_limit(pages)
+            self._run_pdf_convert(workdir, source, limit, pages)
+            try:
+                payload = json.loads((workdir / "result.json").read_text(encoding="utf-8"))
+                text = str(payload["text"])
+                page_count = int(payload["page_count"])
+                status = str(payload["status"])
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ValidationError("PDF conversion produced no result") from exc
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        if status != "SUCCESS":
+            raise ValidationError(f"PDF conversion incomplete (status {status})")
         if not text.strip():
             raise ValidationError("PDF has no extractable text; OCR is deferred")
         return ExtractedPdf(
             text=text,
-            page_count=len(result.document.pages),
+            page_count=page_count,
             extractor="Docling",
             extractor_version=version("docling"),
         )
+
+    def _pdf_page_count(self, source: Path, workdir: Path) -> int | None:
+        """Page count from a short child; None on any failure, timeout or garbage."""
+        override = env_value("PAPERCLAW_PDF_PAGES_CMD")
+        command = (
+            shlex.split(override)
+            if override
+            else [sys.executable, "-I", "-c", _PDF_PAGE_COUNT_SNIPPET]
+        )
+        out = workdir / "pages.txt"
+        try:
+            code, _ = self._run_pdf_child(
+                [*command, str(source), str(out)], "pages", workdir, _PDF_PAGES_TIMEOUT
+            )
+        except OSError:
+            return None
+        if code != 0:  # None means the child timed out and was killed
+            return None
+        try:
+            pages = int(out.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+        return pages if pages >= 1 else None
+
+    def _pdf_time_limit(self, pages: int | None) -> float:
+        """min(MAX, BASE + PER_PAGE * pages); BASE * 5 when the page count is unknown."""
+        base = self.settings.pdf_timeout_base
+        if pages is None:
+            estimate = base * 5
+        else:
+            estimate = base + self.settings.pdf_timeout_per_page * pages
+        return min(self.settings.pdf_timeout_max, estimate)
+
+    def _run_pdf_convert(
+        self, workdir: Path, source: Path, limit: float, pages: int | None
+    ) -> None:
+        """Run the converter child; on success it has written workdir/result.json.
+
+        PAPERCLAW_PDF_CONVERT_CMD (test hook) replaces the child command.
+        """
+        override = env_value("PAPERCLAW_PDF_CONVERT_CMD")
+        command = (
+            shlex.split(override)
+            if override
+            else [sys.executable, "-I", str(_PDF_CONVERT_SCRIPT)]
+        )
+        code, tail = self._run_pdf_child(
+            [*command, str(source), str(workdir / "result.json")],
+            "convert",
+            workdir,
+            limit,
+        )
+        if code is None:
+            known = "page count unknown" if pages is None else f"{pages} pages"
+            raise ValidationError(
+                f"PDF conversion timed out after {limit:.0f} s ({known})"
+            )
+        if code != 0:
+            raise ValidationError(
+                "source is not a readable PDF" + (f": {tail}" if tail else "")
+            )
+
+    def _run_pdf_child(
+        self, command: list[str], label: str, workdir: Path, limit: float
+    ) -> tuple[int | None, str]:
+        """Run one child in its own session under a hard limit.
+
+        Returns (exit code, stderr tail); the code is None on timeout, after the
+        whole process group was killed. stdout and stderr go to files: the MCP
+        server talks over stdio, so a child must never inherit it.
+        """
+        stderr_path = workdir / f"{label}.stderr"
+        with (workdir / f"{label}.stdout").open("wb") as out, stderr_path.open("wb") as err:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+        try:
+            code = proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            self._kill_pdf_child(proc)
+            return None, ""
+        except BaseException:
+            self._kill_pdf_child(proc)
+            raise
+        # Best effort: grandchildren that outlived a normal exit are still in the group.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        tail = stderr_path.read_bytes().decode("utf-8", errors="replace")[-300:].strip()
+        return code, tail
+
+    @staticmethod
+    def _kill_pdf_child(proc: subprocess.Popen) -> None:
+        # Same pattern as dispatch.py: SIGKILL the whole session, then reap.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        proc.wait()
+
+    @staticmethod
+    def _extract_latex(content: bytes) -> ExtractedPdf:
+        """LaTeX source (``.tex``, gzip, arXiv tarball) through pylatexenc; offline."""
+        from .latex import LatexError, extract_latex
+
+        try:
+            converted = extract_latex(content)
+        except LatexError as exc:
+            raise ValidationError(str(exc)) from exc
+        return ExtractedPdf(
+            text=converted.text,
+            page_count=0,
+            extractor="pylatexenc LaTeX",
+            extractor_version=converted.converter,
+        )
+
+    @staticmethod
+    def _read_sidecar(path: Path, digest: str) -> str | None:
+        """The ``arxiv_fetch`` sidecar (``<file>.meta.json``) when it describes exactly these bytes."""
+        sidecar = path.with_name(path.name + ".meta.json")
+        try:
+            if sidecar.is_symlink() or not sidecar.is_file() or sidecar.stat().st_size > 65536:
+                return None
+            text = sidecar.read_text(encoding="utf-8")
+            meta = json.loads(text)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict) or meta.get("sha256") != digest:
+            return None
+        return text
 
     @staticmethod
     def _extract_text(content: bytes) -> ExtractedPdf:
@@ -794,18 +1442,27 @@ class IngestService:
             last = int(region["content_end"][1:])
             excluded.update(range(first, last + 1))
 
-        ranges: list[tuple[int, int]] = []
-        start: int | None = None
-        for line in range(1, line_count + 2):
-            available = line <= line_count and line not in excluded
-            if available and start is None:
-                start = line
-            if start is not None and (
-                not available or line - start >= _CITATION_SHARD_LINES
-            ):
-                end = line - 1
-                ranges.append((start, end))
-                start = line if available else None
+        units = addressed_units(
+            self.store.read_text(revision_id, "normalized.bibliography.txt")
+        )
+        table = json.loads(self.store.read_text(revision_id, "bibliography.records.json"))
+        fixed = len(self._prompt("citations")) + sum(
+            len(ref["printed_text"]) + 12 for ref in table["references"]
+        )
+        # Context-only reads: each worker also reads the reference region.
+        fixed += sum(len(units[n - 1]) + 6 for n in excluded if n <= len(units))
+        budget = self._shard_budget_chars("citations", fixed)
+        starts = {
+            self._unit_line(section["source_units"][0])
+            for section in structure["sections"]
+            if section.get("source_units")
+        }
+        ranges = self._plan_shards(
+            [len(unit) + 6 for unit in units],
+            [line not in excluded for line in range(1, line_count + 1)],
+            budget,
+            starts,
+        )
 
         task_ids: list[str] = []
         for ordinal, (first, last) in enumerate(ranges, 1):
@@ -838,6 +1495,45 @@ class IngestService:
             )
             task_ids.append(task_id)
         return task_ids
+
+    def _shard_budget_chars(self, kind: str, fixed_chars: int) -> int:
+        """Source chars one worker may be given: context tokens minus fixed
+        overhead minus margin, divided by the stage's re-emit factor."""
+        tokens = min(self.settings.worker_context_tokens, _PEAK_TARGET_TOKENS)
+        overhead = (fixed_chars + _SYSTEM_PROMPT_CHARS) / _CHARS_PER_TOKEN
+        usable = max((tokens - overhead) * (1 - _CONTEXT_MARGIN), tokens * 0.1)
+        return int(usable / _STAGE_FACTOR.get(kind, 1.0) * _CHARS_PER_TOKEN)
+
+    @staticmethod
+    def _plan_shards(
+        costs: list[int], available: list[bool], budget: int, boundaries: set[int]
+    ) -> list[tuple[int, int]]:
+        """Line ranges (1-based, inclusive) of at most `budget` chars over the
+        available lines; one range per contiguous block when it fits. A cut
+        prefers the last section start in the second half of the shard."""
+        ranges: list[tuple[int, int]] = []
+        start: int | None = None
+        used = 0
+        for line in range(1, len(costs) + 2):
+            ok = line <= len(costs) and available[line - 1]
+            if start is not None and ok and used + costs[line - 1] > budget and line > start:
+                cut = line
+                for candidate in range(line, (start + line) // 2, -1):
+                    if candidate in boundaries:
+                        cut = candidate
+                        break
+                ranges.append((start, cut - 1))
+                start = cut
+                used = sum(costs[start - 1 : line - 1])
+            if not ok:
+                if start is not None:
+                    ranges.append((start, line - 1))
+                start, used = None, 0
+                continue
+            if start is None:
+                start, used = line, 0
+            used += costs[line - 1]
+        return ranges
 
     @staticmethod
     def _decode_ranges(value: Any) -> list[dict[str, int]]:
@@ -898,6 +1594,11 @@ class IngestService:
         database.execute(
             "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
             [run_id, task_id],
+        )
+        self._ensure_format_column(database)
+        database.execute(
+            "UPDATE tasks SET format_version = ? WHERE task_id = ?",
+            [self.task_format, task_id],
         )
         return task_id
 
@@ -968,15 +1669,24 @@ class IngestService:
         sections = [
             section
             for section in structure["sections"]
-            if section.get("role") not in {"references", "bibliography"}
+            if section.get("role") not in {"references", "bibliography", "front_matter"}
             and section.get("source_units")
         ]
+        text_units = addressed_units(
+            self.store.read_text(revision_id, "normalized.citations.txt")
+        )
+        budget = self._shard_budget_chars(
+            "summaries", len(self._prompt("summaries"))
+        )
         batches: list[list[dict[str, Any]]] = []
         current: list[dict[str, Any]] = []
         current_size = 0
         for section in sections:
-            section_size = len(section["source_units"])
-            if current and current_size + section_size > _SUMMARY_BATCH_LINES:
+            section_size = sum(
+                len(text_units[self._unit_line(u) - 1]) + 6
+                for u in section["source_units"]
+            )
+            if current and current_size + section_size > budget:
                 batches.append(current)
                 current, current_size = [], 0
             current.append(section)
@@ -1047,7 +1757,7 @@ class IngestService:
             sections = [
                 section
                 for section in structure["sections"]
-                if section.get("role") not in {"references", "bibliography"}
+                if section.get("role") not in {"references", "bibliography", "front_matter"}
                 and self._record_in_ranges(section, ranges)
             ]
             return {
@@ -1089,7 +1799,7 @@ class IngestService:
         seen: set[str] = set()
         for source in sorted(self.settings.inbox.iterdir()):
             if (
-                source.suffix.lower() not in {".pdf", ".md", ".txt"}
+                source.suffix.lower() not in _IMPORT_SUFFIXES
                 or source.is_symlink()
                 or not source.is_file()
             ):
@@ -1200,11 +1910,13 @@ class IngestService:
                     f"the synthetic fixture: {name}"
                 )
             suffix = path.suffix.lower()
-            extracted = (
-                self._extract_pdf(content)
-                if suffix == ".pdf"
-                else self._extract_text(content)
-            )
+            if suffix == ".pdf":
+                extracted = self._extract_pdf(content)
+            elif suffix in _LATEX_SUFFIXES:
+                extracted = self._extract_latex(content)
+            else:
+                extracted = self._extract_text(content)
+            sidecar = self._read_sidecar(path, digest)
             with self._database() as database:
                 if (
                     database.execute(
@@ -1219,7 +1931,7 @@ class IngestService:
                     self._finish_scan(database, run_id)
                     return None
                 self._write_import(
-                    database, import_id, run_id, name, suffix, digest, content, extracted
+                    database, import_id, run_id, name, suffix, digest, content, extracted, sidecar
                 )
                 self._finish_scan(database, run_id)
             return None
@@ -1247,6 +1959,7 @@ class IngestService:
         digest: str,
         content: bytes,
         extracted: ExtractedPdf,
+        sidecar: str | None = None,
     ) -> None:
         source_id, ingest_id, revision_id = (
             self._identifier("src"),
@@ -1260,6 +1973,8 @@ class IngestService:
         )
         self.store.write_once_bytes(revision_id, f"source{suffix}", content)
         self.store.write_once_text(revision_id, "raw.txt", extracted.text)
+        if sidecar is not None:
+            self.store.write_once_text(revision_id, "source.meta.json", sidecar)
         self.store.write_once_text(revision_id, "normalized.txt", normalized)
         database.execute(
             "INSERT INTO sources(source_id, sha256, source_name, byte_count) VALUES (?, ?, ?, ?)",
@@ -1430,9 +2145,18 @@ class IngestService:
             self._ensure_converter()
 
     def ingest(
-        self, debug: bool = True, isolation_waiver: bool = False
+        self,
+        debug: bool = True,
+        isolation_waiver: bool = False,
+        dispatch: str = "host",
+        autopilot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        arguments = {"debug": debug, "isolation_waiver": isolation_waiver}
+        if dispatch not in {"host", "server"}:
+            raise ValidationError('dispatch must be "server" or "host"')
+        policy = self._ap_policy_arg(autopilot, dispatch)
+        arguments = {"debug": debug, "isolation_waiver": isolation_waiver, "dispatch": dispatch}
+        if autopilot is not None:
+            arguments["autopilot"] = autopilot
         rejection = self._waiver_rejection() if isolation_waiver else None
         if rejection is not None:
             # Reject before any run row exists or the inbox is imported; only the
@@ -1457,6 +2181,8 @@ class IngestService:
                     "INSERT INTO ingest_runs(run_id, debug, isolation_waiver) VALUES (?, ?, ?)",
                     [run_id, enabled, isolation_waiver],
                 )
+                if policy is not None:
+                    self.ap_store_policy(database, run_id, policy)
             try:
                 self._enqueue_imports(run_id)
                 self._start_imports(run_id)
@@ -1467,15 +2193,48 @@ class IngestService:
                 # Ready revisions from before the matching stage, and revisions
                 # deferred while the corpus was locked, plan matching here.
                 self._plan_pending_matching(database, run_id, only_run=False)
-                full = self._full_snapshot(database, run_id, offer=True)
-                return {
+                full = self._full_snapshot(
+                    database, run_id, offer=dispatch == "host", peek=dispatch == "server"
+                )
+                reply = {
                     **self._compact_snapshot(full),
                     "imported": full["imported"],
                     "debug": full["debug"],
                     "coordinator_instructions": _coordinator_text(),
                 }
+            if dispatch == "server":
+                self.register_server_run(run_id)
+                reply = self._server_reply(reply, run_id)
+                if policy is not None:
+                    reply = self.ap_reply(reply, run_id)
+            else:
+                self.set_run_mode(run_id, "host")
+            return reply
 
         return self._execute("ingest", arguments, targets, start)
+
+    def _ap_policy_arg(self, autopilot: dict[str, Any] | None, dispatch: str) -> dict[str, Any] | None:
+        if autopilot is None:
+            return None
+        if dispatch != "server":
+            raise ValidationError("autopilot requires dispatch=server")
+        from .autopilot import normalize_policy
+
+        return normalize_policy(autopilot)
+
+    @staticmethod
+    def _server_reply(reply: dict[str, Any], run_id: str) -> dict[str, Any]:
+        """Server dispatch: the host hands out nothing and only polls."""
+        reply["ready_tasks"] = []
+        reply["dispatch"] = "server"
+        reply["next"] = {
+            "action": "poll",
+            "next_call": {"tool": "ingest_continue", "arguments": {"run_id": run_id, "worker_outcomes": [], "wait_seconds": 90}},
+            "terminal": False,
+            "instruction": "Server dispatch: do not dispatch workers. Poll ingest_continue(run_id, [], wait_seconds=90); handle needs_review.",
+        }
+        reply.pop("dispatch_policy", None)
+        return reply
 
     def _record_run_error(self, run_id: str, error: Exception) -> None:
         with self._database() as database:
@@ -1551,6 +2310,29 @@ class IngestService:
             "next": compact_next,
         }
 
+    def _revision_issues_comments(
+        self, database: Any, revision_id: str
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        issues = [
+            {"task_id": task_id, **issue}
+            for task_id, value in database.execute(
+                """SELECT task_id, issues FROM tasks
+                   WHERE revision_id = ? AND issues IS NOT NULL
+                   ORDER BY created_at, task_id""",
+                [revision_id],
+            ).fetchall()
+            for issue in json.loads(value)
+        ]
+        self._ensure_comments(database)
+        comments = [
+            {"task_id": row[0], "kind": row[1], "comment": row[2]}
+            for row in database.execute(
+                "SELECT task_id, kind, comment FROM revision_comments WHERE revision_id = ? ORDER BY created_at, comment_id",
+                [revision_id],
+            ).fetchall()
+        ]
+        return issues, comments
+
     def _full_snapshot(
         self,
         database: Any,
@@ -1569,7 +2351,7 @@ class IngestService:
                FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
                JOIN revisions rev ON rev.revision_id = t.revision_id
                LEFT JOIN tasks parent ON parent.task_id = t.dependency_task_id
-               WHERE rt.run_id = ? AND rev.status <> 'not_a_paper'
+               WHERE rt.run_id = ? AND rev.status NOT IN ('not_a_paper', 'superseded')
                ORDER BY (t.stage = 'front_matter'), t.created_at, t.task_id""",
             [run_id],
         ).fetchall()
@@ -1645,11 +2427,7 @@ class IngestService:
                         "phase": phase,
                         "offered": offered_at is not None
                         and offered_at > offer_cutoff,
-                        "worker_agent": (
-                            "paperclaw-worker-standard"
-                            if kind in _STANDARD_TIER_KINDS
-                            else "paperclaw-worker-mini"
-                        ),
+                        "worker_agent": _worker_agent_for(kind, attempts, maximum),
                         "worker_instruction": self._worker_instruction(
                             task_id, run_id, waiver
                         ),
@@ -1663,12 +2441,14 @@ class IngestService:
             """SELECT DISTINCT r.source_id, r.ingest_id, r.revision_id, r.status
                FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
                JOIN revisions r ON r.revision_id = t.revision_id WHERE rt.run_id = ?
+                 AND r.status <> 'superseded'
                ORDER BY r.revision_id""",
             [run_id],
         ).fetchall()
+        superseded = self._superseded_view(database, run_id)
         # not_a_paper revisions are excluded from the run; listed under review.
         fully_accepted = all(
-            status in {"ready_to_finalize", "ready_to_finalize_with_warnings"}
+            status in {"ready_to_finalize", "ready_to_finalize_with_warnings", "maintenance"}
             for _, _, _, status in revisions
             if status != "not_a_paper"
         )
@@ -1837,16 +2617,7 @@ class IngestService:
                     }
                 )
                 continue
-            issues = [
-                {"task_id": task_id, **issue}
-                for task_id, value in database.execute(
-                    """SELECT task_id, issues FROM tasks
-                       WHERE revision_id = ? AND issues IS NOT NULL
-                       ORDER BY created_at, task_id""",
-                    [revision_id],
-                ).fetchall()
-                for issue in json.loads(value)
-            ]
+            issues, comments = self._revision_issues_comments(database, revision_id)
             matches = self._match_review(database, revision_id)
             attention = matches is not None and (
                 matches["probable"]
@@ -1855,13 +2626,14 @@ class IngestService:
                     not key.startswith("auto_") for key in matches["counts"]
                 )
             )
-            if issues or attention:
+            if issues or attention or comments:
                 review.append(
                     {
                         "revision_id": revision_id,
                         "source_id": source_id,
                         "status": status,
                         "issues": issues,
+                        **({"comments": comments} if comments else {}),
                         **({"matches": matches} if matches is not None else {}),
                     }
                 )
@@ -1903,6 +2675,7 @@ class IngestService:
             ],
             "blockers": blockers,
             "review": review,
+            **({"superseded": superseded} if superseded else {}),
             "debug": {
                 "enabled": run[1],
                 "trace_path": str(self.settings.run_debug_trace(run_id))
@@ -1998,6 +2771,20 @@ class IngestService:
         run_id: str | None = None,
         verbose: bool = False,
         wait_seconds: float = 0,
+        full_review: bool = False,
+    ) -> dict[str, Any]:
+        if run_id is not None and self._is_server_run(run_id):
+            return self.server_status(run_id)  # text; a pure peek
+        result = self._ingest_status(run_id, verbose, wait_seconds)
+        if run_id is None:
+            result["coordinator_instructions"] = _coordinator_text()
+        for snap in result.get("unfinished_runs", [result]):
+            if isinstance(snap.get("review"), list) and snap["review"]:
+                snap["review"] = self._review_view(snap["review"], full_review)
+        return result
+
+    def _ingest_status(
+        self, run_id: str | None, verbose: bool, wait_seconds: float
     ) -> dict[str, Any]:
         if run_id is not None:
             self._revive_converter(run_id)
@@ -2045,6 +2832,28 @@ class IngestService:
                 "cookbook": _cookbook(False),
             }
 
+    def remove_publication(
+        self, publication_id: str, reason: str, dry_run: bool = True,
+        repoint_to: str | None = None, backup: bool = True,
+    ) -> dict[str, Any]:
+        """Remove a mistakenly finalized publication from the corpus (destructive).
+
+        After a real run the workflow revision is marked ``removed`` (so it is
+        never re-finalized silently) and a ``finalize_outcomes`` row records it.
+        """
+        result = self._corpus().remove_publication(
+            publication_id, reason, dry_run=dry_run, repoint_to=repoint_to, backup=backup
+        )
+        if not dry_run:
+            with self._database() as database:
+                database.execute("UPDATE revisions SET status = 'removed' WHERE revision_id = ?", [result["revision_id"]])
+                database.execute("DELETE FROM finalize_outcomes WHERE revision_id = ?", [result["revision_id"]])
+                database.execute(
+                    "INSERT INTO finalize_outcomes(revision_id, outcome, detail) VALUES (?, 'removed', CAST(? AS JSON))",
+                    [result["revision_id"], json.dumps({"publication_id": publication_id, "reason": reason, "repoint_to": repoint_to})],
+                )
+        return result
+
     def finalize_revision(
         self, revision_id: str, on_duplicate: str | None = None
     ) -> dict[str, Any]:
@@ -2057,11 +2866,23 @@ class IngestService:
         workflow ``finalize_outcomes`` table (revision status is unchanged, so
         a later call with 'separate' can still publish it).
         """
+        self._refuse_superseded(revision_id)
+        with self._database() as database:
+            row = database.execute(
+                "SELECT target_publication_id FROM revisions WHERE revision_id = ?", [revision_id]
+            ).fetchone()
+        extra: dict[str, Any] = {}
+        if row and row[0]:
+            # Step 5b target mode: duplicates with other pubs raise; never forced to 'separate'.
+            extra["target_publication_id"] = row[0]
+            if on_duplicate == "separate":
+                raise ValidationError("a legacy re-run revision cannot be finalized as a separate publication")
         result = self._corpus().finalize_revision(
             workflow_db=self.settings.database,
             artifact_root=self.settings.artifacts,
             revision_id=revision_id,
             on_duplicate=on_duplicate,
+            **extra,
         )
         if result["state"] == "skipped_duplicate":
             with self._database() as database:
@@ -2072,13 +2893,38 @@ class IngestService:
                     "INSERT INTO finalize_outcomes(revision_id, outcome, detail) VALUES (?, 'skipped_duplicate', CAST(? AS JSON))",
                     [revision_id, json.dumps({"duplicate_of": result["duplicate_of"]})],
                 )
+        hold_close: dict[str, Any] = {}
+        if result["state"] != "skipped_duplicate":
+            try:  # manual path only; the corpus commit is done, so never raise from here
+                self._close_holds_on_finalize(revision_id)
+            except Exception as exc:
+                _LOG.warning("closing holds of %s after finalize failed: %s", revision_id, exc)
+                hold_close["hold_close_error"] = f"{type(exc).__name__}: {exc}"
         return {
             **result,
+            **hold_close,
             "revision_id": revision_id,
             "ingestion_state": "completed",
             "publication_state": result["state"],
             "source_archive": self._archive_source(revision_id),
         }
+
+    def _close_holds_on_finalize(self, revision_id: str) -> None:
+        """A published revision no longer counts as held in its autopilot run: resolve its open
+        escalations ('finalized_manually') and mark it finalized for run_status. Run DB only."""
+        with self._database() as database:
+            open_ = database.execute(
+                "SELECT escalation_id FROM run_escalations WHERE revision_id = ? AND scope = 'revision' AND resolved_at IS NULL",
+                [revision_id],
+            ).fetchall()
+            if not open_:
+                return
+            database.execute(
+                "UPDATE run_escalations SET resolved_at = ?, resolution = 'finalized_manually' "
+                "WHERE revision_id = ? AND scope = 'revision' AND resolved_at IS NULL",
+                [_utcnow(), revision_id],
+            )
+            self._add_comment(database, revision_id, "auto_finalize_done", "finalized manually: published")
 
     def _archive_source(self, revision_id: str) -> dict[str, Any]:
         """Move a finalized revision's inbox file to processed/<source_id>_<name>.
@@ -2112,6 +2958,12 @@ class IngestService:
                 source.unlink()
             else:
                 os.rename(source, target)
+            meta = source.with_name(source.name + ".meta.json")
+            if meta.is_file() and not meta.is_symlink():
+                try:
+                    os.rename(meta, target.with_name(target.name + ".meta.json"))
+                except OSError:
+                    pass
             relative = str(target.relative_to(self.settings.root))
             database.execute(
                 "UPDATE sources SET archived_path = ?, archived_at = ? WHERE source_id = ?",
@@ -2128,41 +2980,11 @@ class IngestService:
 
         return S2Service(self.settings).run(mode, ids, force, limit, all)
 
-    def corpus_publication(self, publication_id: str) -> dict[str, Any] | None:
-        """Read one finalized publication without exposing workflow tables."""
-        if not self.settings.corpus_database.is_file():
-            return None
-        return self._corpus().publication(publication_id)
+    def arxiv_fetch(self, ids: list[str], prefer: str = "source", force: bool = False) -> dict[str, Any]:
+        """Download arXiv LaTeX source (or PDF) into the inbox; explicit user action, the only arXiv network path besides the script."""
+        from .arxiv import ArxivService
 
-    def corpus_citations(self, publication_id: str) -> list[dict[str, Any]]:
-        """Read occurrence-preserving citations for one finalized publication."""
-        if not self.settings.corpus_database.is_file():
-            return []
-        return self._corpus().citations_for(publication_id)
-
-    def corpus_summaries(self, publication_id: str) -> dict[str, Any]:
-        """Read source-grounded paper and section summaries."""
-        if not self.settings.corpus_database.is_file():
-            return {"paper": None, "sections": []}
-        return self._corpus().summaries_for(publication_id)
-
-    def corpus_analysis(
-        self,
-        publication_id: str,
-        kind: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Read preserved analysis or legacy claim records for a publication."""
-        if not self.settings.corpus_database.is_file():
-            return []
-        return self._corpus().analysis_for(publication_id, kind)
-
-    def corpus_search(
-        self,
-        query: str | list[str],
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        """Find corpus publications (columnar shape) by title or publication/revision identifier."""
-        return self._corpus().search_columnar(query, limit=limit)
+        return ArxivService(self.settings).fetch(ids, prefer, force)
 
     def _end_attempt(
         self,
@@ -2180,7 +3002,11 @@ class IngestService:
         the task becomes retry_required (aborted on the last attempt) and the
         claim, lease and offer are cleared so the old token is stale.
         """
-        attempt = attempts + 1
+        marker = database.execute(
+            "SELECT offered_at FROM tasks WHERE task_id = ?", [task_id]
+        ).fetchone()
+        counted = bool(marker and marker[0] == _ATTEMPT_COUNTED)
+        attempt = attempts if counted else attempts + 1
         state = "aborted" if attempt >= maximum else "retry_required"
         database.execute(
             """UPDATE tasks
@@ -2189,14 +3015,15 @@ class IngestService:
                WHERE task_id = ?""",
             [attempt, state, task_id],
         )
-        self._record_submission(
-            database,
-            task_id,
-            attempt,
-            reason,
-            outcome,
-            [{"code": code, "reason": reason}],
-        )
+        if not counted:
+            self._record_submission(
+                database,
+                task_id,
+                attempt,
+                reason,
+                outcome,
+                [{"code": code, "reason": reason}],
+            )
         return state, attempt
 
     def _decline_task(
@@ -2408,10 +3235,581 @@ class IngestService:
             [revision_id],
         )
 
+    # ---- failed-task settling, revision comments, auto-finalize ----------
+    @staticmethod
+    def _ensure_comments(database: Any) -> None:
+        database.execute(
+            """CREATE TABLE IF NOT EXISTS revision_comments (
+                   comment_id VARCHAR PRIMARY KEY,
+                   revision_id VARCHAR NOT NULL,
+                   task_id VARCHAR,
+                   kind VARCHAR NOT NULL,
+                   comment VARCHAR NOT NULL,
+                   created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+               )"""
+        )
+
+    def _add_comment(
+        self,
+        database: Any,
+        revision_id: str,
+        kind: str,
+        comment: str,
+        task_id: str | None = None,
+    ) -> None:
+        self._ensure_comments(database)
+        database.execute(
+            "INSERT INTO revision_comments(comment_id, revision_id, task_id, kind, comment) VALUES (?, ?, ?, ?, ?)",
+            [self._identifier("cmt"), revision_id, task_id, kind, comment[:1000]],
+        )
+
+    def _settle_exhausted(self, run_id: str) -> list[str]:
+        """Accept every exhausted (aborted) task of the run in degraded form.
+
+        A failed, declined (cannot_complete) or lease-exhausted task must not
+        hold its revision: the stage is accepted with the best usable result
+        (see _degrade), a ``failed: <reason>`` comment is stored on the
+        revision and the revision then reaches ready-to-finalize."""
+        with self._database() as database:
+            rows = database.execute(
+                """SELECT t.task_id, t.revision_id, t.stage, t.max_attempts
+                   FROM tasks t JOIN run_tasks rt ON rt.task_id = t.task_id
+                   WHERE rt.run_id = ? AND t.state = 'aborted'
+                     AND t.stage <> 'front_matter'
+                   ORDER BY t.created_at, t.task_id""",
+                [run_id],
+            ).fetchall()
+            plans = []
+            for task_id, revision_id, stage, maximum in rows:
+                last = database.execute(
+                    "SELECT outcome, diagnostics FROM task_submissions WHERE task_id = ? ORDER BY created_at DESC, attempt DESC LIMIT 1",
+                    [task_id],
+                ).fetchone()
+                if last is not None and last[0] == "settle_failed":
+                    continue
+                reason = "max attempts exhausted"
+                if last is not None and last[1]:
+                    items = json.loads(last[1]) if isinstance(last[1], str) else last[1]
+                    if items:
+                        first = items[0]
+                        reason = ": ".join(
+                            str(first[k]) for k in ("code", "reason") if first.get(k)
+                        ) or reason
+                token = secrets.token_urlsafe(32)
+                database.execute(
+                    """UPDATE tasks SET state = 'running', attempts = ?, claim_token = ?,
+                           claimed_at = ?, lease_expires_at = ?
+                       WHERE task_id = ?""",
+                    [maximum - 1, token, _utcnow(), _utcnow() + timedelta(seconds=300), task_id],
+                )
+                plans.append((task_id, revision_id, stage, token, reason))
+        settled = []
+        for task_id, revision_id, stage, token, reason in plans:
+            try:
+                outcome = self.submit_task(
+                    task_id, "", token, failure_reason=reason
+                ).get("outcome")
+            except Exception as exc:  # leave the task visibly exhausted
+                outcome = None
+                reason = f"{reason} (settle error {type(exc).__name__})"
+            with self._database() as database:
+                state = database.execute(
+                    "SELECT state FROM tasks WHERE task_id = ?", [task_id]
+                ).fetchone()[0]
+                if state in {"accepted", "accepted_with_warnings", "pending"}:
+                    self._add_comment(
+                        database, revision_id, "failed", f"failed: {reason}", task_id
+                    )
+                    settled.append(task_id)
+                else:
+                    database.execute(
+                        "UPDATE tasks SET state = 'aborted', attempts = max_attempts, claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL WHERE task_id = ?",
+                        [task_id],
+                    )
+                    self._record_submission(
+                        database, task_id, self._attempts(database, task_id),
+                        reason, "settle_failed", [{"code": "settle_failed", "reason": reason}],
+                    )
+        return settled
+
+    @staticmethod
+    def _attempts(database: Any, task_id: str) -> int:
+        return database.execute(
+            "SELECT attempts FROM tasks WHERE task_id = ?", [task_id]
+        ).fetchone()[0]
+
+    def _settle_pass(self, run_id: str) -> bool:
+        """Settle exhausted tasks, unblock dependants, auto-finalize; True if anything changed."""
+        settled = self._settle_exhausted(run_id)
+        if settled:
+            with self._database() as database:
+                self._recover(database, run_id)
+        finalized = self._auto_finalize(run_id)
+        return bool(settled or finalized)
+
+    def _auto_finalize(self, run_id: str) -> list[dict[str, Any]]:
+        """Finalize ready revisions of the run (PAPERCLAW_AUTO_FINALIZE); failures
+        become revision comments. Uses the normal finalize_revision path."""
+        policy = self.ap_policy(run_id)
+        if policy is not None:
+            # Autopilot: only after run_authorize_finalize (backup done there); never while paused.
+            if not policy.get("auto_finalize") or self.ap_paused_now(run_id):
+                return []
+        elif not self.settings.auto_finalize:
+            return []
+        with self._database() as database:
+            self._ensure_comments(database)
+            ready = [
+                row[0]
+                for row in database.execute(
+                    """SELECT DISTINCT r.revision_id FROM run_tasks rt
+                       JOIN tasks t ON t.task_id = rt.task_id
+                       JOIN revisions r ON r.revision_id = t.revision_id
+                       WHERE rt.run_id = ?
+                         AND r.status IN ('ready_to_finalize', 'ready_to_finalize_with_warnings')
+                         AND NOT EXISTS (SELECT 1 FROM revision_comments c
+                                         WHERE c.revision_id = r.revision_id
+                                           AND (c.kind LIKE 'auto_finalize%'
+                                                OR c.kind = 'needs_review'))
+                       ORDER BY r.revision_id""",
+                    [run_id],
+                ).fetchall()
+            ]
+            if policy is not None:
+                ready = [r for r in ready if not self.ap_is_held(database, run_id, r)]
+        results = []
+        for revision_id in ready:
+            try:
+                with self._database() as database:
+                    if database.execute(
+                        "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred' "
+                        "AND created_at > current_timestamp::TIMESTAMP - to_seconds(CAST(? AS DOUBLE))",
+                        [revision_id, float(LOCK_RETRY_GATE_SECONDS)],
+                    ).fetchone()[0]:
+                        continue  # lock deferral still cooling down; other callers cannot advance the counter
+                with self._database() as database:
+                    reason, review_notes = self._review_verdict(database, revision_id, policy)
+                if reason is not None:
+                    # Held for a human: stays ready_to_finalize for manual finalize.
+                    with self._database() as database:
+                        self._add_comment(
+                            database, revision_id, "needs_review", f"needs_review: {reason}"
+                        )
+                    results.append({"revision_id": revision_id, "result": "needs_review"})
+                    continue
+                with self._database() as database:
+                    for text_note in review_notes:
+                        self._add_comment(database, revision_id, "note", text_note)
+                    for stage_name in self._skipped_stages(database, revision_id):
+                        self._add_comment(
+                            database, revision_id, "note", f"note: stage {stage_name} skipped"
+                        )
+                try:
+                    outcome = self.finalize_revision(revision_id)
+                    kind, text = "auto_finalize_done", f"auto-finalized: {outcome.get('publication_state')}"
+                except Exception as exc:
+                    if "is a duplicate of" in str(exc):
+                        with self._database() as database:
+                            self._add_comment(
+                                database, revision_id, "needs_review", "needs_review: duplicate"
+                            )
+                        results.append({"revision_id": revision_id, "result": "needs_review"})
+                        continue
+                    if any(m in str(exc) for m in LOCK_MARKERS):
+                        # corpus lock held by another process: leave the revision ready_to_finalize and let
+                        # the next tick retry (the tick interval is the backoff). The counter is the number
+                        # of open finalize_deferred comments on the revision (durable, reset by renaming).
+                        with self._database() as database:
+                            n = database.execute(
+                                "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred'",
+                                [revision_id],
+                            ).fetchone()[0] + 1
+                            if n < LOCK_RETRY_LIMIT:
+                                self._add_comment(
+                                    database, revision_id, "finalize_deferred",
+                                    f"auto_finalize_deferred: lock (attempt {n}/{LOCK_RETRY_LIMIT})",
+                                )
+                                continue
+                    kind, text = "auto_finalize_failed", f"failed: auto-finalize: {type(exc).__name__}: {exc}"
+                with self._database() as database:
+                    database.execute(
+                        "UPDATE revision_comments SET kind = 'finalize_deferred_closed' "
+                        "WHERE revision_id = ? AND kind = 'finalize_deferred'", [revision_id],
+                    )
+                    self._add_comment(database, revision_id, kind, text)
+                results.append({"revision_id": revision_id, "result": kind})
+            except Exception:  # one revision's error must not abort the pass for the others
+                _LOG.exception("auto-finalize pass failed for %s (run %s)", revision_id, run_id)
+        return results
+
+    @staticmethod
+    def _skipped_stages(database: Any, revision_id: str) -> list[str]:
+        """Stages of the revision closed with a `stage_skipped` resolution."""
+        found: list[str] = []
+        for (value,) in database.execute(
+            "SELECT issues FROM tasks WHERE revision_id = ? AND issues IS NOT NULL",
+            [revision_id],
+        ).fetchall():
+            items = json.loads(value) if isinstance(value, str) else value
+            for item in items or []:
+                if isinstance(item, dict) and item.get("resolution") == "stage_skipped":
+                    name = str(item.get("stage") or "?")
+                    if name not in found:
+                        found.append(name)
+        return found
+
+    def _needs_review_reason(
+        self, database: Any, revision_id: str, policy: dict[str, Any] | None = None
+    ) -> str | None:
+        """Why auto-finalize must not publish this revision, or None."""
+        return self._review_verdict(database, revision_id, policy)[0]
+
+    def _review_verdict(
+        self, database: Any, revision_id: str, policy: dict[str, Any] | None
+    ) -> tuple[str | None, list[str]]:
+        """(hold reason or None, notes to list when the revision finalizes anyway).
+        A self match on the revision's own target is a confirmation, never a hold. Probable
+        forward links hold unless policy hold_probable_links is false (legacy re-runs);
+        policy None (non-autopilot) holds."""
+        matches = self._match_review(database, revision_id)
+        if matches is None:
+            return None, []
+        row = database.execute(
+            "SELECT target_publication_id FROM revisions WHERE revision_id = ?", [revision_id]
+        ).fetchone()
+        target = row[0] if row else None
+        own = matches["self"] or {}
+        notes: list[str] = []
+        if own.get("decision") == "match":
+            if target is None or own.get("target_id") != target:
+                suffix = f" (target {target})" if target else ""
+                return f"self_match {own.get('target_id')}{suffix}", []
+            if own.get("confidence") == "probable":
+                notes.append(
+                    f"note: self match on target probable ({own.get('origin')}, {own.get('score')})"
+                )
+        elif target is not None:
+            notes.append(f"note: self match none (target {target})")
+        probable = matches["probable"]
+        if probable:
+            if policy is None or policy.get("hold_probable_links", True):
+                return "probable_match", []
+            shown = ", ".join(
+                f"{p['item_id']}\u2192{p['target_id']} ({p['score']})" for p in probable[:5]
+            )
+            more = f", +{len(probable) - 5} more" if len(probable) > 5 else ""
+            notes.append(f"note: probable links: {shown}{more}")
+        return None, notes
+
+    # ---- compact review for ingest_continue / ingest_resume ---------------
+    @staticmethod
+    def _collapse_units(units: list[Any]) -> Any:
+        """['L1','L2','L3','L7'] -> 'L1-L3, L7'; non-L units are kept as is."""
+        out: list[str] = []
+        run: list[int] = []
+
+        def flush() -> None:
+            if run:
+                out.append(
+                    f"L{run[0]}" if len(run) == 1 else f"L{run[0]}-L{run[-1]}"
+                )
+                run.clear()
+
+        for unit in units:
+            if isinstance(unit, str) and re.fullmatch(r"L\d+", unit):
+                number = int(unit[1:])
+                if run and number != run[-1] + 1:
+                    flush()
+                run.append(number)
+            else:
+                flush()
+                out.append(str(unit))
+        flush()
+        return ", ".join(out)
+
+    @classmethod
+    def _compact_value(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: (
+                    cls._collapse_units(item)
+                    if key == "units" and isinstance(item, list)
+                    else cls._compact_value(item)
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [cls._compact_value(item) for item in value]
+        return value
+
+    @classmethod
+    def _compact_review_item(cls, item: dict[str, Any]) -> dict[str, Any]:
+        item = cls._compact_value(item)
+        matches = item.get("matches")
+        if isinstance(matches, dict):
+            matches = dict(matches)
+            if (matches.get("self") or {}).get("decision", "none") == "none":
+                matches.pop("self", None)
+            matches["counts"] = {
+                key: count for key, count in (matches.get("counts") or {}).items() if count
+            }
+            item["matches"] = matches
+        return item
+
+    # ---- overview / detail review -----------------------------------------
+    @staticmethod
+    def _merge_units(units: list[Any]) -> Any:
+        """Union of unit lists, deduped; L units sorted numerically, then collapsed."""
+        seen: list[Any] = []
+        for unit in units:
+            if unit not in seen:
+                seen.append(unit)
+        lines = sorted(
+            (u for u in seen if isinstance(u, str) and re.fullmatch(r"L\d+", u)),
+            key=lambda u: int(u[1:]),
+        )
+        others = [u for u in seen if u not in lines]
+        return IngestService._collapse_units(lines + others)
+
+    @classmethod
+    def _group_issues(
+        cls, issues: list[dict[str, Any]], task_id: str | None = None, code: str | None = None
+    ) -> list[dict[str, Any]]:
+        groups: dict[tuple[Any, Any], dict[str, Any]] = {}
+        for issue in issues:
+            if (task_id and issue.get("task_id") != task_id) or (
+                code and issue.get("code") != code
+            ):
+                continue
+            key = (issue.get("task_id"), issue.get("code"))
+            group = groups.setdefault(
+                key,
+                {"task_id": key[0], "code": key[1], "n": 0, "resolutions": {}, "_units": []},
+            )
+            group["n"] += 1
+            if issue.get("stage"):
+                group.setdefault("stage", issue["stage"])
+            resolution = issue.get("resolution", "unknown")
+            group["resolutions"][resolution] = group["resolutions"].get(resolution, 0) + 1
+            group["_units"].extend(issue.get("units") or [])
+        out = []
+        for group in groups.values():
+            units = group.pop("_units")
+            if units:
+                group["units"] = cls._merge_units(units)
+            out.append(group)
+        return out
+
+    def _review_title(self, revision_id: str) -> str | None:
+        try:
+            structure = self._with_own_identifiers(
+                revision_id,
+                json.loads(self.store.read_text(revision_id, "structure.records.json")),
+            )
+            own = matching.metadata_record(structure, target_id="self")
+            title = " ".join(str((own or {}).get("title") or "").split())
+        except Exception:
+            return None
+        return title[:60] or None
+
+    def _overview_rows(self, review: list[dict[str, Any]]) -> dict[str, Any]:
+        cols = ["revision_id", "status", "title", "issues", "probable", "self_match", "needs_review"]
+        rows = []
+        for item in review:
+            counts: dict[str, int] = {}
+            for issue in item.get("issues") or []:
+                resolution = issue.get("resolution", "unknown")
+                counts[resolution] = counts.get(resolution, 0) + 1
+            matches = item.get("matches") or {}
+            own = matches.get("self") or {}
+            reason = item.get("reason")
+            for comment in item.get("comments") or []:
+                if comment.get("kind") == "needs_review":
+                    reason = str(comment.get("comment", "")).removeprefix("needs_review: ")
+            rows.append(
+                [
+                    item["revision_id"],
+                    item["status"],
+                    self._review_title(item["revision_id"]),
+                    counts,
+                    len(matches.get("probable") or []),
+                    own.get("target_id") if own.get("decision") == "match" else None,
+                    reason,
+                ]
+            )
+        return {"cols": cols, "rows": rows}
+
+    @_traced
+    def review_detail(
+        self, revision_id: str, task_id: str | None = None, code: str | None = None,
+        view: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only detail of one revision: grouped issues, comments, matches.
+        view="identity": the human queue of an identity review run (revision_id or run_id)."""
+        with self._database() as database:
+            if view == "identity":
+                row = database.execute(
+                    "SELECT revision_id FROM revisions WHERE status = 'maintenance' AND (revision_id = ? OR ingest_id = ?)",
+                    [revision_id, revision_id],
+                ).fetchone()
+                if row is None:
+                    raise ValidationError("unknown identity review run or revision")
+                return self._identity_view(database, row[0])
+            row = database.execute(
+                "SELECT status FROM revisions WHERE revision_id = ?", [revision_id]
+            ).fetchone()
+            if row is None:
+                raise ValidationError("unknown revision_id")
+            issues, comments = self._revision_issues_comments(database, revision_id)
+            matches = self._match_review(database, revision_id)
+        return self._detail(revision_id, row[0], issues, comments, matches, task_id, code)
+
+    def _detail(
+        self,
+        revision_id: str,
+        status: str,
+        issues: list[dict[str, Any]],
+        comments: list[dict[str, Any]],
+        matches: dict[str, Any] | None,
+        task_id: str | None = None,
+        code: str | None = None,
+    ) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "revision_id": revision_id,
+            "status": status,
+            "title": self._review_title(revision_id),
+            "issues": self._group_issues(issues, task_id, code),
+            "comments": comments,
+        }
+        if matches is not None:
+            item["matches"] = matches
+        return self._compact_review_item(item)
+
+    def _apply_review_delta(
+        self, run_id: str, result: dict[str, Any], full_review: bool, reset: bool = False
+    ) -> None:
+        """Replace result['review'] by the revisions changed since the previous
+        continue/resume response (all with full_review or after a resume)."""
+        review = result.get("review") or []
+        with self._database() as database:
+            database.execute(
+                """CREATE TABLE IF NOT EXISTS run_review_fingerprints (
+                       run_id VARCHAR NOT NULL,
+                       revision_id VARCHAR NOT NULL,
+                       fingerprint VARCHAR NOT NULL,
+                       PRIMARY KEY (run_id, revision_id)
+                   )"""
+            )
+            previous = {
+                row[0]: row[1]
+                for row in database.execute(
+                    "SELECT revision_id, fingerprint FROM run_review_fingerprints WHERE run_id = ?",
+                    [run_id],
+                ).fetchall()
+            }
+            current = {
+                item["revision_id"]: hashlib.sha1(
+                    json.dumps(item, sort_keys=True, default=str).encode()
+                ).hexdigest()
+                for item in review
+            }
+            database.execute(
+                "DELETE FROM run_review_fingerprints WHERE run_id = ?", [run_id]
+            )
+            for revision_id, digest in current.items():
+                database.execute(
+                    "INSERT INTO run_review_fingerprints VALUES (?, ?, ?)",
+                    [run_id, revision_id, digest],
+                )
+        everything = full_review or reset
+        changed = [
+            item
+            for item in review
+            if everything or previous.get(item["revision_id"]) != current[item["revision_id"]]
+        ]
+        result["review"] = self._review_view(changed, full_review)
+        result["review_unchanged"] = len(review) - len(changed)
+
+    def _review_view(self, items: list[dict[str, Any]], detailed: bool) -> Any:
+        if not items:
+            return []
+        if detailed:
+            return [
+                self._detail(
+                    item["revision_id"], item["status"], item.get("issues") or [],
+                    item.get("comments") or [], item.get("matches"),
+                )
+                | ({"reason": item["reason"]} if item.get("reason") else {})
+                for item in items
+            ]
+        return self._overview_rows(items)
+
+    def shape_reply(self, result: dict[str, Any], fresh: bool = False) -> dict[str, Any]:
+        """Trim a coordinator reply: drop empty/zero fields, collapse repeated
+        instructions. `fresh` (ingest/resume) always carries the full instruction."""
+        if result.get("mode") == "server":
+            return result
+        if "unfinished_runs" in result:
+            return {
+                **result,
+                "unfinished_runs": [self.shape_reply(r, True) for r in result["unfinished_runs"]],
+            }
+        out = {k: v for k, v in result.items() if k not in {"cookbook"} or v}
+        for key in ("attention", "blockers", "ready_tasks", "review", "recovered_task_ids", "released_task_ids"):
+            if key in out and not out[key]:
+                del out[key]
+        if not out.get("isolation_waiver"):
+            out.pop("isolation_waiver", None)
+        if not out.get("review_unchanged"):
+            out.pop("review_unchanged", None)
+        if "task_counts" in out:
+            out["task_counts"] = {k: v for k, v in out["task_counts"].items() if v}
+        imports = out.get("imports")
+        if isinstance(imports, dict):
+            if out.get("scan_complete") and not (
+                imports.get("queued") or imports.get("converting") or imports.get("failed")
+            ):
+                del out["imports"]
+            else:
+                out["imports"] = {k: v for k, v in imports.items() if v}
+        if "recorded_outcomes" in out:
+            out["recorded_count"] = len(out.pop("recorded_outcomes"))
+        nxt = out.get("next")
+        run_id = out.get("run_id")
+        if isinstance(nxt, dict) and run_id and "action" in nxt:
+            with self._database() as database:
+                database.execute(
+                    "CREATE TABLE IF NOT EXISTS run_last_action (run_id VARCHAR PRIMARY KEY, action VARCHAR)"
+                )
+                row = database.execute(
+                    "SELECT action FROM run_last_action WHERE run_id = ?", [run_id]
+                ).fetchone()
+                database.execute("DELETE FROM run_last_action WHERE run_id = ?", [run_id])
+                database.execute(
+                    "INSERT INTO run_last_action VALUES (?, ?)", [run_id, nxt["action"]]
+                )
+            if not fresh and row and row[0] == nxt["action"]:
+                short = {"action": nxt["action"], "next_call": nxt.get("next_call")}
+                if nxt.get("terminal"):
+                    short["terminal"] = True
+                out["next"] = short
+        return out
+
     @_traced
     def ingest_resume(
-        self, run_id: str, reopen_revision: str | None = None
+        self,
+        run_id: str,
+        reopen_revision: str | None = None,
+        full_review: bool = False,
+        dispatch: str | None = None,
+        instructions: bool = False,
     ) -> dict[str, Any]:
+        if dispatch not in {None, "host", "server"}:
+            raise ValidationError('dispatch must be "server" or "host"')
+        if dispatch is None:  # keep the run's persisted mode
+            dispatch = self.run_mode(run_id) or "host"
+        if dispatch == "host":
+            self.unregister_server_run(run_id)
         with self._database() as database:
             run = self._require_run(database, run_id)
             if reopen_revision is not None:
@@ -2437,17 +3835,32 @@ class IngestService:
             except Exception as exc:
                 self._record_run_error(run_id, exc)
                 raise
+        self._settle_pass(run_id)
         with self._database() as database:
-            result = self._snapshot(database, run_id)
+            # A server run must not mark its ready tasks offered: the dispatcher
+            # would then skip them for the whole offer window.
+            result = self._snapshot(database, run_id, peek=dispatch == "server")
         if recovered:
             result["recovered_task_ids"] = recovered
-        result["coordinator_instructions"] = _coordinator_text()
+        # A resume shows the whole review once; continues then send deltas.
+        self._apply_review_delta(run_id, result, full_review, reset=True)
+        if instructions:
+            result["coordinator_instructions"] = _coordinator_text()
+        if dispatch == "server":
+            self.register_server_run(run_id)
+            result = self._server_reply(result, run_id)
         return result
 
     @_traced
     def ingest_continue(
-        self, run_id: str, worker_outcomes: list[dict], wait_seconds: float = 0
+        self,
+        run_id: str,
+        worker_outcomes: list[dict],
+        wait_seconds: float = 0,
+        full_review: bool = False,
     ) -> dict[str, Any]:
+        if self._is_server_run(run_id):
+            return self.server_digest(run_id, wait_seconds)
         self._revive_converter(run_id)
         with self._database() as database:
             self._require_run(database, run_id)
@@ -2543,6 +3956,9 @@ class IngestService:
             total = database.execute(
                 "SELECT count(*) FROM run_workers WHERE run_id = ?", [run_id]
             ).fetchone()[0]
+        if self._settle_pass(run_id):
+            with self._database() as database:
+                result = self._snapshot(database, run_id)
         if wait_seconds > 0 and self._should_wait(result):
             self._await_change(run_id, wait_seconds)
             with self._database() as database:
@@ -2550,7 +3966,10 @@ class IngestService:
                 self._plan_pending_matching(
                     database, run_id, only_run=True, force=False
                 )
+            self._settle_pass(run_id)
+            with self._database() as database:
                 result = self._snapshot(database, run_id)
+        self._apply_review_delta(run_id, result, full_review)
         result["recorded_outcomes"] = recorded
         result["worker_outcome_count"] = total
         if released:
@@ -2583,38 +4002,71 @@ class IngestService:
         }
 
     @_traced
-    def ready_tasks(self) -> list[dict[str, str]]:
+    def ready_tasks(
+        self, run_ids: list[str] | None = None, limit: int | None = None, with_counts: bool = False
+    ) -> list[dict[str, Any]]:
+        """Ready tasks not offered recently, paper by paper (oldest revision first); marks the returned ones offered.
+        `run_ids` restricts to those runs, `limit` caps (and marks) the first n."""
         with self._database() as database:
             now = _utcnow()
             rows = database.execute(
                 f"""SELECT rt.run_id, t.task_id, t.revision_id, t.stage, t.phase,
-                          r.isolation_waiver
+                          r.isolation_waiver, t.attempts, t.max_attempts
                    FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
                    JOIN ingest_runs r ON r.run_id = rt.run_id
                    LEFT JOIN tasks parent
                      ON parent.task_id = t.dependency_task_id
+                   LEFT JOIN revisions rv ON rv.revision_id = t.revision_id
                    WHERE {_READY_PREDICATE}
                      AND (t.offered_at IS NULL OR t.offered_at <= ?)
-                   ORDER BY (t.stage = 'front_matter'), t.created_at, t.task_id""",
+                   ORDER BY COALESCE(rv.created_at, t.created_at), t.revision_id,
+                            (t.stage = 'front_matter'), t.created_at, t.task_id""",
                 [now - timedelta(seconds=self.offer_seconds)],
             ).fetchall()
+            if run_ids is not None:
+                rows = [row for row in rows if row[0] in run_ids]
+            rows, profiles = self.ap_filter_ready(database, rows)  # autopilot: holds, pause, caps
+            if limit is not None:
+                rows = rows[: max(limit, 0)]
             for row in rows:
                 database.execute(
                     "UPDATE tasks SET offered_at = ? WHERE task_id = ?",
                     [now, row[1]],
                 )
+            subs: dict[str, int] = {}
+            if with_counts and rows:  # the dispatcher's launch-time counters, in this same connection
+                ids = [row[1] for row in rows]
+                subs = dict(database.execute(
+                    f"SELECT task_id, count(*) FROM task_submissions WHERE task_id IN ({','.join('?' * len(ids))}) GROUP BY task_id",
+                    ids,
+                ).fetchall())
         return [
             {
+                **({"attempts0": row[6], "subs0": subs.get(row[1], 0)} if with_counts else {}),
+                "run_id": row[0],
                 "task_id": row[1],
                 "revision_id": row[2],
                 "stage": self._stage_kind(row[3]),
                 "phase": row[4],
+                "worker_agent": profiles.get(row[1])
+                or _worker_agent_for(self._stage_kind(row[3]), row[6], row[7]),
                 "worker_instruction": self._worker_instruction(
                     row[1], row[0], bool(row[5])
                 ),
             }
             for row in rows
         ]
+
+    def _ready_count(self, run_id: str) -> int:
+        if self.ap_policy(run_id) is not None:
+            return self.ap_ready_count(run_id)
+        with self._database() as database:
+            return database.execute(
+                f"""SELECT count(*) FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
+                   LEFT JOIN tasks parent ON parent.task_id = t.dependency_task_id
+                   WHERE rt.run_id = ? AND {_READY_PREDICATE}""",
+                [run_id],
+            ).fetchone()[0]
 
     @staticmethod
     def _worker_instruction(
@@ -2655,20 +4107,286 @@ class IngestService:
             and expires > _utcnow()
         )
 
+
+    # ---- task payload cap and paging -------------------------------------
+    @staticmethod
+    def _size(value: Any) -> int:
+        return len(_compact(value))
+
+    @classmethod
+    def _shrink_strings(cls, value: Any, limit: int) -> Any:
+        if isinstance(value, str):
+            if len(value) > limit:
+                return value[:limit] + _TRUNCATION_MARKER.format(len(value) - limit)
+            return value
+        if isinstance(value, list):
+            return [cls._shrink_strings(item, limit) for item in value]
+        if isinstance(value, dict):
+            return {
+                key: item
+                if key in _PROTECTED_KEYS
+                else cls._shrink_strings(item, limit)
+                for key, item in value.items()
+            }
+        return value
+
+    @classmethod
+    def _wire_size(cls, result: Any) -> int:
+        if isinstance(result, str):
+            return len(result)
+        if isinstance(result, dict) and isinstance(result.get("first_read"), str):
+            rest = {k: v for k, v in result.items() if k != "first_read"}
+            return cls._size(rest) + 1 + len(result["first_read"])
+        return cls._size(result)
+
+    @staticmethod
+    def wire(result: Any) -> str:
+        """Serialize a task-tool reply: text stays text, the rest is compact JSON;
+        a `first_read` text rides after the JSON line."""
+        if isinstance(result, str):
+            return result
+        if isinstance(result, dict) and isinstance(result.get("first_read"), str):
+            rest = {k: v for k, v in result.items() if k != "first_read"}
+            return _compact(rest) + "\n" + result["first_read"]
+        return _compact(result)
+
+    def _enforce_cap(self, result: Any) -> Any:
+        """Last resort: shorten long strings until the reply fits the cap."""
+        cap = self.settings.max_task_payload_chars
+        if self._wire_size(result) <= cap:
+            return result
+        if isinstance(result, str):
+            keep = max(cap - 60, 100)
+            return result[:keep] + _TRUNCATION_MARKER.format(len(result) - keep)
+        if not isinstance(result, dict):
+            return result
+        result = dict(result)
+        omitted: list[str] = list(result.get("omitted") or [])
+        result["omitted"] = omitted
+        if "first_read" in result:
+            del result["first_read"]
+            omitted.append("first_read")
+            result["next"] = {**(result.get("next") or {}), "read": "use read_task_lines"}
+            if self._wire_size(result) <= cap:
+                return result
+        if "instructions" in result and len(str(result["instructions"])) > cap:
+            raise RuntimeError("task instructions alone exceed max_task_payload_chars")
+        for holder, name in ((result, "diagnostics"), (result, "warnings"),
+                             (result.get("previous_attempt"), "diagnostics")):
+            if isinstance(holder, dict) and isinstance(holder.get(name), list):
+                if holder is result.get("previous_attempt"):
+                    holder = result["previous_attempt"] = dict(holder)
+                for keep in (6, 3, 1, 0):
+                    holder[name] = _compact_diagnostics(holder[name], keep)
+                    if self._wire_size(result) <= cap:
+                        return result
+        omitted.append("long_strings")
+        result["omitted"] = omitted
+        limit = max(cap // 2, 200)
+        shrunk = result
+        while limit >= 100:
+            shrunk = self._shrink_strings(result, limit)
+            shrunk["payload_truncated"] = True
+            if self._wire_size(shrunk) <= cap:
+                return shrunk
+            limit //= 2
+        return {
+            "error": "payload_too_large",
+            "task_id": result.get("task_id"),
+            "detail": "The response could not be reduced under the payload cap; read smaller ranges.",
+        }
+
+    @staticmethod
+    def _items_key(assignment: dict[str, Any]) -> str:
+        return "occurrences" if assignment["kind"] == "citation_contexts" else "sections"
+
+    @classmethod
+    def _item_line(cls, item: dict[str, Any]) -> int:
+        lines = [cls._unit_line(unit) for unit in item.get("source_units") or []]
+        return min(lines) if lines else 1
+
+    def _assignment_paged(
+        self, assignment: dict[str, Any], version: int = 1, ids: dict[str, Any] | None = None
+    ) -> bool:
+        view = _view_assignment(assignment, version, ids or _assignment_ids(assignment))
+        return self._size(view) > max(self.settings.max_task_payload_chars - 6000, 1000)
+
+    @classmethod
+    def _with_items(
+        cls, assignment: dict[str, Any], items: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        out = {**assignment, cls._items_key(assignment): items}
+        if "references" in assignment:
+            wanted = {r for i in items for r in i.get("reference_ids", [])}
+            out["references"] = [
+                r for r in assignment["references"] if r["reference_id"] in wanted
+            ]
+        return out
+
+    @classmethod
+    def _slice_assignment(
+        cls, assignment: dict[str, Any], start: int, end: int
+    ) -> dict[str, Any]:
+        key = cls._items_key(assignment)
+        return cls._with_items(
+            assignment,
+            [i for i in assignment[key] if start <= cls._item_line(i) <= end],
+        )
+
+    def _plan_pages(
+        self,
+        assignment: dict[str, Any],
+        scope: list[dict[str, int]],
+        version: int = 1,
+        ids: dict[str, Any] | None = None,
+    ) -> list[dict[str, int]]:
+        """Pages (line windows) whose wire-form assignment slice fits the budget.
+
+        Items are anchored at their first source line; every item lands in
+        exactly one page and each page fits inside one allowed range."""
+        key = self._items_key(assignment)
+        ids = ids or _assignment_ids(assignment)
+        budget = int(self.settings.max_task_payload_chars * 0.6)
+        pages: list[dict[str, int]] = []
+        for window in scope:
+            items = sorted(
+                (i for i in assignment[key] if self._record_in_ranges(i, [window])),
+                key=self._item_line,
+            )
+            current: list[dict[str, Any]] = []
+            first = last = 0
+            for item in items:
+                line = self._item_line(item)
+                if current and line > last:
+                    trial = self._with_items(assignment, [*current, item])
+                    if self._size(_view_assignment(trial, version, ids)) > budget:
+                        pages.append(
+                            {"start_line": first, "end_line": last, "items": len(current)}
+                        )
+                        current = []
+                if not current:
+                    first = line
+                current.append(item)
+                last = line
+            if current:
+                pages.append({"start_line": first, "end_line": last, "items": len(current)})
+        return pages
+
+    @staticmethod
+    def _allowed_lines(scope: list[dict[str, int]], start: int, end: int) -> list[int]:
+        numbers: list[int] = []
+        for item in scope:
+            low, high = max(item["start"], start), min(item["end"], end)
+            numbers.extend(range(low, high + 1))
+        return numbers
+
+    @staticmethod
+    def _text_rows(
+        lines: list[str], numbers: list[int], budget: int
+    ) -> tuple[list[str], int | None, bool]:
+        """`L<n>\t<text>` rows (blank lines omitted) within `budget` chars.
+
+        Returns (rows, first line not shown or None, a giant line was cut)."""
+        rows: list[str] = []
+        used = 0
+        for index, number in enumerate(numbers):
+            text = re.sub(r"^\[L\d+\] ?", "", lines[number - 1])
+            if not text.strip():
+                continue
+            row = f"L{number}\t{text}"
+            cost = len(row) + 1
+            if used + cost > budget:
+                if rows:
+                    return rows, number, False
+                keep = max(budget - 60, 20)
+                row = row[:keep] + _TRUNCATION_MARKER.format(len(row) - keep)
+                rows.append(row)
+                following = numbers[index + 1] if index + 1 < len(numbers) else None
+                return rows, following, True
+            rows.append(row)
+            used += cost
+        return rows, None, False
+
+    def _render_read(
+        self,
+        task_id: str,
+        version: int,
+        scope: list[dict[str, int]],
+        lines: list[str],
+        assignment: dict[str, Any] | None,
+        ids: dict[str, Any],
+        start: int,
+        end: int,
+        cap: int | None = None,
+    ) -> str:
+        """Plain-text read reply under `cap`: header, optional assignment JSON
+        line (paged tasks), then `L<n>\t<text>` rows; cut at a line boundary."""
+        cap = cap or self.settings.max_task_payload_chars
+        reserve = 120
+        allowed = self._allowed_lines(scope, start, end)
+        if assignment is None:
+            rows, following, giant = self._text_rows(lines, allowed, cap - reserve)
+            stop = end if following is None else allowed[allowed.index(following) - 1]
+            header = f"#task {task_id} lines {start}-{stop}"
+            if following is not None:
+                header += f" next={following}"
+            if giant:
+                header += " payload_truncated"
+            return "\n".join([header, *rows])
+
+        def build(stop: int) -> str:
+            return _compact(
+                _view_assignment(self._slice_assignment(assignment, start, stop), version, ids)
+            )
+
+        low, high = start, end
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(build(mid)) <= cap - reserve:
+                low = mid
+            else:
+                high = mid - 1
+        stop = low
+        body = build(stop)
+        rows, text_next, giant = self._text_rows(
+            lines, [n for n in allowed if n <= stop], cap - reserve - len(body) - 1
+        )
+        header = f"#task {task_id} lines {start}-{stop}"
+        if stop < end:
+            after = [n for n in allowed if n > stop]
+            header += f" next={after[0] if after else stop + 1}"
+        if text_next is not None:
+            header += f" text_next={text_next}"
+        if giant:
+            header += " payload_truncated"
+        return "\n".join([header, body, *rows])
+
     @_traced
+    @_capped
     def get_task(self, task_id: str) -> dict[str, Any]:
         with self._database() as database:
+            self._ensure_format_column(database)
             row = database.execute(
                 """SELECT revision_id, stage, state, attempts, max_attempts,
                           input_artifact, dependency_task_id, phase,
-                          scope_ranges, accepted_content, warning_count
+                          scope_ranges, accepted_content, warning_count,
+                          claim_token, lease_expires_at, last_error_key
                    FROM tasks WHERE task_id = ?""",
                 [task_id],
             ).fetchone()
-            if (
-                row is None
-                or row[2] not in {"pending", "retry_required"}
-                or row[3] >= row[4]
+            # A rejected submission keeps its claim open (running, same token);
+            # a repeated get_task then returns that same claim unchanged.
+            reopened = (
+                row is not None
+                and row[2] == "running"
+                and row[3] < row[4]
+                and bool(row[11])
+                and row[12] is not None
+                and row[12] > _utcnow()
+                and bool(row[13])
+            )
+            if row is None or row[3] >= row[4] or (
+                row[2] not in {"pending", "retry_required"} and not reopened
             ):
                 return {
                     "error": "task_unavailable",
@@ -2689,6 +4407,9 @@ class IngestService:
                 scope_value,
                 accepted_content,
                 warning_count,
+                open_token,
+                open_expires,
+                _,
             ) = row
             if dependency_id is not None:
                 parent = database.execute(
@@ -2701,6 +4422,11 @@ class IngestService:
                 }:
                     return {"error": "task_unavailable"}
             kind = self._stage_kind(stage)
+            if kind == "identity_review":
+                return self._identity_get_task(
+                    database, task_id,
+                    (revision_id, stage, attempts, maximum, reopened, open_token, open_expires),
+                )
             paper_text = self.store.read_text(
                 revision_id,
                 input_artifact or _STAGE_ARTIFACTS[kind][0],
@@ -2723,22 +4449,38 @@ class IngestService:
                     else previous[0]
                 )
                 prior = {
-                    "diagnostics": _worker_diagnostics(
-                        diagnostics,
-                        units,
-                        can_retry=True,
-                        atomic_structure=kind == "structure",
-                        structured=kind in {"citation_contexts", "summaries"},
-                        decision_lines=kind == "matching",
+                    "diagnostics": _compact_diagnostics(
+                        _worker_diagnostics(
+                            diagnostics,
+                            units,
+                            can_retry=True,
+                            atomic_structure=kind == "structure",
+                            structured=kind in {"citation_contexts", "summaries"},
+                            decision_lines=kind == "matching",
+                        )
                     )
                 }
-            token = secrets.token_urlsafe(32)
-            now = _utcnow()
-            expires = now + timedelta(seconds=self.settings.task_lease_seconds)
-            database.execute(
-                "UPDATE tasks SET state = 'running', input_sha256 = ?, claim_token = ?, claimed_at = ?, lease_expires_at = ?, offered_at = NULL WHERE task_id = ?",
-                [sha256(paper_text.encode()), token, now, expires, task_id],
-            )
+            if not reopened:
+                self.note_host_get_task(database, task_id)
+            if reopened:
+                token, expires = open_token, open_expires
+            else:
+                token = secrets.token_urlsafe(32)
+                now = _utcnow()
+                expires = now + timedelta(
+                    seconds=self.settings.task_lease_seconds
+                )
+                database.execute(
+                    "UPDATE tasks SET state = 'running', input_sha256 = ?, claim_token = ?, claimed_at = ?, lease_expires_at = ?, offered_at = NULL WHERE task_id = ?",
+                    [sha256(paper_text.encode()), token, now, expires, task_id],
+                )
+            version = self._format_of(database, task_id)
+            raw_scope = scope
+            scope = _merge_ranges(scope)
+            ids: dict[str, Any] = {}
+            instructions = self._prompt(stage, phase)
+            if kind == "citation_contexts" and version < 2:
+                instructions = _LEGACY_FORMAT_NOTE + "\n\n" + instructions
             result: dict[str, Any] = {
                 "task_id": task_id,
                 "stage": kind,
@@ -2748,10 +4490,8 @@ class IngestService:
                 "claim_token": token,
                 "lease_expires_at": _timestamp(expires),
                 "lease_seconds": self.settings.task_lease_seconds,
-                "instructions": (
-                    self._prompt(stage, phase)
-                    + (f"\n{_MULTI_RANGE_READ_RULE}\n" if len(scope) > 1 else "")
-                ),
+                "lease_left": max(int((expires - _utcnow()).total_seconds()), 0),
+                "instructions": instructions,
                 "source": {
                     "line_count": len(units),
                     "allowed_ranges": [
@@ -2769,19 +4509,17 @@ class IngestService:
                     if kind == "matching"
                     else "anchored_pc_markup_fragments"
                 ),
-                "accepted_fragment_count": (
-                    0
-                    if kind in _STANDARD_TIER_KINDS
-                    else len(split_fragments(accepted_content or ""))
-                ),
-                "warning_count": warning_count,
-                "previous_attempt": prior,
-                "next": {
-                    "action": "read_source_ranges",
-                    "required_claim_token": True,
-                    "renewal": "Call renew_task_lease(task_id, claim_token) before lease_expires_at; never continue on stale_claim.",
-                },
+                "next": {"action": "read_source_ranges"},
             }
+            if kind not in _STANDARD_TIER_KINDS:
+                fragments = len(split_fragments(accepted_content or ""))
+                if fragments:
+                    result["accepted_fragment_count"] = fragments
+            if warning_count:
+                result["warning_count"] = warning_count
+            if prior is not None:
+                result["previous_attempt"] = prior
+            first_window: tuple[int, int, dict[str, Any] | None] | None = None
             if kind == "citations":
                 bibliography = json.loads(
                     self.store.read_text(
@@ -2823,19 +4561,85 @@ class IngestService:
                         }
                         for region in structure["bibliographies"]
                     ]
+                if self._size(result) > int(
+                    self.settings.max_task_payload_chars * 0.5
+                ):
+                    regions = [
+                        {
+                            "start_line": int(
+                                (r.get("start_unit") or r["heading_unit"])[1:]
+                            ),
+                            "end_line": int(r["content_end"][1:]),
+                        }
+                        for r in structure["bibliographies"]
+                    ]
+                    ref_ids = [r["id"] for r in result["bibliography"]["references"]]
+                    count = len(ref_ids)
+                    result["bibliography"] = {
+                        "type": result["bibliography"]["type"],
+                        "paged": True,
+                        "reference_count": count,
+                        "ids_in_order": ref_ids,
+                        "regions": regions,
+                        "read": (
+                            "The reference list is too long to inline. Read the "
+                            "regions with read_task_lines (up to "
+                            f"{self.settings.max_parallel_pages} calls in parallel in "
+                            "one turn, each reply holds the full text); the "
+                            "Nth <pc-bib> element is the reference at position N in "
+                            "`ids_in_order`: cite those ids (the id printed in the "
+                            "text may differ). Context-only: mark only inside "
+                            "allowed_ranges."
+                        ),
+                    }
             elif kind == "matching":
                 result.update(
                     self._matching_payload(database, revision_id, stage)
                 )
             elif kind in {"citation_contexts", "summaries"}:
-                result["assignment"] = self._structured_assignment(
+                assignment = self._structured_assignment(
                     revision_id,
                     stage,
-                    scope,
+                    raw_scope,
                 )
+                ids = _assignment_ids(assignment)
+                if self._assignment_paged(assignment, version, ids):
+                    pages = self._plan_pages(assignment, scope, version, ids)
+                    key = self._items_key(assignment)
+                    result["assignment"] = {
+                        "kind": assignment["kind"],
+                        "paged": True,
+                        "item_count": len(assignment[key]),
+                        "pages": pages,
+                    }
+                    result["instructions"] = (
+                        _PAGED_ASSIGNMENT_RULE + "\n\n" + result["instructions"]
+                    )
+                    result["next"]["action"] = "read_assignment_pages"
+                    if pages:
+                        first_window = (pages[0]["start_line"], pages[0]["end_line"], assignment)
+                else:
+                    result["assignment"] = _view_assignment(assignment, version, ids)
+                    if kind == "summaries":
+                        first_window = (scope[0]["start"], scope[-1]["end"], None)
+            if kind not in {"citation_contexts", "summaries"}:
+                first_window = (scope[0]["start"], scope[-1]["end"], None)
+            if first_window is not None:
+                lines = paper_text.removesuffix("\n").split("\n")
+                remaining = (
+                    self.settings.max_task_payload_chars - self._size(result) - 40
+                )
+                if remaining >= 1500:
+                    result["first_read"] = self._render_read(
+                        task_id, version, scope, lines, first_window[2], ids,
+                        first_window[0], first_window[1], cap=remaining,
+                    )
+                else:
+                    result["omitted"] = ["first_read"]
             return result
 
     @_traced
+    @_capped
     def renew_task_lease(self, task_id: str, claim_token: str) -> dict[str, Any]:
         with self._database() as database:
             row = database.execute(
@@ -2885,11 +4689,13 @@ class IngestService:
             return result
 
     @_traced
+    @_capped
     def read_task_lines(
         self, task_id: str, start_line: int, end_line: int, claim_token: str
-    ) -> dict[str, Any]:
+    ) -> str | dict[str, Any]:
         """Return an exact bounded range only to the current, unexpired claim."""
         with self._database() as database:
+            self._ensure_format_column(database)
             row = database.execute(
                 """SELECT revision_id, stage, input_artifact, state,
                           claim_token, lease_expires_at, scope_ranges
@@ -2898,6 +4704,7 @@ class IngestService:
             ).fetchone()
             if row is None or not self._valid_claim(*row[3:6], claim_token):
                 return self._stale_claim(task_id)
+            left = self._renew_claim(task_id, claim_token, database)
             revision_id, stage, input_artifact = row[:3]
             kind = self._stage_kind(stage)
             paper_text = self.store.read_text(
@@ -2911,42 +4718,101 @@ class IngestService:
                 if isinstance(scope_value, str)
                 else scope_value
             ) or [{"start": 1, "end": len(units)}]
-            inside_scope = any(
-                item["start"] <= start_line <= end_line <= item["end"]
-                for item in scope
-            )
-            if (
-                start_line < 1
-                or end_line < start_line
-                or end_line > len(units)
-                or end_line - start_line + 1 > _MAX_TASK_LINE_READ
-                or not inside_scope
-            ):
+            raw_scope = scope
+            scope = _merge_ranges(scope)
+
+            if start_line < 1 or end_line < start_line or end_line > len(units):
                 return {
                     "error": "invalid_line_range",
                     "message": (
-                        f"Rejected read L{start_line}-L{end_line}. Each read must "
-                        "fit entirely inside ONE of allowed_ranges and span at "
-                        f"most {_MAX_TASK_LINE_READ} lines; a read that crosses "
-                        "two ranges, the gap between them, or a range boundary "
-                        "is rejected. Read the allowed ranges one at a time."
+                        f"Rejected read L{start_line}-L{end_line}: lines must lie "
+                        f"within 1..{len(units)}. Replies are cut to fit the size "
+                        "cap: continue from `next=`."
                     ),
                     "requested": {
                         "start_line": start_line,
                         "end_line": end_line,
                     },
                     "line_count": len(units),
-                    "max_lines": _MAX_TASK_LINE_READ,
-                    "allowed_ranges": scope,
+                    "allowed_ranges": [
+                        {"start_line": r["start"], "end_line": r["end"]} for r in scope
+                    ],
                 }
+            outside = any(
+                not any(r["start"] <= n <= r["end"] for r in scope)
+                for n in range(start_line, end_line + 1)
+            )
+            read_scope = [{"start": 1, "end": len(units)}]
             lines = paper_text.removesuffix("\n").split("\n")
-            return {
-                "task_id": task_id,
-                "start_line": start_line,
-                "end_line": end_line,
-                "paper_text": "\n".join(lines[start_line - 1 : end_line])
-                + "\n",
+            version = self._format_of(database, task_id)
+            assignment = None
+            ids: dict[str, Any] = {}
+            if kind in _STRUCTURED_KINDS:
+                full = self._structured_assignment(revision_id, stage, raw_scope)
+                ids = _assignment_ids(full)
+                if self._assignment_paged(full, version, ids):
+                    assignment = full
+            reply = self._render_read(
+                task_id, version, read_scope, lines, assignment, ids, start_line, end_line
+            )
+            head, sep, rest = reply.partition("\n")
+            if left is not None:
+                head += f" lease_left={left}"
+            if outside:
+                head += " context-only"
+            return head + sep + rest
+
+    @staticmethod
+    def _apply_summary_patch(database: Any, task_id: str, content: str) -> str:
+        """Merge {"patch": ...} into the task's last stored submission."""
+        try:
+            payload = json.loads(content)
+        except (TypeError, ValueError):
+            return content
+        if not isinstance(payload, dict) or set(payload) != {"patch"}:
+            return content
+        row = database.execute(
+            "SELECT content FROM task_submissions WHERE task_id = ? AND outcome = 'retry_required' ORDER BY attempt DESC, created_at DESC LIMIT 1",
+            [task_id],
+        ).fetchone()
+        if row is None:
+            raise ValidationError(
+                "patch needs an earlier rejected submission; send the full "
+                "JSON object. No attempt was used."
+            )
+        try:
+            base = json.loads(row[0])
+        except (TypeError, ValueError):
+            base = None
+        patch = payload["patch"]
+        if not isinstance(base, dict):
+            raise ValidationError("last submission is not mergeable; send the full JSON object.")
+        if isinstance(patch, dict) and isinstance(base.get("paper"), dict):
+            base["paper"].update(patch)
+        elif isinstance(patch, list) and isinstance(base.get("sections"), list):
+            by_id = {
+                item.get("section_id"): item
+                for item in base["sections"]
+                if isinstance(item, dict)
             }
+            for change in patch:
+                target = (
+                    by_id.get(change.get("section_id"))
+                    if isinstance(change, dict)
+                    else None
+                )
+                if target is None:
+                    raise ValidationError(
+                        "every patch entry needs the section_id of a section "
+                        "in your last submission. No attempt was used."
+                    )
+                target.update(change)
+        else:
+            raise ValidationError(
+                "patch shape does not match the task (sections: list, paper: "
+                "object). No attempt was used."
+            )
+        return json.dumps(base, ensure_ascii=False)
 
     def _record_submission(
         self,
@@ -3002,6 +4868,7 @@ class IngestService:
         *,
         permissive: bool,
         waived: frozenset[str] = frozenset(),
+        scope: list[dict[str, int]] | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, int]]:
         if kind == "structure":
             return accept_structure(
@@ -3069,6 +4936,9 @@ class IngestService:
                 bibliography,
                 content,
                 revision_id,
+                require_coverage=not permissive,
+                waived=waived,
+                scope=scope,
             )
         raise ValidationError(f"unsupported task stage: {kind}/{phase}")
 
@@ -3088,7 +4958,7 @@ class IngestService:
                 addressed,
                 assignment["occurrences"],
                 ranges,
-                content,
+                _expand_occurrence_ids(content, assignment["occurrences"]),
                 revision_id,
                 waived=waived,
             )
@@ -3168,6 +5038,18 @@ class IngestService:
         fragments = scoped_fragments
 
         working = accepted_content
+        if accepted_content and fragments:
+            # A resubmission replaces earlier fragments on the same lines, so a
+            # fragment kept from a rejected attempt never blocks a correction.
+            new_ranges = [fragment_range(item) for item in fragments]
+            kept = []
+            for old in split_fragments(accepted_content):
+                low, high = fragment_range(old)
+                if not any(
+                    low <= last and first <= high for first, last in new_ranges
+                ):
+                    kept.append(old)
+            working = "\n".join(kept)
         diagnostics: list[dict[str, Any]] = scope_diagnostics
         for fragment in fragments:
             candidate = "\n".join(
@@ -3198,6 +5080,7 @@ class IngestService:
                 working,
                 permissive=False,
                 waived=waived,
+                scope=allowed_ranges,
             )
             return working, result, []
         except ProposalValidationError as exc:
@@ -3283,6 +5166,674 @@ class IngestService:
         text = path.read_text(encoding="utf-8") if path.is_file() else None
         found, _ = own_identifiers_for(structure, text)
         return {**structure, "metadata": {**(structure.get("metadata") or {}), "identifiers": found}}
+
+    # ------------------------------------------------------------------
+    # identity review (maintenance run; link-only, corpus written by apply)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _json_value(value: Any) -> Any:
+        return json.loads(value) if isinstance(value, str) else value
+
+    @staticmethod
+    def _identity_key(side: Any) -> str:
+        return str(side.get("key")) if isinstance(side, dict) else str(side)
+
+    # ---- step 5b: legacy re-run ------------------------------------------------
+
+    _TARGET_DEAD = ("removed", "not_a_paper")
+
+    def _legacy_targets(self, publication_ids: list[str] | None) -> tuple[list[str], list[str], list[str]]:
+        """(candidates, no_text, missing). Candidates: pubs whose representative is still 'legacy:...' and
+        that have a legacy text by the rule of corpus ``_legacy_raw_text`` (own legacy_papers.raw_text,
+        else the archive row named by manifest.legacy_text_from, else the archive row with the same id);
+        picked in SQL, ordered by id. no_text: wanted legacy pubs without one (only when publication_ids
+        is given). missing: wanted ids that are not legacy pubs. Refuses below corpus schema 10."""
+        if not self.settings.corpus_database.exists():
+            raise ValidationError("no corpus database")
+        with self._corpus()._read_connection() as con:
+            if schema_version(con) < 10:
+                raise ValidationError("legacy re-run needs corpus schema >= 10")
+            tables = {r[0] for r in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name IN ('legacy_papers', 'legacy_papers_archive')").fetchall()}
+            readable = []
+            if "legacy_papers" in tables:
+                readable.append("EXISTS (SELECT 1 FROM legacy_papers l WHERE l.paper_id = substr(p.publication_id, 12) "
+                                "AND l.raw_text IS NOT NULL AND length(trim(l.raw_text)) > 0)")
+            if "legacy_papers_archive" in tables:
+                readable.append("EXISTS (SELECT 1 FROM legacy_papers_archive a WHERE (a.paper_id = substr(p.publication_id, 12) "
+                                "OR a.paper_id = json_extract_string(p.manifest, '$.legacy_text_from')) "
+                                "AND a.raw_text IS NOT NULL AND length(trim(a.raw_text)) > 0)")
+            base = "FROM publications p WHERE p.representative_revision_id LIKE 'legacy:%' AND p.publication_id LIKE 'legacy_pub_%'"
+            cond = " AND (" + " OR ".join(readable) + ")" if readable else " AND false"
+            if publication_ids is None:
+                rows = con.execute(f"SELECT p.publication_id {base}{cond} ORDER BY 1").fetchall()
+                return [r[0] for r in rows], [], []
+            wanted = list(dict.fromkeys(publication_ids))  # caller's order, deduplicated
+            marks = ",".join("?" * len(wanted))
+            legacy = {r[0] for r in con.execute(f"SELECT p.publication_id {base} AND p.publication_id IN ({marks})", wanted).fetchall()}
+            readable_ids = {r[0] for r in con.execute(f"SELECT p.publication_id {base}{cond} AND p.publication_id IN ({marks})", wanted).fetchall()}
+        return ([p for p in wanted if p in readable_ids], sorted(legacy - readable_ids), sorted(set(wanted) - legacy))
+
+    def _legacy_text(self, publication_id: str) -> str | None:
+        from .corpus import _legacy_raw_text
+
+        with self._corpus()._read_connection() as con:
+            text = _legacy_raw_text(con, publication_id)
+        return text if text and text.strip() else None
+
+    def _target_revision(self, database: Any, publication_id: str, sha: str | None = None) -> str | None:
+        """A live target revision of this pub, optionally with this text sha. Not live: removed, not_a_paper,
+        recorded 'undone' in the run DB, or 'retired' in the corpus (the corpus decides, whatever the run DB says)."""
+        query = """SELECT r.revision_id FROM revisions r JOIN sources s ON s.source_id = r.source_id
+                   WHERE r.target_publication_id = ? AND r.status NOT IN ('removed', 'not_a_paper')
+                     AND r.revision_id NOT IN (SELECT revision_id FROM finalize_outcomes WHERE outcome = 'undone')"""
+        params: list[Any] = [publication_id]
+        if sha is not None:
+            query += " AND s.sha256 = ?"
+            params.append(sha)
+        ids = [r[0] for r in database.execute(query + " ORDER BY r.created_at DESC", params).fetchall()]
+        if not ids:
+            return None
+        retired: set[str] = set()
+        if self.settings.corpus_database.exists():
+            with self._corpus()._read_connection() as con:
+                if schema_version(con) >= 10:
+                    marks = ",".join("?" * len(ids))
+                    retired = {r[0] for r in con.execute(
+                        f"SELECT revision_id FROM publication_revisions WHERE status = 'retired' AND revision_id IN ({marks})", ids).fetchall()}
+        return next((i for i in ids if i not in retired), None)
+
+    def _import_legacy_target(self, publication_id: str, text: str, run_id: str) -> str:
+        """Create the run-DB revision (no inbox file) carrying the legacy text, plus its structure task."""
+        content = text.encode("utf-8")
+        digest = sha256(content)
+        with self._database() as database:
+            existing = self._target_revision(database, publication_id, digest)
+            if existing is not None:
+                return existing
+        with self._corpus()._read_connection() as con:
+            legacy_revision = con.execute(
+                "SELECT representative_revision_id FROM publications WHERE publication_id = ?", [publication_id]
+            ).fetchone()[0]
+        revision_id = self._identifier("rev")
+        source_id, ingest_id = self._identifier("src"), run_id
+        normalized = addressed_view(self._normalize(text))
+        meta = json.dumps({"kind": "legacy_rerun", "publication_id": publication_id, "legacy_revision_id": legacy_revision}, sort_keys=True)
+        self.store.write_once_text(revision_id, "raw.txt", text)
+        self.store.write_once_text(revision_id, "source.meta.json", meta)
+        self.store.write_once_text(revision_id, "normalized.txt", normalized)
+        with self._database() as database:
+            known = database.execute("SELECT source_id FROM sources WHERE sha256 = ?", [digest]).fetchone()
+            if known:
+                source_id = known[0]
+            else:
+                database.execute(
+                    "INSERT INTO sources(source_id, sha256, source_name, byte_count) VALUES (?, ?, ?, ?)",
+                    [source_id, digest, f"legacy:{publication_id}", len(content)],
+                )
+            database.execute(
+                """INSERT INTO revisions(revision_id, source_id, ingest_id, extractor, extractor_version,
+                       page_count, source_complete, status, target_publication_id)
+                   VALUES (?, ?, ?, 'legacy_rerun', '1', 0, true, 'processing', ?)""",
+                [revision_id, source_id, ingest_id, publication_id],
+            )
+            task_id = self._task_id(database)
+            database.execute(
+                """INSERT INTO tasks(task_id, revision_id, stage, state, max_attempts, phase,
+                       input_artifact, output_artifact, input_sha256, prompt_sha256)
+                   VALUES (?, ?, 'structure', 'pending', ?, 'main',
+                           'normalized.txt', 'normalized.structure.txt', ?, ?)""",
+                [task_id, revision_id, _MAX_ATTEMPTS, sha256(normalized.encode()), sha256(self._prompt("structure").encode())],
+            )
+            database.execute("INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)", [run_id, task_id])
+        return revision_id
+
+    def import_legacy_target(self, publication_id: str, run_id: str | None = None) -> str:
+        """Import one legacy pub's text as a target-mode revision (idempotent); returns its revision id."""
+        candidates, _, _ = self._legacy_targets([publication_id])
+        text = self._legacy_text(publication_id) if publication_id in candidates else None
+        if not text:
+            raise ValidationError(f"{publication_id}: not a legacy publication with readable text")
+        if run_id is None:
+            run_id = self._identifier("run")
+        with self._database() as database:
+            database.execute(
+                "INSERT INTO ingest_runs(run_id, scan_complete) VALUES (?, true) ON CONFLICT (run_id) DO NOTHING", [run_id]
+            )
+        return self._import_legacy_target(publication_id, text, run_id)
+
+    def legacy_rerun(
+        self,
+        publication_ids: list[str] | None = None,
+        limit: int | None = None,
+        autopilot: bool = True,
+        dispatch: str = "server",
+    ) -> dict[str, Any]:
+        if dispatch not in {"host", "server"}:
+            raise ValidationError('dispatch must be "server" or "host"')
+        policy = self._ap_policy_arg({"hold_probable_links": False} if autopilot else None, dispatch)
+        candidates, no_text, missing = self._legacy_targets(publication_ids)
+        skipped: list[dict[str, str]] = [{"publication_id": p, "reason": "not a legacy publication"} for p in missing]
+        skipped += [{"publication_id": p, "reason": "no readable text"} for p in no_text]
+        chosen: list[tuple[str, str]] = []
+        with self._database() as database:
+            for pub in candidates:
+                if limit is not None and len(chosen) >= limit:
+                    break
+                if self._target_revision(database, pub) is not None:
+                    skipped.append({"publication_id": pub, "reason": "re-run already in flight"})
+                    continue
+                text = self._legacy_text(pub)
+                if text is None:
+                    skipped.append({"publication_id": pub, "reason": "no readable text"})
+                else:
+                    chosen.append((pub, text))
+        if not chosen:
+            return {"run_id": None, "revision_ids": [], "skipped": skipped}
+        run_id = self._identifier("run")
+        with self._database() as database:
+            database.execute("INSERT INTO ingest_runs(run_id, scan_complete) VALUES (?, true)", [run_id])
+            if policy is not None:
+                self.ap_store_policy(database, run_id, policy)
+        revisions = [self._import_legacy_target(pub, text, run_id) for pub, text in chosen]
+        with self._database() as database:
+            self._plan_pending_matching(database, run_id, only_run=False)
+        reply: dict[str, Any] = {"run_id": run_id, "revision_ids": revisions, "skipped": skipped}
+        if dispatch == "server":
+            self.register_server_run(run_id)
+            if policy is not None:
+                reply = self.ap_reply(reply, run_id)
+        else:
+            self.set_run_mode(run_id, "host")
+            reply["next"] = "host dispatch: ingest_status(run_id) lists ready tasks"
+        return reply
+
+    def legacy_rerun_undo(self, publication_ids: list[str]) -> dict[str, Any]:
+        """Switch pubs back to their legacy text; the new revision is retired, nothing deleted."""
+        results: dict[str, Any] = {}
+        for pub in publication_ids:
+            try:
+                with self._corpus()._read_connection() as con:
+                    row = con.execute(
+                        "SELECT representative_revision_id FROM publications WHERE publication_id = ?", [pub]
+                    ).fetchone()
+                if row is None:
+                    raise ValidationError("unknown publication")
+                revision_id = row[0]
+                with self._database() as database:
+                    target = database.execute(
+                        "SELECT target_publication_id FROM revisions WHERE revision_id = ?", [revision_id]
+                    ).fetchone()
+                tracked = bool(target)
+                if tracked and target[0] != pub:
+                    raise ValidationError(f"representative {revision_id} is not a legacy re-run revision")
+                if not tracked:  # transplanted from a copy: the run DB never saw it; the corpus row decides
+                    with self._corpus()._read_connection() as con:
+                        origin = con.execute(
+                            "SELECT json_extract_string(provenance, '$.origin') FROM publication_revisions "
+                            "WHERE publication_id = ? AND revision_id = ?", [pub, revision_id],
+                        ).fetchone()
+                    if not origin or origin[0] != "legacy_rerun":
+                        raise ValidationError(f"representative {revision_id} is not a legacy re-run revision")
+                from .corpus import undo_target_revision
+
+                with self._corpus()._connection() as con:
+                    result = undo_target_revision(con, pub, revision_id)
+                if not result.get("undone"):
+                    results[pub] = {"ok": False, "revision_id": revision_id, "result": result}
+                    continue
+                if not tracked:
+                    results[pub] = {"ok": True, "revision_id": revision_id, "result": result, "run_db": "not tracked"}
+                    continue
+                with self._database() as database:
+                    database.execute("DELETE FROM finalize_outcomes WHERE revision_id = ? AND outcome = 'undone'", [revision_id])
+                    database.execute(
+                        "INSERT INTO finalize_outcomes(revision_id, outcome, detail) VALUES (?, 'undone', CAST(? AS JSON))",
+                        [revision_id, json.dumps({"publication_id": pub})],
+                    )
+                results[pub] = {"ok": True, "revision_id": revision_id, "result": result}
+            except Exception as exc:
+                results[pub] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"results": results}
+
+    def identity_review(
+        self, dry_run: bool = True, dispatch: str = "host", autopilot: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Dry run: band/queue report, writes nothing. Otherwise start the
+        maintenance run: store candidates and auto decisions, one task per
+        20 llm-queue pairs."""
+        from . import identity_review as ir
+
+        policy = self._ap_policy_arg(autopilot, dispatch) if not dry_run else None
+        if not self.settings.corpus_database.exists():
+            raise ValidationError("no corpus database")
+        with self._corpus()._read_connection() as connection:
+            items = list(ir.collect_candidates(connection))
+        queues: dict[str, int] = {}
+        bands: dict[str, int] = {}
+        routes: dict[str, int] = {}
+        flags: dict[str, int] = {}
+        for item in items:
+            queues[item["queue"]] = queues.get(item["queue"], 0) + 1
+            bands[item["band"]] = bands.get(item["band"], 0) + 1
+            routes[item["route"]] = routes.get(item["route"], 0) + 1
+            for flag in item.get("flags") or ():
+                flags[flag] = flags.get(flag, 0) + 1
+        llm = [item for item in items if item["queue"] == "llm"]
+        report = {
+            "pairs": len(items),
+            "queues": queues,
+            "bands": bands,
+            "routes": routes,
+            "flags": flags,
+            "escalate_if_not_same": sum(1 for i in items if i.get("escalate_if_not_same")),
+            "high_impact": sum(1 for i in items if i.get("high_impact")),
+            "llm_tasks": -(-len(llm) // _IDENTITY_SHARD),
+        }
+        if dry_run:
+            report["dry_run"] = True
+            return report
+        if not items:
+            return {**report, "run_id": None, "next": "nothing to review"}
+        token = self._identifier("im")[3:]
+        run_id = "run_" + token
+        revision_id = "rev_maint_identity_" + token
+        batch_id = "identity_" + run_id
+        prompt_sha = sha256(self._prompt("identity_review").encode())
+        with self._database() as database:
+            source_id = "src_maint_identity_" + token
+            database.execute(
+                "INSERT INTO sources(source_id, sha256, source_name, byte_count) VALUES (?, ?, 'identity-review', 0)",
+                [source_id, sha256(revision_id.encode())],
+            )
+            database.execute(
+                """INSERT INTO revisions(revision_id, source_id, ingest_id, extractor,
+                       extractor_version, page_count, source_complete, status)
+                   VALUES (?, ?, ?, 'identity_review', '1', 0, true, 'maintenance')""",
+                [revision_id, source_id, run_id],
+            )
+            database.execute(
+                "INSERT INTO ingest_runs(run_id, scan_complete) VALUES (?, true)", [run_id]
+            )
+            if policy is not None:
+                self.ap_store_policy(database, run_id, policy)
+            for item in items:
+                a, b = item["a"], item["b"]
+                database.execute(
+                    """INSERT INTO identity_candidates(revision_id, pair_id, a, b, route,
+                           band, queue, features, flags, sides, high_impact, escalate_if_not_same)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON),
+                               CAST(? AS JSON), CAST(? AS JSON), ?)""",
+                    [
+                        revision_id, item["pair_id"], self._identity_key(a), self._identity_key(b),
+                        item["route"], item["band"], item["queue"],
+                        json.dumps(item.get("features") or {}, default=str),
+                        json.dumps(list(item.get("flags") or ())),
+                        json.dumps({"a": a, "b": b} if isinstance(a, dict) else {}, default=str),
+                        json.dumps(list(item.get("high_impact") or ())),
+                        bool(item.get("escalate_if_not_same")),
+                    ],
+                )
+                auto = item.get("auto_decision")
+                if item["queue"] == "auto" and auto:
+                    database.execute(
+                        """INSERT INTO identity_decisions(revision_id, pair_id, decision,
+                               confidence, reason, origin) VALUES (?, ?, ?, ?, ?, 'auto')""",
+                        [revision_id, item["pair_id"], auto["decision"],
+                         auto.get("confidence"), auto.get("reason")],
+                    )
+            for first in range(0, len(llm), _IDENTITY_SHARD):
+                stage = f"identity_review:{first // _IDENTITY_SHARD + 1:04d}"
+                task_id = self._task_id(database)
+                database.execute(
+                    """INSERT INTO tasks(task_id, revision_id, stage, state, max_attempts,
+                           phase, prompt_sha256)
+                       VALUES (?, ?, ?, 'pending', ?, 'main', ?)""",
+                    [task_id, revision_id, stage, _MAX_ATTEMPTS, prompt_sha],
+                )
+                database.execute(
+                    "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)", [run_id, task_id]
+                )
+                shard = llm[first : first + _IDENTITY_SHARD]
+                _, handles = ir.build_payload(shard, with_text=False)
+                for ordinal, (handle, pair_id) in enumerate(handles.items()):
+                    database.execute(
+                        """INSERT INTO identity_assignments(revision_id, stage, pair_id, handle, ordinal)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        [revision_id, stage, pair_id, handle, ordinal],
+                    )
+        reply: dict[str, Any] = {
+            **report,
+            "run_id": run_id,
+            "revision_id": revision_id,
+            "batch_id": batch_id,
+        }
+        if dispatch == "server":
+            self.register_server_run(run_id)
+            reply["next"] = (
+                "poll ingest_continue(run_id, [], wait_seconds=90) until done; "
+                "then review_detail(revision_id, view='identity'), identity_review_decide, "
+                "identity_review_apply(run_id)"
+            )
+            if policy is not None:
+                reply = self.ap_reply(reply, run_id)
+        else:
+            self.set_run_mode(run_id, "host")
+            reply["next"] = "host dispatch: ingest_status(run_id) lists ready tasks (stage identity_review)"
+        return reply
+
+    def _identity_pairs(
+        self, database: Any, revision_id: str, stage: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Stored candidates as pair dicts (a/b sides, features, flags); a stage
+        restricts to that shard in handle order and adds ``handle``."""
+        if stage is None:
+            rows = database.execute(
+                """SELECT pair_id, a, b, route, band, queue, features, flags, sides,
+                          high_impact, escalate_if_not_same, NULL
+                   FROM identity_candidates WHERE revision_id = ? ORDER BY pair_id""",
+                [revision_id],
+            ).fetchall()
+        else:
+            rows = database.execute(
+                """SELECT c.pair_id, c.a, c.b, c.route, c.band, c.queue, c.features, c.flags,
+                          c.sides, c.high_impact, c.escalate_if_not_same, s.handle
+                   FROM identity_assignments s JOIN identity_candidates c
+                     ON c.revision_id = s.revision_id AND c.pair_id = s.pair_id
+                   WHERE s.revision_id = ? AND s.stage = ? ORDER BY s.ordinal""",
+                [revision_id, stage],
+            ).fetchall()
+        pairs = []
+        for (pair_id, a, b, route, band, queue, features, flags, sides, impact, escalate, handle) in rows:
+            sides = self._json_value(sides) or {}
+            pairs.append(
+                {
+                    "pair_id": pair_id, "key_a": a, "key_b": b, "route": route, "band": band,
+                    "queue": queue, "features": self._json_value(features) or {},
+                    "flags": self._json_value(flags) or [], "high_impact": self._json_value(impact) or [],
+                    "escalate_if_not_same": bool(escalate), "handle": handle,
+                    "a": sides.get("a") or {"key": a}, "b": sides.get("b") or {"key": b},
+                }
+            )
+        return pairs
+
+    @staticmethod
+    def _identity_diagnostics(diagnostics: list[dict[str, Any]], *, can_retry: bool) -> list[dict[str, Any]]:
+        """Worker-facing diagnostics for decision lines. Their units are pair handles (or a line label), not
+        L<n> line numbers, so the shared line-run grouping cannot take them; each unit is listed on its own."""
+        rows = _worker_diagnostics(diagnostics, [], can_retry=can_retry, decision_lines=True)
+        for row in rows:
+            if "line" in row:
+                row["at"] = row.pop("line")
+        return _compact_diagnostics(rows)
+
+    def _identity_get_task(self, database: Any, task_id: str, row: tuple[Any, ...]) -> dict[str, Any]:
+        from . import identity_review as ir
+
+        revision_id, stage, attempts, maximum, reopened, open_token, open_expires = row
+        pairs = self._identity_pairs(database, revision_id, stage)
+        text, _ = ir.build_payload(pairs, with_text=True)
+        previous = database.execute(
+            "SELECT diagnostics FROM task_submissions WHERE task_id = ? AND outcome NOT IN ('released_on_report', 'declined_cannot_complete', 'reopened') ORDER BY attempt DESC, created_at DESC LIMIT 1",
+            [task_id],
+        ).fetchone()
+        if reopened:
+            token, expires = open_token, open_expires
+        else:
+            self.note_host_get_task(database, task_id)
+            token = secrets.token_urlsafe(32)
+            now = _utcnow()
+            expires = now + timedelta(seconds=self.settings.task_lease_seconds)
+            database.execute(
+                "UPDATE tasks SET state = 'running', input_sha256 = ?, claim_token = ?, claimed_at = ?, lease_expires_at = ?, offered_at = NULL WHERE task_id = ?",
+                [sha256(text.encode()), token, now, expires, task_id],
+            )
+        result: dict[str, Any] = {
+            "task_id": task_id,
+            "stage": "identity_review",
+            "attempt": attempts + 1,
+            "max_attempts": maximum,
+            "claim_token": token,
+            "lease_expires_at": _timestamp(expires),
+            "lease_seconds": self.settings.task_lease_seconds,
+            "lease_left": max(int((expires - _utcnow()).total_seconds()), 0),
+            "instructions": self._prompt(stage),
+            "response_format": "decision_lines",
+            "handles": [p["handle"] for p in pairs],
+            "assignment": text,
+            "next": {"action": "submit_decision_lines"},
+        }
+        if previous is not None:
+            diagnostics = self._json_value(previous[0])
+            result["previous_attempt"] = {
+                "diagnostics": self._identity_diagnostics(diagnostics, can_retry=True)
+            }
+        return result
+
+    def _identity_submit(
+        self,
+        database: Any,
+        task_id: str,
+        revision_id: str,
+        stage: str,
+        attempts: int,
+        maximum: int,
+        content: str,
+        failure_reason: str | None,
+    ) -> dict[str, Any]:
+        from . import identity_review as ir
+
+        attempt = attempts + 1
+        pairs = self._identity_pairs(database, revision_id, stage)
+        offered = {p["handle"]: p for p in pairs}
+        decisions, rejections = ir.validate_decisions(content, offered)
+        diagnostics = [item.as_dict() for item in rejections]
+        if failure_reason is not None:
+            decisions = {}
+            diagnostics = [{"code": "task_failed", "units": [], "reason": failure_reason[:500]}]
+        degraded = False
+        if diagnostics:
+            if attempt < maximum:
+                database.execute(
+                    """UPDATE tasks SET attempts = ?, state = 'running', accepted_content = ?,
+                           last_error_key = 'identity_decisions', offered_at = ? WHERE task_id = ?""",
+                    [attempt, content, _ATTEMPT_COUNTED, task_id],
+                )
+                self._record_submission(database, task_id, attempt, content, "retry_required", diagnostics)
+                return {
+                    "outcome": "retry_required",
+                    "attempt": attempt,
+                    "remaining_attempts": maximum - attempt,
+                    "diagnostics": self._identity_diagnostics(diagnostics, can_retry=True),
+                    "confirmable": False,
+                    "next": {
+                        "action": "resubmit_fragments",
+                        "instruction": "Resubmit the complete set of decision lines with the same claim_token; do not call get_task.",
+                        "next_call": None,
+                        "claim_token_invalidated": False,
+                    },
+                }
+            degraded = True
+            keep, _ = ir.validate_decisions(content, offered, require_coverage=False)
+            decisions = keep if failure_reason is None else {}
+        for pair in pairs:
+            handle = pair["handle"]
+            kept = decisions.get(handle)
+            if kept is None:
+                record = ("unsure", None, None, "degraded")
+            else:
+                record = (kept["decision"], kept["confidence"], kept["reason"], "worker")
+            database.execute(
+                """INSERT INTO identity_decisions(revision_id, pair_id, decision, confidence,
+                       reason, origin) VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (revision_id, pair_id) DO UPDATE SET decision = excluded.decision,
+                       confidence = excluded.confidence, reason = excluded.reason,
+                       origin = excluded.origin, created_at = now()
+                   WHERE identity_decisions.origin <> 'manual'""",
+                [revision_id, pair["pair_id"], *record],
+            )
+        state = "accepted_with_warnings" if degraded else "accepted"
+        database.execute(
+            """UPDATE tasks SET attempts = ?, state = ?, accepted_at = current_timestamp,
+                   accepted_content = ?, warning_count = ?, claim_token = NULL,
+                   claimed_at = NULL, lease_expires_at = NULL WHERE task_id = ?""",
+            [attempt, state, content, 1 if degraded else 0, task_id],
+        )
+        self._record_submission(database, task_id, attempt, content, state, diagnostics if degraded else [])
+        return {
+            "outcome": state,
+            "artifact": None,
+            "warnings": self._identity_diagnostics(diagnostics, can_retry=False) if degraded else [],
+            "next": {"action": "report_accepted", "next_call": None, "claim_token_invalidated": True},
+        }
+
+    def _identity_revision(self, database: Any, run_id: str) -> str:
+        row = database.execute(
+            "SELECT revision_id FROM revisions WHERE ingest_id = ? AND status = 'maintenance'",
+            [run_id],
+        ).fetchone()
+        if row is None:
+            raise ValidationError("unknown identity review run_id")
+        return row[0]
+
+    def identity_review_decide(
+        self, pair_id: str, decision: str, confidence: str | None = None,
+        reason: str | None = None, run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Manual decision for one pair of the (latest or given) identity run."""
+        from . import identity_review as ir
+
+        if decision not in {"same", "different", "unsure"}:
+            raise ValidationError("decision must be same, different or unsure")
+        if decision == "same":
+            if confidence not in {None, *ir.SAME_CONFIDENCES}:
+                raise ValidationError("confidence must be exact or probable")
+            reason = None
+        elif decision == "different":
+            if reason not in {None, *ir.DIFFERENT_REASONS}:
+                raise ValidationError("reason must be one of " + "|".join(ir.DIFFERENT_REASONS))
+            confidence = None
+        else:
+            confidence = reason = None
+        with self._database() as database:
+            rows = database.execute(
+                """SELECT c.revision_id FROM identity_candidates c
+                   JOIN revisions r ON r.revision_id = c.revision_id
+                   WHERE c.pair_id = ? AND (? IS NULL OR r.ingest_id = ?)
+                   ORDER BY r.created_at DESC, r.revision_id DESC LIMIT 1""",
+                [pair_id, run_id, run_id],
+            ).fetchall()
+            if not rows:
+                raise ValidationError("unknown pair_id")
+            revision_id = rows[0][0]
+            database.execute(
+                """INSERT INTO identity_decisions(revision_id, pair_id, decision, confidence,
+                       reason, origin) VALUES (?, ?, ?, ?, ?, 'manual')
+                   ON CONFLICT (revision_id, pair_id) DO UPDATE SET decision = excluded.decision,
+                       confidence = excluded.confidence, reason = excluded.reason,
+                       origin = 'manual', created_at = now()""",
+                [revision_id, pair_id, decision, confidence, reason],
+            )
+        return {"pair_id": pair_id, "decision": decision, "origin": "manual"}
+
+    def _identity_records(self, database: Any, revision_id: str) -> tuple[list[dict[str, Any]], list[str]]:
+        """Decision records for apply plus the llm pairs still undecided."""
+        decided = {
+            row[0]: row[1:]
+            for row in database.execute(
+                "SELECT pair_id, decision, confidence, reason, origin FROM identity_decisions WHERE revision_id = ?",
+                [revision_id],
+            ).fetchall()
+        }
+        records: list[dict[str, Any]] = []
+        undecided: list[str] = []
+        for pair in self._identity_pairs(database, revision_id):
+            found = decided.get(pair["pair_id"])
+            decision, confidence, reason, origin = found if found else (None, None, None, None)
+            if origin != "manual":
+                if pair["queue"] == "llm" and found is None:
+                    undecided.append(pair["pair_id"])
+                    continue
+                if pair["queue"] == "human" or found is None:
+                    decision, confidence, reason, origin = "unsure", None, None, "auto"
+                elif pair["queue"] == "llm" and pair["escalate_if_not_same"] and decision != "same":
+                    decision, confidence, reason = "unsure", None, None
+            records.append(
+                {
+                    "pair_id": pair["pair_id"], "a": pair["key_a"], "b": pair["key_b"],
+                    "route": pair["route"], "band": pair["band"], "decision": decision,
+                    "confidence": confidence, "reason": reason, "origin": origin,
+                    "features": pair["features"],
+                }
+            )
+        return records, undecided
+
+    def identity_review_apply(self, run_id: str, dry_run: bool = False) -> dict[str, Any]:
+        """Write the run's decisions to the corpus (link-only, one batch)."""
+        with self._database() as database:
+            revision_id = self._identity_revision(database, run_id)
+            records, undecided = self._identity_records(database, revision_id)
+        if undecided:
+            raise ValidationError(
+                f"{len(undecided)} llm pairs undecided; finish the run first (ingest_continue)"
+            )
+        batch_id = "identity_" + run_id
+        counts = self._corpus().apply_identity_batch(records, batch_id=batch_id, dry_run=dry_run)
+        if not dry_run:
+            with self._database() as database:
+                database.execute("DELETE FROM identity_batches WHERE batch_id = ?", [batch_id])
+                database.execute(
+                    "INSERT INTO identity_batches(batch_id, run_id, revision_id, state, result) VALUES (?, ?, ?, 'applied', CAST(? AS JSON))",
+                    [batch_id, run_id, revision_id, json.dumps(counts, default=str)],
+                )
+        return {"batch_id": batch_id, "dry_run": dry_run, "decisions": len(records), "counts": counts}
+
+    def identity_review_undo(self, batch_id: str, dry_run: bool = False) -> dict[str, Any]:
+        """Supersede everything the batch wrote (relations, re-pointed links, new pubs)."""
+        counts = self._corpus().undo_identity_batch(batch_id, dry_run=dry_run)
+        if not dry_run:
+            with self._database() as database:
+                database.execute(
+                    "UPDATE identity_batches SET state = 'undone' WHERE batch_id = ?", [batch_id]
+                )
+        return {"batch_id": batch_id, "dry_run": dry_run, "counts": counts}
+
+    def _identity_view(self, database: Any, revision_id: str) -> dict[str, Any]:
+        """Human queue of one identity run, one compact line per pair."""
+        decided = {
+            row[0]: row[1:]
+            for row in database.execute(
+                "SELECT pair_id, decision, confidence, reason, origin FROM identity_decisions WHERE revision_id = ?",
+                [revision_id],
+            ).fetchall()
+        }
+        lines: list[str] = []
+        counts: dict[str, int] = {}
+        for pair in self._identity_pairs(database, revision_id):
+            found = decided.get(pair["pair_id"])
+            decision, _c, _r, origin = found if found else (None, None, None, None)
+            if origin == "manual":
+                continue
+            why = None
+            if pair["queue"] == "human":
+                why = "human"
+            elif decision == "unsure":
+                why = "degraded" if origin == "degraded" else "unsure"
+            elif pair["escalate_if_not_same"] and decision not in {None, "same"}:
+                why = "escalate"
+            elif pair["queue"] == "llm" and decision is None:
+                why = "undecided"
+            if why is None:
+                continue
+            counts[why] = counts.get(why, 0) + 1
+            f = pair["features"]
+            lines.append(
+                f"{pair['pair_id']} {why} {decision or '-'} {pair['band']} "
+                f"sim={f.get('title_sim', '-')} edges={f.get('edges', '-')} "
+                f"flags={','.join(pair['flags']) or '-'}"
+            )
+        return {"revision_id": revision_id, "view": "identity", "counts": counts, "pairs": lines}
 
     def _plan_matching(
         self,
@@ -3795,6 +6346,8 @@ class IngestService:
             "summaries.json",
             "matches.json",
         )
+        if self._is_superseded(database, revision_id):
+            return False
         if not all(self.store.revision_path(revision_id, name).is_file() for name in names):
             return False
         front_matter = database.execute(
@@ -4070,7 +6623,7 @@ class IngestService:
         section_order = {
             section["section_id"]: ordinal
             for ordinal, section in enumerate(structure["sections"])
-            if section.get("role") not in {"references", "bibliography"}
+            if section.get("role") not in {"references", "bibliography", "front_matter"}
             and section.get("source_units")
         }
         seen_sections: set[str] = set()
@@ -4263,7 +6816,35 @@ class IngestService:
             return result, candidate
         return None, working
 
+    def _renew_claim(
+        self, task_id: str, claim_token: str, database: Any = None
+    ) -> int | None:
+        """Auto-renew: extend a live claim by a full lease (never past the
+        per-attempt cap); returns seconds left, or None for a stale claim."""
+        if database is None:
+            with self._database() as opened:
+                return self._renew_claim(task_id, claim_token, opened)
+        row = database.execute(
+            "SELECT state, claim_token, lease_expires_at, claimed_at FROM tasks WHERE task_id = ?",
+            [task_id],
+        ).fetchone()
+        if row is None or not self._valid_claim(*row[:3], claim_token):
+            return None
+        now = _utcnow()
+        expires = now + timedelta(seconds=self.settings.task_lease_seconds)
+        if row[3] is not None:
+            expires = min(expires, row[3] + timedelta(seconds=self.settings.max_attempt_seconds))
+        if expires > row[2]:
+            database.execute(
+                "UPDATE tasks SET lease_expires_at = ? WHERE task_id = ?",
+                [expires, task_id],
+            )
+        else:
+            expires = row[2]
+        return max(int((expires - now).total_seconds()), 0)
+
     @_traced
+    @_capped
     def submit_task(
         self,
         task_id: str,
@@ -4271,6 +6852,24 @@ class IngestService:
         claim_token: str,
         confirm: bool = False,
         decline: dict[str, Any] | None = None,
+        failure_reason: str | None = None,
+    ) -> dict[str, Any]:
+        left = self._renew_claim(task_id, claim_token)
+        result = self._submit_task(
+            task_id, content, claim_token, confirm, decline, failure_reason
+        )
+        if left is not None and isinstance(result, dict):
+            result["lease_left"] = left
+        return result
+
+    def _submit_task(
+        self,
+        task_id: str,
+        content: str,
+        claim_token: str,
+        confirm: bool = False,
+        decline: dict[str, Any] | None = None,
+        failure_reason: str | None = None,
     ) -> dict[str, Any]:
         with self._database() as database:
             row = database.execute(
@@ -4301,6 +6900,11 @@ class IngestService:
                 prior_issues,
             ) = row
             kind = self._stage_kind(stage)
+            if decline is not None and content and content.strip():
+                raise ValidationError(
+                    "send either content or decline, not both; decline is only "
+                    "for giving up and discards content. No attempt was used."
+                )
             if decline is not None:
                 return self._decline_task(
                     database,
@@ -4311,7 +6915,14 @@ class IngestService:
                     maximum,
                     decline,
                 )
+            if kind == "identity_review":
+                return self._identity_submit(
+                    database, task_id, revision_id, stage, attempts, maximum,
+                    content, failure_reason,
+                )
             attempt = attempts + 1
+            if kind == "summaries":
+                content = self._apply_summary_patch(database, task_id, content)
             decoded_ranges = self._decode_ranges(scope_ranges)
             structured = kind in _STRUCTURED_KINDS
             lines_task = kind == "matching"
@@ -4363,6 +6974,16 @@ class IngestService:
                     waived,
                 )
 
+            if failure_reason is not None:
+                # Server-side settling of a failed task: take the degraded path.
+                validated = None
+                diagnostics = [
+                    {
+                        "code": "task_failed",
+                        "units": [],
+                        "reason": failure_reason[:500],
+                    }
+                ]
             fallback = False
             degraded = False
             if diagnostics:
@@ -4426,19 +7047,28 @@ class IngestService:
                         item.get("code") in CONFIRMABLE_CODES
                         for item in diagnostics
                     )
+                    # A retry keeps the claim (state stays running, same
+                    # token and lease); only an abort releases it.
+                    keep_claim = state == "retry_required"
                     database.execute(
                         """UPDATE tasks
                            SET attempts = ?, state = ?, accepted_content = ?,
                                last_error_key = ?, same_error_count = ?,
-                               claim_token = NULL, claimed_at = NULL,
-                               lease_expires_at = NULL, offered_at = NULL
+                               claim_token = CASE WHEN ? THEN claim_token END,
+                               claimed_at = CASE WHEN ? THEN claimed_at END,
+                               lease_expires_at = CASE WHEN ? THEN lease_expires_at END,
+                               offered_at = ?
                            WHERE task_id = ?""",
                         [
                             attempt,
-                            state,
+                            "running" if keep_claim else state,
                             working,
                             error_key,
                             repeats,
+                            keep_claim,
+                            keep_claim,
+                            keep_claim,
+                            _ATTEMPT_COUNTED if keep_claim else None,
                             task_id,
                         ],
                     )
@@ -4462,23 +7092,29 @@ class IngestService:
                             if structured or lines_task
                             else len(split_fragments(working))
                         ),
-                        "diagnostics": worker_diagnostics,
+                        "diagnostics": _compact_diagnostics(worker_diagnostics),
                         "confirmable": confirmable and state == "retry_required",
                         "next": {
                             "action": (
-                                "acquire_retry"
+                                "resubmit_fragments"
                                 if state == "retry_required"
                                 else "report_aborted"
                             ),
-                            "next_call": (
-                                {
-                                    "tool": "get_task",
-                                    "arguments": {"task_id": task_id},
-                                }
+                            "instruction": (
+                                (
+                                    'Resubmit only {"patch":...} with the corrected '
+                                    "blocks"
+                                    if structured
+                                    else "Resubmit only the listed fragments"
+                                )
+                                + " with the "
+                                "same claim_token; do not call get_task and "
+                                "do not re-read lines you already have."
                                 if state == "retry_required"
                                 else None
                             ),
-                            "claim_token_invalidated": True,
+                            "next_call": None,
+                            "claim_token_invalidated": state != "retry_required",
                         },
                     }
 
@@ -4744,12 +7380,14 @@ class IngestService:
                     if structured or lines_task
                     else len(split_fragments(working))
                 ),
-                "warnings": _worker_diagnostics(
-                    diagnostics,
-                    addressed_units(
-                        self.store.read_text(revision_id, input_artifact)
-                    ),
-                    can_retry=False,
+                "warnings": _compact_diagnostics(
+                    _worker_diagnostics(
+                        diagnostics,
+                        addressed_units(
+                            self.store.read_text(revision_id, input_artifact)
+                        ),
+                        can_retry=False,
+                    )
                 )
                 if fallback or degraded
                 else [],

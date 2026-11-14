@@ -29,11 +29,6 @@ EXPECTED_TOOLS = {
     "inbox_scan",
     "task_list_ready",
     "finalize_revision",
-    "corpus_publication",
-    "corpus_citations",
-    "corpus_summaries",
-    "corpus_analysis",
-    "corpus_search",
 }
 
 

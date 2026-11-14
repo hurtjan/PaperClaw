@@ -10,9 +10,8 @@ unparseable (an organisation or URL-only entry, a truncated line). Other fields
 are optional; omit uncertain ones rather than guessing.
 
 Use only the four task MCP tools on this task ID. Call `get_task(task_id)` once
-per attempt, read the allowed ranges with `read_task_lines` in windows of at
-most 200 lines, and renew the lease before it expires. Each read must fit
-entirely inside one allowed range; read multiple ranges one at a time.
+per attempt, read the allowed ranges with `read_task_lines`, and renew the lease
+before it expires.
 
 Example:
 
@@ -46,8 +45,10 @@ Rules:
 - Do not add, remove, rename, or move `<pc-bib>` markers or their IDs, and never
   repeat a `pc-*` marker already in the source; add only the field markers above.
 - Copy the complete entry exactly, including Markdown punctuation and URLs.
-- Valid fragments are retained between attempts. On retry, submit only unresolved
-  or corrected fragments; do not resubmit accepted fragments.
+- Valid fragments are retained between attempts. On `retry_required` keep the same
+  `claim_token` (do not call `get_task`, do not re-read lines you already have) and
+  resubmit only the corrected fragments. Submit only changed lines/fragments, never
+  echo the whole range or the `</pc-bibliography>` wrapper.
 - An empty submission is accepted with a warning; it is right only when no entry
   in this task prints a parseable author, year or title.
 
@@ -56,4 +57,6 @@ Rules:
 Always end by calling `submit_task`: with your answer, or, if you cannot
 complete the task, with `decline={"code": ..., "reason": "<short why>"}` and
 content `""`. Never stop without submitting.
-The decline code here is `cannot_complete`. A decline ends your claim.
+The decline code here is `cannot_complete`. A decline ends your claim and is only for giving up: never send content together with a decline (that call is an error; send either one).
+
+Reading: `get_task` returns the first read after its JSON line (`first_read`). `read_task_lines` replies are plain text: a `#task <id> lines a-b [next=N]` header, then one `L<n><TAB><text>` line per non-blank source line (blank lines are omitted, so a gap in the numbers means blank lines). A reply is cut at a line boundary to fit the size cap: when the header has `next=N`, call again from N. A read may span the gaps between allowed ranges (only allowed lines come back); lines outside the ranges are rejected as JSON `invalid_line_range`. Guidance: read each needed range once, in one turn (parallel calls). Never re-read lines you already have. Submit in the turn after your last read.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from .diagnostics import Diagnostic, ProposalValidationError, reject
 from .markup import TOKEN, invalid_markers, strip_markers
@@ -80,7 +81,88 @@ def _whitespace_matches(
     ]
 
 
-def canonical_substring(source: str, text: str) -> str | None:
+def _normalized(text: str) -> list[tuple[str, int, int]]:
+    """NFKC characters of ``text`` without whitespace or line-break hyphens.
+
+    Each entry carries the source span (start, end) of the character it came
+    from, so a match maps back onto the exact source slice.
+    """
+    result: list[tuple[str, int, int]] = []
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if character.isspace():
+            index += 1
+            continue
+        if character == "-":
+            lookahead = index + 1
+            while lookahead < len(text) and text[lookahead].isspace():
+                lookahead += 1
+            if "\n" in text[index + 1 : lookahead] and lookahead < len(text):
+                index = lookahead
+                continue
+        for folded in unicodedata.normalize("NFKC", character):
+            if not folded.isspace():
+                result.append((folded, index, index + 1))
+        index += 1
+    return result
+
+
+def _tolerant_matches(
+    source: str, plain: str, start: int, end: int
+) -> list[tuple[int, int]]:
+    """Source spans equal to ``plain`` up to ligatures, line-break hyphens and spaces."""
+    needle = "".join(item[0] for item in _normalized(plain))
+    if not needle:
+        return []
+    window = _normalized(source[start:end])
+    haystack = "".join(item[0] for item in window)
+    # NFKC may expand one source char into several; map haystack index to window entry
+    spans: list[tuple[int, int]] = []
+    position = haystack.find(needle)
+    while position >= 0:
+        last = position + len(needle) - 1
+        # Both ends must sit on a source-character boundary (not inside a ligature).
+        if (position == 0 or window[position - 1][1] != window[position][1]) and (
+            last == len(window) - 1 or window[last + 1][1] != window[last][1]
+        ):
+            spans.append((start + window[position][1], start + window[last][2]))
+        position = haystack.find(needle, position + 1)
+    return spans
+
+
+def _reanchor_tolerant(fragment: str, source: str, span: tuple[int, int]) -> str:
+    """Rebuild ``fragment`` with the exact source slice, markers re-placed."""
+    begin, finish = span
+    normalized = _normalized(source[begin:finish])
+    plain_chars = _normalized(strip_markers(fragment))
+    result: list[str] = []
+    cursor = begin
+    plain_offset = 0
+    fragment_offset = 0
+
+    def position(offset: int, closing: bool) -> int:
+        count = sum(1 for item in plain_chars if item[1] < offset)
+        if closing and count:
+            return begin + normalized[min(count, len(normalized)) - 1][2]
+        if count >= len(normalized):
+            return finish
+        return begin + normalized[count][1]
+
+    for match in TOKEN.finditer(fragment):
+        plain_offset += match.start() - fragment_offset
+        fragment_offset = match.end()
+        at = max(cursor, position(plain_offset, match.group("close") is not None))
+        result.append(source[cursor:at])
+        result.append(match.group(0))
+        cursor = at
+    result.append(source[cursor:finish])
+    return "".join(result)
+
+
+def canonical_substring(
+    source: str, text: str, *, first_occurrence: bool = False
+) -> str | None:
     """Return the unique source slice equal to ``text`` up to whitespace runs.
 
     Models cannot emit U+00A0 and collapse or alter whitespace runs, so a
@@ -93,9 +175,11 @@ def canonical_substring(source: str, text: str) -> str | None:
     if source.count(text) == 1:
         return text
     if source.count(text) > 1:
-        return None
+        return None if not first_occurrence else text
     matches = _whitespace_matches(source, text, 0, len(source))
-    if len(matches) != 1:
+    if not matches:
+        matches = _tolerant_matches(source, text, 0, len(source))
+    if len(matches) != 1 and not (first_occurrence and matches):
         return None
     return source[matches[0][0] : matches[0][1]]
 
@@ -259,6 +343,13 @@ def apply_fragments(
                         source, plain, search_start, window_end
                     )
                 ]
+            if not matches and allow_whitespace_variance:
+                matches = [
+                    (start, end, _reanchor_tolerant(piece, source, (start, end)))
+                    for start, end in _tolerant_matches(
+                        source, plain, search_start, window_end
+                    )
+                ]
             if not matches:
                 diagnostics.append(
                     Diagnostic(
@@ -268,7 +359,7 @@ def apply_fragments(
                         expected=source_text,
                         received=plain,
                         hint=(
-                            "Copy the visible source text; whitespace-only differences are tolerated."
+                            "Copy the visible source text; whitespace, ligature and line-break hyphen differences are tolerated."
                             if allow_whitespace_variance
                             else "Copy the visible source text exactly."
                         ),

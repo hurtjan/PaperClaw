@@ -2,10 +2,13 @@
 
 > **Last updated:** 2026-10-14
 >
-> **Current:** corpus schema v7, 492 tests passing (2026-10-14). New since
+> **Current:** corpus schema v8, 492 tests passing (2026-10-14). New since
 > 2026-10-10: front_matter stage, link-only reference matching, compact query
 > output, S2 pulling on request via s2_fetch, S2 citer stubs +
 > citation_edges source column, PageRank rank/related.
+>
+> **Publication removal:** coordinator tool `remove_publication` (dry run by default, backup, audit table
+> `publication_removals`, optional `repoint_to`; revision marked `removed`).
 >
 > **Reference linking (2026-10-10):** link-only forward matching, the corpus
 > schema v2 link layer, the legacy backfill, link commit in
@@ -772,33 +775,29 @@ No scan, issue model, preview, or controlled repair path exists.
 
 **State:** `implemented bounded read API`; standalone MCP wiring added
 
-The coordinator retains its existing literal publication search and
-publication, citation, summary, and analysis readback tools. The dedicated
-`paperclaw-query` server exposes `schema`, bounded read-only `sql` (default
-maximum 50 rows), `search` (default 20, capped at 100), `publication`,
-`citations`, `summaries`, and `analysis`; the same schema is available as the
-`paperclaw://schema` MCP resource. All methods read `Settings.corpus_database`.
+The dedicated `paperclaw-query` server exposes exactly `guide(topic)`,
+`run(script | [scripts], key, input)` and `start(label)`; the coordinator has
+no corpus readback tools. `run` executes read-only commands (`search`,
+`passages`, `read`, `outline`, `pub`, `refs`, `cited-by`, `rank`, `related`,
+`summaries`, `analysis`, `sql`, `schema`, session and `cite`/`check`) with pipe
+stages; the terminal twin is `paperclaw run`. Full text search uses the sidecar
+`data/search.duckdb` (`paperclaw index`). The `paperclaw-query` agent (haiku,
+`guide`/`run`/`start` only) does delegated lookups. All commands read
+`Settings.corpus_database` through the agent views.
 
-Example flow: call `search("climate", limit=10)`, select a returned
-`publication_id`, then call `publication(publication_id)`,
-`citations(publication_id)`, `summaries(publication_id)`, or
-`analysis(publication_id, kind="claim")`. For tabular exploration, inspect
-`schema` and run a bounded query such as
-`SELECT publication_id, title FROM publications LIMIT 10` with `max_rows=10`.
+Example flow: `guide()`, then `run("search climate --limit 10")`, select a
+returned `id`, then `run(["pub ID", "summaries ID"])`. For tabular exploration,
+`run("sql \"SELECT publication_id, title FROM papers LIMIT 10\"")`.
 The corpus database is opened read-only on each call, so the server may start
 before the corpus exists; calls fail with a missing-database error until
 finalization creates the file.
 
 Reference links are readable on a schema-v2 corpus:
-- **`citations`:** each occurrence carries its resolved
-  `target_publication_id`.
-- **`references(publication_id)`:** the bibliography with each entry's link,
-  or null. The coordinator mirror is `corpus_references`.
-- **`cited_by(publication_id, limit=200, include_contexts=False)`:** citing references through
-  accepted links, paginated (`limit` 1-1000). Compact by default: each row carries its `mentions`
-  (occurrence_id, purpose, stance). `include_contexts=true` returns `contexts` instead (context,
-  purpose, stance, claim, confidence), at most a fixed number per row. `by_purpose`/`by_stance`
-  count all judged mentions. The coordinator mirror is `corpus_cited_by` (same parameters).
+- **`citations ID`:** each occurrence carries its resolved `target_id`.
+- **`refs ID [--contexts]`:** the bibliography with each entry's link, or null.
+- **`cited-by ID [--limit N --contexts --printed-only]`:** citing publications
+  through accepted links (plus S2 rows); `--contexts` gives one row per mention
+  (purpose, stance, claim, text).
 
 On a v1 corpus these return null links or empty results and create nothing.
 The projection does not provide aliases, inferred relationships, bulk export,
@@ -850,9 +849,7 @@ per-worker tool isolation
 
 The coordinator registers `ingest`, `ingest_status`, `ingest_resume`,
 `ingest_continue`, `record_run_event`, `inbox_scan`, `task_list_ready`,
-`finalize_revision` (with optional `on_duplicate`), `corpus_publication`,
-`corpus_citations`, `corpus_references`, `corpus_cited_by`,
-`corpus_summaries`, `corpus_analysis`, and `corpus_search`. `ingest` takes
+`finalize_revision` (with optional `on_duplicate`). `ingest` takes
 `debug` (default true) and `isolation_waiver` (default false; see
 `orchestration`); the `ingest` and `inbox_scan` tool descriptions name stable
 PDF, Markdown, or text files. The task server registers exactly `get_task`, `read_task_lines`, `submit_task`, and
@@ -1043,6 +1040,7 @@ it asks every time) and `scripts/s2_fetch.py`; ingestion, matching, finalize and
 `paperclaw-query` never call it (query tools read the stored rows and add an
 `external` block to `publication` and `cited_by`). Key: `PAPERCLAW_S2_API_KEY` /
 `S2_API_KEY`; a 403 retries unauthenticated, 429/5xx back off from 5 s.
+S2 key: env PAPERCLAW_S2_API_KEY / S2_API_KEY, else paperclaw.local.yaml (s2_api_key: …, gitignored).
 Modes: `resolve` (publications by DOI batch, then title match with the forgiving
 rule: title agrees, nothing contradicts), `enrich_refs` (unlinked references),
 `forward` (citing papers; incremental by count: skipped when S2's citationCount equals the stored rows, else all pages are fetched, `force` always; unlinked references of corpus papers that
@@ -1070,6 +1068,8 @@ Validated on a copy of the live corpus: 8,586 citers -> 2,381 to existing public
 6,205 stubs; of 14,098 edges 1,889 printed-duplicate skipped, 3,295 s2 to existing, 8,914 s2
 to stub; 2,984 citers cite two or more seeds (1,693 stubs).
 
+Schema v8 (query output compaction): `publications.state` is `finalized` for published papers (was the workflow status; v8 backfills `ready_to_finalize*`). Query MCP tools return compact tables `{columns,rows}` (empty columns dropped, constants in `const`, scores 3 significant digits), `sql` rows are arrays, `analysis` payload is JSON, `schema()` is one line per table (`full=true` = JSON), `publication(full=true)` adds the manifest, an explicit `limit` caps chain input; coordinator tools return compact strings; query server instructions are a short pointer to `guide`.
+
 Schema v7 (S2 stores everything): `s2_records` and `s2_citing` gain `raw` (full S2 paper
 object) plus typed `oa_pdf_url`, `is_open_access`, `oa_status`, `venue`, `publication_date`,
 `publication_types`, `fields_of_study`, `reference_count`, `abstract`, `s2_url` (`s2_citing` also
@@ -1082,3 +1082,23 @@ re-fetches all fields for all stored S2 ids via POST /paper/batch. `publication(
 `cited_by` S2 rows show `oa_pdf_url` (preprints already used stub records).
 
 S2 preprints guard and pacing: `s2_fetch(mode="preprints")` refuses without `ids` (error "preprints needs ids") unless `all=true` (`--all` in `scripts/s2_fetch.py`); with `ids` (publication ids incl. `s2_<id>` stubs, or S2 ids) it downloads exactly those PDFs to `inbox/` and reports per id downloaded / no_oa_link / already_ingested / already_in_inbox / error. Request spacing is `PAPERCLAW_S2_MIN_INTERVAL` seconds (default 1.05, key or not; forwarded by `.mcp.json`); retry/backoff unchanged.
+
+Query CLI: `paperclaw` (`src/paperclaw_mcp/cli.py`, entry point in pyproject) is a read-only TSV/`--json` twin of the paperclaw-query tools over `QueryService`, plus `paperclaw cap` (60 lines / 6000 chars, overflow to `$TMPDIR/paperclaw/outN.tsv`). The MCP query server is unchanged; the CLI usage section lives in `prompts/query.md`.
+
+## Task payload cap and failed-task settling
+
+- Every task-tool reply is capped at `PAPERCLAW_MAX_TASK_PAYLOAD_CHARS` (default 16000). `get_task` for a citation_contexts or summaries task whose assignment is too large returns `assignment.paged` with line-window `pages`; `read_task_lines` then returns the page's slice of the assignment (`assignment`), cuts windows at a line boundary (`next_start`) and shrinks oversized strings with a truncation marker. No server-side task splitting; existing pending tasks page without re-creation.
+- A task that exhausts attempts (failure, `cannot_complete`, lease expiry) is accepted in degraded form on the next `ingest_continue`/`ingest_resume`; a `failed: <reason>` comment is stored in `revision_comments` and listed in `review[].comments`. `ingest()` may start a new run while older runs are unfinished. Coordinator replies are compact JSON strings (`shape_reply`: empty fields dropped, `next.instruction` only when the action changed); `review` is an overview table and the coordinator tool `review_detail(revision_id, task_id, code)` returns grouped issues, matches and comments (`full_review=true` for all revisions).
+- `PAPERCLAW_AUTO_FINALIZE=1` finalizes ready revisions through `finalize_revision`; failures become `failed: auto-finalize ...` comments (no retry).
+
+## Task payload cap, paging and shards
+
+- Reply cap default 45,000 chars (`PAPERCLAW_MAX_TASK_PAYLOAD_CHARS`), up to
+  `PAPERCLAW_MAX_PARALLEL_PAGES` (4) pages per turn. `instructions` are never shortened;
+  an oversized citations reference list becomes a `bibliography` page index
+  (`regions`, `ids_in_order`) read through `read_task_lines`; `omitted` names dropped parts.
+- Reads may cover any line (`context-only` header flag outside the task ranges); only
+  `allowed_ranges` accept markup.
+- Citation/summary shards are sized by `PAPERCLAW_WORKER_CONTEXT_TOKENS` (100,000): chars/3.5,
+  minus prompt and reference table, 15% margin, divided by a stage factor (2.0/1.2/1.3).
+- Real-paper fixture `tests/fixtures/real_papers/`; `tests/test_live_headless.py` is `-m live`.

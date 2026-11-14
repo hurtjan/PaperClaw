@@ -20,7 +20,7 @@ def test_ingest_returns_full_protocol_and_resume_matches(ingest_service: IngestS
         assert f"## {name}\n" in text
     for host in ("Claude Code", "Codex", "oh-my-pi"):
         assert f"### {host}\n" in text
-    assert ingest_service.ingest_resume(run["run_id"])["coordinator_instructions"] == text
+    assert ingest_service.ingest_resume(run["run_id"], instructions=True)["coordinator_instructions"] == text
     assert "coordinator_instructions" not in ingest_service.ingest_continue(run["run_id"], [])
     assert "coordinator_instructions" not in ingest_service.ingest_status(run["run_id"])
 

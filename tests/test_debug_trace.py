@@ -21,8 +21,7 @@ def test_run_debug_survives_restart_and_correlates_worker_calls(ingest_service: 
     restarted = IngestService(ingest_service.settings)
     task = restarted.get_task(task_id)
     result = restarted.read_task_lines(task_id, 1, 2, task["claim_token"])
-    assert result["start_line"] == 1
-    assert result["end_line"] == 2
+    assert result.startswith(f"#task {task_id} lines 1-2")
 
     trace = ingest_service.settings.run_debug_trace(run["run_id"]).read_text()
     events = [json.loads(line) for line in trace.splitlines()]
@@ -38,7 +37,7 @@ def test_run_debug_survives_restart_and_correlates_worker_calls(ingest_service: 
         assert response["payload"]["tool"] == request["payload"]["tool"]
     read_request = next(event for event in requests.values() if event["payload"]["tool"] == "read_task_lines")
     assert read_request["payload"]["arguments"]["task_id"] == task_id
-    assert results[read_request["request_id"]]["payload"]["result"]["paper_text"] == result["paper_text"]
+    assert results[read_request["request_id"]]["payload"]["result"] == result
     assert task["claim_token"] not in trace
 
 

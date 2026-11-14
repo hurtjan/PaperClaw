@@ -126,7 +126,7 @@ def test_rejected_waiver_is_traced_only_in_the_process_trace(tmp_path: Path) -> 
     ]
     request = next(event for event in events if event["event"] == "tool.request")
     assert request["run_id"] is None
-    assert request["payload"]["arguments"] == {"debug": True, "isolation_waiver": True}
+    assert request["payload"]["arguments"] == {"debug": True, "isolation_waiver": True, "dispatch": "host"}
     assert any(event["event"] == "tool.error" for event in events)
     assert sorted(path.name for path in service.settings.data.joinpath("debug").iterdir()) == [
         "trace.jsonl"

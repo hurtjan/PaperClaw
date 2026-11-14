@@ -104,7 +104,7 @@ def test_rematch_supersedes_stub_when_the_real_paper_is_ingested_and_hides_the_s
     query = QueryService(store.path)
     assert query.search("Outside")["total"] == 1
     with store._connection() as con:  # the real paper shows up later (different author spelling, no DOI)
-        con.execute("INSERT INTO publications VALUES ('pub_x', 'rev_x', 'Outside Paper', CAST(? AS JSON), 2023, 'x', '{}', current_timestamp, current_timestamp)",
+        con.execute("INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES ('pub_x', 'rev_x', 'Outside Paper', CAST(? AS JSON), 2023, 'x', '{}', current_timestamp, current_timestamp)",
                     [json.dumps(["Quux, Z."])])
         corpus_module.write_publication_keys(con, "pub_x", "Outside Paper", ["Quux, Z."], 2023)
     result = service.run("rematch")
@@ -157,7 +157,7 @@ def test_v5_database_migrates_additively_to_v6(tmp_path: Path) -> None:
         con.execute("INSERT INTO s2_citing(cited_publication_id, s2_id, title) VALUES ('pub_a', 'S2Q', 'Quiet Paper')")
     service, _ = _service(tmp_path, [])
     assert service.run("rematch")["citers"]["stubs_created"] == 1
-    assert _rows(store, "SELECT max(version) FROM corpus_schema") == [(7,)]
+    assert _rows(store, "SELECT max(version) FROM corpus_schema") == [(8,)]
     assert _rows(store, "SELECT source, cited_publication_id FROM citation_edges") == [("s2", "pub_a")]
     assert _rows(store, "SELECT count(*) FROM publications WHERE title = 'Quiet Paper'") == [(1,)]
 

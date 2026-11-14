@@ -76,7 +76,7 @@ def test_persons_match_only_on_equal_lastnames() -> None:
 
 def _write_corpus_pub(con: Any, pid: str, title: str, authors: list[str], year: int) -> None:
     con.execute(
-        "INSERT INTO publications VALUES (?, ?, ?, CAST(? AS JSON), ?, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
+        "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
         [pid, "rev_" + pid, title, json.dumps(authors), year],
     )
     write_publication_keys(con, pid, title, authors, year)
@@ -93,7 +93,7 @@ def test_blocking_query_finds_acronym_and_long_form_on_a_v4_corpus(tmp_path: Pat
             "SELECT first_author, first_author_alt FROM publication_keys WHERE publication_id = 'pub_long'"
         ).fetchone() == ("federalinstituteforgeosciencesandnaturalresources", "bgr")
     with store._read_connection() as con:
-        assert schema_version(con) == SCHEMA_VERSION == 7
+        assert schema_version(con) == SCHEMA_VERSION
     probe = [{"reference_id": "r", "title": "Unrelated words", "authors": ["BGR"], "year": 2012}]
     with store._read_connection() as con:
         ids = sorted(t["target_id"] for t in matching.fetch_corpus_targets(con, probe))
@@ -134,7 +134,7 @@ def _stale_v4_corpus(path: Path) -> None:
             ("pub_plain", "Plain Text", ["Ruhnau, O."], 2019, "ruhnau"),
         ):
             con.execute(
-                "INSERT INTO publications VALUES (?, ?, ?, CAST(? AS JSON), ?, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
+                "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
                 [pid, "rev_" + pid, title, json.dumps(authors), year],
             )
             con.execute(

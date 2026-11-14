@@ -239,10 +239,10 @@ def test_finalize_writes_judgment_columns_and_citations_return_them(tmp_path: Pa
     row = service.sql(
         "SELECT purpose, stance, claim, confidence, details FROM citation_contexts"
     )["rows"][0]
-    assert (row["purpose"], row["stance"], row["claim"], row["confidence"]) == (
+    assert tuple(row[:4]) == (
         "method", "supporting", "Uses A's method.", "high",
     )
-    assert "purpose" not in row["details"]
+    assert "purpose" not in row[4]
     [citation] = service.citations("pub_rev_1")
     assert citation["purpose"] == "method" and citation["claim"] == "Uses A's method."
     assert citation["context"]["current"]["text"] == "(A)"
@@ -352,8 +352,8 @@ def test_cited_by_compact_rows_and_context_cap_with_counts_over_all_rows(tmp_pat
                 [pub, f"rev_{number}", f"Citer {number}"],
             )
             con.execute(
-                "INSERT INTO bibliography_references VALUES (?, ?, 'bib_t', NULL, '{}', NULL, 'indexed', '{}')",
-                [f"ref_c{number}", pub],
+                "INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance, revision_id) VALUES (?, ?, 'bib_t', NULL, '{}', NULL, 'indexed', '{}', ?)",
+                [f"ref_c{number}", pub, f"rev_{number}"],
             )
             con.execute(
                 "INSERT INTO reference_links(link_id, reference_id, publication_id, method, origin, confidence, status) "
