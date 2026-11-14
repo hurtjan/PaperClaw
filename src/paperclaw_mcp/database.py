@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 import fcntl
 import threading
+import time
+from collections import deque
 from pathlib import Path
 
 import duckdb
@@ -400,21 +402,71 @@ def connect(path: Path) -> duckdb.DuckDBPyConnection:
     return connection
 
 
+_LOCK_WAITS: deque[float] = deque(maxlen=200)  # this process, last ~200 acquisitions
+_LOCK_HOLDS: deque[float] = deque(maxlen=200)
+_LOCK_COUNT = 0
+_TRACE = threading.local()  # per-thread lock use of the current tool call
+
+
+def lock_trace_reset() -> None:
+    _TRACE.acc = [0, 0.0, 0.0, 0.0]  # acquisitions, total wait, total hold, max wait
+
+
+def lock_trace_take() -> dict[str, float]:
+    n, wait, hold, wmax = getattr(_TRACE, "acc", [0, 0.0, 0.0, 0.0])
+    return {"n": n, "wait_ms": round(wait * 1000), "max_wait_ms": round(wmax * 1000), "hold_ms": round(hold * 1000)}
+
+
+def _pct(values: list[float], q: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(int(q * len(ordered)), len(ordered) - 1)] if ordered else 0.0
+
+
+def lock_stats_line() -> str:
+    """One line of rolling run-DB lock stats (flock wait and hold time) for this process."""
+    waits, holds = list(_LOCK_WAITS), list(_LOCK_HOLDS)
+    return (
+        f"db_lock n={_LOCK_COUNT} wait p50/p95 {_pct(waits, .5):.2f}/{_pct(waits, .95):.2f}s "
+        f"hold p50/p95 {_pct(holds, .5):.2f}/{_pct(holds, .95):.2f}s (last {len(waits)})"
+    )
+
+
 @contextmanager
 def locked_connection(path: Path):
     """Open one short-lived writer connection under a project-wide file lock."""
+    global _LOCK_COUNT
     lock_path = path.with_suffix(path.suffix + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as lock:
+        asked = time.monotonic()
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        connection = connect(path)
+        got = time.monotonic()
         try:
-            connection.execute("BEGIN TRANSACTION")
-            yield connection
-            connection.execute("COMMIT")
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
+            connection = connect(path)
+            try:
+                connection.execute("BEGIN TRANSACTION")
+                yield connection
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
         finally:
-            connection.close()
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            wait, hold = got - asked, time.monotonic() - got
+            _LOCK_WAITS.append(wait)
+            _LOCK_HOLDS.append(hold)
+            _LOCK_COUNT += 1
+            acc = getattr(_TRACE, "acc", None)
+            if acc is not None:
+                acc[0] += 1
+                acc[1] += wait
+                acc[2] += hold
+                acc[3] = max(acc[3], wait)
+            if wait > 2.0 or hold > 1.0:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "run DB lock: waited %.1f s, held %.1f s", wait, hold
+                )

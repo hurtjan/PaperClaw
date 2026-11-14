@@ -117,6 +117,7 @@ def _start(tmp_path, monkeypatch, papers, policy=None, **env):
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(dispatch, "BACKOFF_SECONDS", 0.2)
     monkeypatch.setattr(dispatch, "POLL_SECONDS", 0.2)
+    monkeypatch.setattr(dispatch, "MAINTAIN_SECONDS", 0.2)  # maintenance has its own thread now
     monkeypatch.setattr(dispatch, "STALL_SECONDS", 120.0)  # generous: loaded machines start workers slowly
     monkeypatch.delenv("PAPERCLAW_CORPUS_DATABASE", raising=False)
     monkeypatch.delenv("PAPERCLAW_AUTO_FINALIZE", raising=False)

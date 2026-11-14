@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .database import lock_stats_line
+
 DEFAULT_POLICY: dict[str, Any] = {
     "max_workers": 50,  # integer >= 1, no upper cap; set_policy changes it live (next tick)
     "hold_after_content": 2,  # content failures of one task before its revision holds
@@ -429,6 +431,15 @@ class AutopilotMixin:
         """The dispatcher skipped a row ready_tasks stamped as offered: make it offerable again."""
         with self._database() as database:  # type: ignore[attr-defined]
             database.execute("UPDATE tasks SET offered_at = NULL WHERE task_id = ?", [task_id])
+
+    def ap_unoffer_many(self, task_ids: list[str]) -> None:
+        """ap_unoffer for several rows in one connection."""
+        if not task_ids:
+            return
+        with self._database() as database:  # type: ignore[attr-defined]
+            database.execute(
+                f"UPDATE tasks SET offered_at = NULL WHERE task_id IN ({','.join('?' * len(task_ids))})", list(task_ids)
+            )
 
     def ap_record_infra(self, run_id: str, task_id: str, code: str, reason: str) -> None:
         """A launch that never claimed its task: an infra failure on the task's record."""
@@ -1002,7 +1013,7 @@ class AutopilotMixin:
                 ).fetchall()]
             return {"runs": [self._ap_short(self.ap_status(i)) for i in ids]}
         self._ap_require(run_id)
-        return self._ap_short(self.ap_status(run_id))
+        return {**self._ap_short(self.ap_status(run_id)), "db_lock": lock_stats_line()}
 
     @staticmethod
     def _ap_short(status: dict[str, Any]) -> dict[str, Any]:

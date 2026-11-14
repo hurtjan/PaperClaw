@@ -35,7 +35,7 @@ from .citations import accept_citation_contexts, accept_citations
 from .config import Settings, env_value
 from . import matching
 from .corpus import CorpusStore, schema_version
-from .database import locked_connection
+from .database import lock_trace_reset, lock_trace_take, locked_connection
 from .debug import append_trace
 from .dispatch import ServerModeMixin
 from .rerun import RerunMixin
@@ -982,6 +982,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 run_id=run_id,
                 request_id=request_id,
             )
+        lock_trace_reset()
         try:
             result = operation()
         except BaseException as exc:
@@ -990,6 +991,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                     path,
                     "tool.error",
                     {
+                        "db_lock": lock_trace_take(),
                         "tool": tool,
                         "error": {"type": type(exc).__name__, "message": str(exc)},
                     },
@@ -1001,7 +1003,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             append_trace(
                 path,
                 "tool.result",
-                {"tool": tool, "result": result},
+                {"tool": tool, "result": result, "db_lock": lock_trace_take()},
                 run_id=run_id,
                 request_id=request_id,
             )
@@ -4001,8 +4003,8 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @_traced
     def ready_tasks(
-        self, run_ids: list[str] | None = None, limit: int | None = None
-    ) -> list[dict[str, str]]:
+        self, run_ids: list[str] | None = None, limit: int | None = None, with_counts: bool = False
+    ) -> list[dict[str, Any]]:
         """Ready tasks not offered recently, paper by paper (oldest revision first); marks the returned ones offered.
         `run_ids` restricts to those runs, `limit` caps (and marks) the first n."""
         with self._database() as database:
@@ -4031,8 +4033,16 @@ class IngestService(ServerModeMixin, RerunMixin):
                     "UPDATE tasks SET offered_at = ? WHERE task_id = ?",
                     [now, row[1]],
                 )
+            subs: dict[str, int] = {}
+            if with_counts and rows:  # the dispatcher's launch-time counters, in this same connection
+                ids = [row[1] for row in rows]
+                subs = dict(database.execute(
+                    f"SELECT task_id, count(*) FROM task_submissions WHERE task_id IN ({','.join('?' * len(ids))}) GROUP BY task_id",
+                    ids,
+                ).fetchall())
         return [
             {
+                **({"attempts0": row[6], "subs0": subs.get(row[1], 0)} if with_counts else {}),
                 "run_id": row[0],
                 "task_id": row[1],
                 "revision_id": row[2],

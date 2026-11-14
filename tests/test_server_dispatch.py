@@ -304,3 +304,83 @@ def test_exited_workers_whose_grandchildren_hold_the_pipe_are_reaped_at_once(tmp
                 os.killpg(pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def _stub_dispatcher(tmp_path, ended, **service_extra):
+    from types import SimpleNamespace
+
+    from paperclaw_mcp import dispatch
+
+    settings = SimpleNamespace(
+        worker_stall_seconds=600.0, data=tmp_path, root=tmp_path, max_workers=50, claude_bin="/usr/bin/true",
+        corpus_database=tmp_path / "c.duckdb", task_lease_seconds=60,
+    )
+    service = SimpleNamespace(
+        settings=settings, ap_policy=lambda run_id: {"max_workers": 50}, ap_active=lambda run_id: True,
+        task_snapshot=lambda task_id: ("running", 1), submission_count=lambda task_id: 0,
+        worker_ended=lambda run_id, task_id, outcome, agent, code=None: ended.append((task_id, outcome)) or "accepted",
+        **service_extra,
+    )
+    return dispatch.Dispatcher(service)
+
+
+def test_launch_makes_no_per_item_database_calls(tmp_path) -> None:
+    ended: list = []
+    calls: list = []
+
+    def forbidden(name):
+        def fail(*args, **kwargs):
+            raise AssertionError(f"per-item DB call: {name}")
+        return fail
+
+    items = [
+        {"run_id": "r", "task_id": f"t{i}", "revision_id": "v", "stage": "summaries", "phase": "",
+         "worker_agent": "paperclaw-worker-mini", "worker_instruction": "x", "attempts0": 0, "subs0": 0}
+        for i in range(12)
+    ]
+    disp = _stub_dispatcher(
+        tmp_path, ended,
+        ready_tasks=lambda run_ids, limit, with_counts=False: items,
+        ap_unoffer=forbidden("ap_unoffer"),
+        ap_unoffer_many=lambda ids: calls.append(list(ids)),
+    )
+    disp.service.task_snapshot = forbidden("task_snapshot")
+    disp.service.submission_count = forbidden("submission_count")
+    disp.runs = {"r"}
+    disp._not_before["t0"] = time.monotonic() + 100  # skipped items are un-offered in ONE batch
+    disp._not_before["t1"] = time.monotonic() + 100
+    try:
+        disp._launch()
+        assert len(disp._workers) == 10
+        assert calls == [["t0", "t1"]]
+    finally:
+        for worker in list(disp._workers.values()):
+            worker.proc.wait(timeout=5)
+
+
+def test_stop_racing_reap_records_one_outcome_per_worker(tmp_path) -> None:
+    import subprocess
+    import threading
+
+    from paperclaw_mcp import dispatch
+
+    for round_no in range(10):
+        ended: list = []
+        disp = _stub_dispatcher(tmp_path, ended)
+        for i in range(6):
+            proc = subprocess.Popen(["sh", "-c", "exit 0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, start_new_session=True)
+            worker = dispatch._Worker(f"t{round_no}-{i}", "r", "a", proc, None)  # type: ignore[arg-type]
+            worker.reader = threading.Thread(target=disp._pump, args=(worker, (tmp_path / f"{worker.task_id}.log").open("a")), daemon=True)
+            disp._workers[worker.task_id] = worker
+            worker.reader.start()
+            proc.wait()
+        racer = threading.Thread(target=disp._reap)
+        racer.start()
+        disp.stop()
+        racer.join()
+        deadline = time.monotonic() + 10
+        while len(ended) < 6 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        assert sorted(t for t, _ in ended) == sorted(f"t{round_no}-{i}" for i in range(6)), ended

@@ -262,3 +262,15 @@ def test_finalized_publication_state_and_ready_state_backfill(tmp_path: Path) ->
         pass
     assert sorted(_rows(tmp_path, "SELECT publication_id, state FROM publications")) == [
         ("pub_k", "finalized"), ("pub_o", "s2_stub"), ("pub_rev_s", "finalized")]
+
+
+def test_finalize_dedups_handles_resolving_to_one_reference(tmp_path: Path) -> None:
+    _paper(tmp_path, "rev_dup")
+    artifacts = tmp_path / "artifacts" / "rev_dup"
+    _write(artifacts, "citations.json", {"occurrences": [{
+        "occurrence_id": "occ_dup", "visible_text": "(A, A)", "source_units": ["L1"], "start": 0, "end": 6,
+        "section_id": "sec_rev_dup", "status": "resolved", "handles": ["bib_ref_rev_dup", "bib_ref_rev_dup", "h_gone", "h_gone"],
+    }]})
+    _finalize(tmp_path, "rev_dup")
+    rows = _rows(tmp_path, "SELECT reference_id, handle FROM occurrence_references ORDER BY handle")
+    assert len(rows) == 2 and len({r[0] for r in rows}) == 2

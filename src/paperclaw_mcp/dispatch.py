@@ -25,6 +25,7 @@ from .autopilot import AutopilotMixin
 
 MAX_TURNS = "30"
 POLL_SECONDS = 1.0
+MAINTAIN_SECONDS = 5.0  # pause between maintenance passes (separate thread)
 REAP_GRACE_SECONDS = 30.0  # after the worker exits, before killing grandchildren that hold its pipe
 MAX_UNCLAIMED_LAUNCHES = 3
 BACKOFF_SECONDS = 5.0  # doubled per unclaimed launch
@@ -119,6 +120,7 @@ class _Worker:
     stage: str = ""
     model: str = ""
     effort: str = ""
+    ended: bool = False  # outcome recorded (set once, under Dispatcher._lock)
 
 
 class Dispatcher:
@@ -133,6 +135,9 @@ class Dispatcher:
         self._stop = threading.Event()
         self.last_error: str | None = None
         self._finish_threads: set[threading.Thread] = set()
+        self._profiles: dict[str, tuple[dict[str, str], str]] = {}
+        self._mcp_config: dict[str, Path] = {}
+        self._maint_thread: threading.Thread | None = None
         self._finishing: set[str] = set()  # exited workers whose outcome is not yet recorded
         self._unclaimed: dict[str, int] = {}
         self._not_before: dict[str, float] = {}
@@ -148,6 +153,11 @@ class Dispatcher:
                     target=self._loop, name="paperclaw-dispatcher", daemon=True
                 )
                 self._thread.start()
+            if self._maint_thread is None or not self._maint_thread.is_alive():
+                self._maint_thread = threading.Thread(
+                    target=self._maintain_loop, name="paperclaw-maintain", daemon=True
+                )
+                self._maint_thread.start()
 
     def remove_run(self, run_id: str) -> None:
         with self._lock:
@@ -158,9 +168,10 @@ class Dispatcher:
 
     def stop(self) -> None:
         self._stop.set()
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=10)
+        thread, maint = self._thread, self._maint_thread  # the loop thread outlives a running maintenance pass
+        for t in (thread, maint):
+            if t is not None and t is not threading.current_thread():
+                t.join(timeout=10)
         with self._lock:
             pending = list(self._finish_threads)
         deadline = time.monotonic() + 10  # outcomes of already-exited workers are recorded once, by their own thread
@@ -176,6 +187,8 @@ class Dispatcher:
             worker.reader.join(timeout=5)
             with self._lock:
                 self._workers.pop(worker.task_id, None)
+            if not self._claim_end(worker):
+                continue  # _finish already recorded it
             try:
                 self.service.worker_ended(worker.run_id, worker.task_id, "interrupted", worker.agent)
             except Exception:
@@ -228,15 +241,33 @@ class Dispatcher:
             try:
                 self._reap()
                 self._launch()
-                for run_id in list(self.runs):
-                    self.service.maintain(run_id)
-                    self.service.ap_tick(run_id)
             except Exception:  # keep supervising; the next pass retries
                 import logging
 
                 self.last_error = "dispatcher pass failed (see server log)"
                 logging.getLogger(__name__).exception("dispatcher pass failed")
             self._stop.wait(POLL_SECONDS)
+        # stay "alive" until a maintenance pass in flight ends: its ap_tick reads alive() and
+        # must not see a half-stopped dispatcher as a dead one
+        maint = self._maint_thread
+        if maint is not None and maint is not threading.current_thread():
+            maint.join(timeout=30)
+
+    def _maintain_loop(self) -> None:
+        # DB-heavy bookkeeping (recover, settle, ap_tick incl. the status.json write) on its own thread,
+        # one pass at a time, so a slow pass never delays reap + launch. maintain/ap_tick already
+        # serialize through the service's own locks (the digest calls them from other threads too).
+        while not self._stop.is_set():
+            try:
+                for run_id in list(self.runs):
+                    self.service.maintain(run_id)
+                    self.service.ap_tick(run_id)
+            except Exception:
+                import logging
+
+                self.last_error = "dispatcher maintenance failed (see server log)"
+                logging.getLogger(__name__).exception("dispatcher maintenance failed")
+            self._stop.wait(MAINTAIN_SECONDS)
 
     def _launch(self) -> None:
         # no global ceiling: the total is the sum of each active run's CURRENT policy max_workers (read
@@ -250,10 +281,12 @@ class Dispatcher:
         slots = sum(limits) - len(self._workers)
         if slots <= 0 or not self.runs:
             return
-        for item in self.service.ready_tasks(sorted(self.runs), slots):
+        skipped: list[str] = []
+        items = self.service.ready_tasks(sorted(self.runs), slots, with_counts=True)
+        for item in items:
             if item["task_id"] in self._workers or item["task_id"] in self._finishing or time.monotonic() < self._not_before.get(item["task_id"], 0.0):
                 # ready_tasks stamped it offered; the dispatcher owns launching, so undo that
-                self.service.ap_unoffer(item["task_id"])
+                skipped.append(item["task_id"])
                 continue
             try:
                 self._start(item)
@@ -264,9 +297,14 @@ class Dispatcher:
                 )
                 self._event(item["run_id"], item["task_id"], item["worker_agent"],
                             f"launch failed: {type(exc).__name__}")
+        if skipped:
+            self.service.ap_unoffer_many(skipped)
 
     def _task_mcp_config(self, run_id: str) -> Path:
         # Absolute: the worker runs with another cwd and must find this file.
+        cached = self._mcp_config.get(run_id)
+        if cached is not None and cached.exists():
+            return cached
         directory = (self.settings.data / "debug" / run_id).resolve()
         directory.mkdir(parents=True, exist_ok=True)
         server = Path(sys.executable).with_name("paperclaw-task")
@@ -282,11 +320,14 @@ class Dispatcher:
             }}}),
             encoding="utf-8",
         )
+        self._mcp_config[run_id] = path
         return path
 
     def _start(self, item: dict[str, Any]) -> None:
         run_id, task_id, agent = item["run_id"], item["task_id"], item["worker_agent"]
-        meta, prompt = read_profile(agent, self.settings.root)
+        if agent not in self._profiles:
+            self._profiles[agent] = read_profile(agent, self.settings.root)
+        meta, prompt = self._profiles[agent]
         command = [
             self.settings.claude_bin or "claude", "-p", item["worker_instruction"],
             "--model", meta.get("model", "haiku"),
@@ -316,8 +357,11 @@ class Dispatcher:
         worker.stage = str(item.get("stage") or "")
         worker.model = meta.get("model", "haiku")
         worker.effort = meta.get("effort", "")
-        worker.attempts0 = self.service.task_snapshot(task_id)[1]
-        worker.subs0 = self.service.submission_count(task_id)
+        if "attempts0" in item:  # counted by ready_tasks in its own connection: no DB access here
+            worker.attempts0, worker.subs0 = int(item["attempts0"]), int(item["subs0"])
+        else:
+            worker.attempts0 = self.service.task_snapshot(task_id)[1]
+            worker.subs0 = self.service.submission_count(task_id)
         worker.reader = threading.Thread(
             target=self._pump, args=(worker, log), daemon=True
         )
@@ -370,12 +414,13 @@ class Dispatcher:
                 continue
             # exited (poll() reaped the zombie): free the slot now; everything that waits (reader
             # drain, grace, killpg of grandchildren holding the pipe) runs in a per-worker thread
-            with self._lock:
-                del self._workers[task_id]
-                self._finishing.add(task_id)
             thread = threading.Thread(target=self._finish_thread, args=(worker, code), daemon=True)
-            self._finish_threads.add(thread)
-            thread.start()
+            with self._lock:
+                if self._workers.pop(task_id, None) is None:
+                    continue  # stop() took it
+                self._finishing.add(task_id)
+                self._finish_threads.add(thread)
+                thread.start()  # started under the lock: stop() only ever joins started threads
 
     def _finish_thread(self, worker: _Worker, code: int) -> None:
         try:
@@ -405,8 +450,18 @@ class Dispatcher:
             except (ProcessLookupError, PermissionError):
                 pass
 
+    def _claim_end(self, worker: _Worker) -> bool:
+        """True for the one path (_finish or stop) that records this worker's outcome."""
+        with self._lock:
+            if worker.ended:
+                return False
+            worker.ended = True
+            return True
+
     def _finish(self, worker: _Worker, code: int) -> None:
         task_id = worker.task_id
+        if not self._claim_end(worker):
+            return
         if True:
             if worker.killed:
                 outcome, reason = "interrupted", worker.killed
