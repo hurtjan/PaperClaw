@@ -1,3 +1,17 @@
+"""PaperClaw inline marker syntax: parsing, validation and preservation checks.
+
+Markers are XML-like tags `<pc-NAME attr="v">...</pc-NAME>` placed in addressed source lines.
+NAME is one of `ELEMENT_NAMES` (title, author, year, heading, bibliography, bib, label, venue,
+volume, issue, pages, doi, arxiv, cite, affil, orcid, email).  Attributes are double-quoted and
+only these are permitted: author affils; affil key; bibliography type (`BIBLIOGRAPHY_TYPES`);
+bib id; cite ref | refs | resolution (ambiguous, missing_reference, unresolved; never together
+with ref/refs); heading level 1-6.  Elements may span lines and nest; `parse_elements` returns
+`Element`s (with parent name and the marker-free source text) or raises
+`ProposalValidationError`.  `strip_markers` recovers the plain text, `ensure_preserved` checks
+that a later stage kept the source text and every upstream marker, and
+`reject_disallowed_markers` limits which names a stage may add.  Which stage may add which
+markers is decided by the stage modules, not here.
+"""
 from __future__ import annotations
 
 from collections import Counter

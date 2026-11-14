@@ -1,3 +1,23 @@
+"""`IngestService`: the ingestion service behind the coordinator and task MCP servers.
+
+This file only defines the class (state, `_database`, id helpers, tool tracing in `_execute`);
+the behaviour comes from mixins, one file each:
+  service_runs.py      coordinator entry points: ingest, resume, continue, status, ready tasks
+  service_imports.py   source import: extraction, normalization, the converter thread
+  service_planning.py  creating a revision's tasks: shards, assignments, prompts
+  service_snapshot.py  run snapshots and the review views built from them
+  service_finalize.py  attempts, settling, recovery, finalize and auto-finalize
+  service_tasks.py     worker side: claims, task payloads, paging, lease renewal
+  service_submit.py    worker submissions: validation, acceptance, aggregation
+  service_matching.py  matching tasks: planning, payloads, decisions
+  service_identity.py  identity review runs over corpus targets
+  service_legacy.py    re-running legacy publications as target revisions
+  dispatch.py (ServerModeMixin) and rerun.py (RerunMixin): server-side worker dispatch and
+  stage re-runs.
+Shared constants and helpers live in service_common.py; all ingestion-database SQL lives in
+ingest_store.py.  The rule: service code decides, ingest_store holds the SQL, and every
+database access goes through `self._database()` (an exclusive file lock plus one transaction).
+"""
 from __future__ import annotations
 
 import os

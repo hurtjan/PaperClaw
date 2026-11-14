@@ -19,3 +19,22 @@ Corpus/paper questions: use `paperclaw-query` (tools `guide`, `run`, `start`);
 call `guide` first and follow it. Subagents get these rules and a session key
 from `start`, and call `guide` first. The guide is served from
 `src/paperclaw_mcp/prompts/query.md`.
+
+## Working on the code
+
+- Orientation: `README.md` (what it is, how to run and test), `docs/ARCHITECTURE.md` (module
+  map, glossary, the two databases and their locks, rules a change must keep, how to add a
+  tool, a stage or a query command). `docs/CURRENT_STATE.md` is detailed but partly out of date;
+  where it disagrees with the code or with `ARCHITECTURE.md`, the code is right.
+- Tests: `env -u PAPERCLAW_PROJECT_ROOT -u PAPERCLAW_CORPUS_DATABASE uv run pytest -q`. Run the
+  test files of the area you changed while working and the full suite once at the end, one full
+  run at a time (it is slow and writes several GB of temporary files). Never run tests or
+  scripts against `data/` or a live root under `.paperclaw/`.
+- Service code decides; SQL for the ingestion database goes into `ingest_store.py`; corpus SQL
+  stays in `corpus.py`. Keep work that is not a database statement out of
+  `with self._database():` blocks.
+- Do not rename MCP tools, tables, columns, artifact files, diagnostic codes or worker line
+  formats, and keep the worker profiles of the three hosts identical.
+- One-off code (`migration.py`, `transplant.py`, `service_legacy.py`,
+  `identity_review_legacy.py`, most scripts) is on its way out: do not extend or depend on it.
+- Prefer one synthetic end-to-end test over many per-function tests.

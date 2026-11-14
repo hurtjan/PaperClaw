@@ -1,3 +1,11 @@
+"""Write-once artifact files on disk, one directory per revision.
+
+`ArtifactStore` maps (revision_id, bare file name) to `<root>/<revision_id>/<name>` and rejects
+any component that is not a bare name.  Writing is atomic (temp file, then rename) and
+idempotent: rewriting identical content returns the existing path, different content raises
+ValueError.  It never deletes or overwrites an artifact and knows nothing about the database.
+`sha256` hashes bytes to a hex digest.
+"""
 from __future__ import annotations
 
 import hashlib

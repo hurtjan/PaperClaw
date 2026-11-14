@@ -1,3 +1,17 @@
+"""Addressed paper text and source-anchored markup fragments.
+
+Paper text is shown to workers as addressed lines `[L<n>] <text>` (`render_addressed`,
+`addressed_units`, `addressed_view`; addresses must be sequential from 1).  A worker answers
+with fragment blocks: a header `@@ [L4] @@` or `@@ [L4:L6] @@` followed by the visible source
+text of those units with inline `<pc-...>` markers inserted.  `apply_fragments` anchors each
+fragment inside its declared unit window, optionally tolerating whitespace, ligature and
+line-break-hyphen differences (the accepted text always keeps the canonical source), checks
+markers, overlaps and unit count, and returns the new unit list; any problem raises
+`ProposalValidationError` with `Diagnostic`s.  A body made only of complete `<pc-cite>` spans
+may omit the text between them.  `split_fragments`, `fragment_range` and `canonical_substring`
+are helpers for sharding and quote checks.  Marker syntax and which markers are allowed per
+stage are in markup.py and the stage modules; this module never invents text.
+"""
 from __future__ import annotations
 
 import re

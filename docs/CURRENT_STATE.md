@@ -1,5 +1,13 @@
 # PaperClaw MCP — Current State
 
+> **Read this first (2026-11-14).** This file has not been kept up with the code. For the module
+> layout, glossary, databases and rules see `ARCHITECTURE.md`; where the two disagree, the code and
+> `ARCHITECTURE.md` are right. Known wrong statements below: the corpus schema is v10, not v8;
+> there are three worker profiles (mini, standard, strong), not two; the coordinator server has
+> about 30 tools, not 8; the query server exposes only `guide`, `run` and `start`; the task reply
+> cap defaults to 45,000 characters, not 16,000; the test counts are old; the "repository" section
+> describes the package before `service.py` was split and `ingest_store.py` was added.
+
 > **Last updated:** 2026-10-14
 >
 > **Current:** corpus schema v8, 492 tests passing (2026-10-14). New since

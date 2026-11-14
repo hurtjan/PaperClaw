@@ -1,3 +1,15 @@
+"""Citations stage: in-text `<pc-cite>` occurrences linked to indexed bibliography handles.
+
+`accept_citations` takes the bibliography-stage text and the worker's `<pc-cite>` markers
+(the only marker this stage may add) and returns `(addressed text, records, metrics)`.  Each
+occurrence gets an `occ_<revision>_<n>` id, its visible text and span, the source units, the
+enclosing section, a cut-out context sentence, and a status: `resolved` when every `ref`/`refs`
+handle is a known `bib_*` handle, otherwise `unresolved` or `unresolved_<reason>`.  A citation
+inside a bibliography region or with no text is a hard error.  A printed bracketed numeric
+citation such as `[16]` left unmarked outside the bibliography regions is a confirmable
+`citation_dropped` concern, limited to the task's `scope` lines for shards.  The module also
+re-exports `accept_citation_contexts`, `cut_context` and `sentence_spans`.
+"""
 from __future__ import annotations
 
 import re

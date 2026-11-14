@@ -1,3 +1,18 @@
+"""The three stdio MCP servers (FastMCP); every tool is a thin wrapper over a service call.
+
+`coordinator_server()` ("paperclaw-coordinator", `IngestService`) offers ingest, ingest_status,
+ingest_resume, ingest_continue, review_detail, identity_review (+ _decide/_apply/_undo),
+legacy_rerun (+ _undo), run_status/run_holds/run_resolve/run_control/run_rerun_stage/
+run_authorize_finalize (autopilot), record_run_event, inbox_scan, task_list_ready,
+finalize_revision, remove_publication, s2_fetch and arxiv_fetch.  `task_server()`
+("paperclaw-task", also `IngestService`) is the worker side: get_task, read_task_lines,
+submit_task, renew_task_lease.  `query_server()` ("paperclaw-query", read-only `QueryService`
+on the corpus) offers guide, run and start.  Task tools return plain wire text via
+`service.wire`; coordinator tools return compact text.  Every server reads
+PAPERCLAW_PROJECT_ROOT (default ".") at startup; PAPERCLAW_DEBUG=1 enables tracing and
+PAPERCLAW_LEASE_SECONDS (or PAPERCLAW_TASK_LEASE_SECONDS) sets the claim lease.  The service
+layer owns the behaviour; nothing here touches a database directly.
+"""
 from __future__ import annotations
 
 import sys

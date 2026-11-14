@@ -1,3 +1,18 @@
+"""Structure stage: document metadata, headings and bibliography regions.
+
+`accept_structure` takes the addressed source text and the worker's markers (only title,
+author, year, heading and bibliography may be added) and returns
+`(addressed text, records, metrics)`.  The records hold `metadata` (one printed title, authors,
+year, own identifiers with their field sources), `sections` (one per heading, plus a
+`front_matter` section for lines before the first; ids `sec_<revision>_<n>`, level, parent and
+role from `heading_role`) and `bibliographies` (regions `bibreg_<revision>_<n>` with heading
+and content bounds).  With `derive_bibliography` the server marks the single references
+heading's region itself when the worker marked none.  Own identifiers and year are parsed by
+the server from the first ~40 lines, stopping at the first reference list
+(`identifier_window`, `own_identifiers_for`).  `region_content` and `reference_start` are the
+region helpers other stages use.  Content problems are confirmable concerns; nothing here
+touches a database.
+"""
 from __future__ import annotations
 
 import re

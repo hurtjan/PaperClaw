@@ -1,3 +1,12 @@
+"""Structured validation diagnostics shared by the worker-submission validators.
+
+`Diagnostic` is one machine-readable finding (code, message and optional units, handle,
+expected, received, source_text, hint, field); `as_dict` drops empty fields.  `reject` raises
+`ProposalValidationError` carrying one or more diagnostics (a hard failure).
+`CONFIRMABLE_CODES` lists the content judgments a worker may stand by with confirm=true;
+every other code stays a hard check.  `Concerns` collects confirmable findings during one
+validation: waived codes become warnings, the rest are raised together by `settle`.
+"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass

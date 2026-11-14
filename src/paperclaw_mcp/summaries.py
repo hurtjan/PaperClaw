@@ -1,3 +1,15 @@
+"""Summaries stage: source-grounded paper and section summaries.
+
+Unlike the markup stages the worker answers with one JSON object.  `accept_summaries`
+validates it for either a `paper` assignment (exactly `{"paper": {...}}`, null allowed only as
+a confirmable `missing_paper_summary` concern) or a `sections` assignment (exactly
+`{"sections": [...]}`, one record per assigned `section_id`).  Every record has exactly
+`summary`, `evidence` and `limitations` (plus `section_id` for sections); each evidence block
+is `{source_units, quote}` with contiguous `L<n>` units inside the task's ranges, and the quote
+must be one unambiguous substring of the visible text (markers stripped), which is stored in
+its canonical source form.  All failing records are reported together so one retry can fix
+them.  Returns `(records, metrics)`; it never touches a database.
+"""
 from __future__ import annotations
 
 import re

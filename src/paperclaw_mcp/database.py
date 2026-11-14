@@ -1,3 +1,19 @@
+"""The ingestion (workflow) DuckDB: schema, in-place migrations and the locked connection.
+
+`connect` opens the database, applies the table DDL (sources, revisions, tasks,
+task_submissions, match_*, finalize_outcomes, ingest_runs, run_*, identity_*, run_policy,
+run_escalations) and `_migrate` once per process per file; migrations only add missing
+columns or rebuild a table from its canonical DDL and keep existing rows.  Timestamps are UTC.
+
+Locking: `locked_connection` is the only way service code reaches the database.  It takes an
+exclusive `flock` on `<db>.lock`, opens a fresh connection, runs the body in one transaction
+(COMMIT on success, ROLLBACK on any exception), closes the connection and then releases the
+lock.  So a service call is atomic and serialized across threads and processes; nested use
+from the same process would wait on itself.  Wait/hold times are kept for the last ~200
+acquisitions (`lock_stats_line`) and per tool call (`lock_trace_reset`, `lock_trace_take`);
+a wait over 2 s or a hold over 1 s logs a warning.  This module holds no SQL beyond schema
+and migrations; queries live in ingest_store.py.  The separate corpus database is in corpus.py.
+"""
 from __future__ import annotations
 
 from contextlib import contextmanager

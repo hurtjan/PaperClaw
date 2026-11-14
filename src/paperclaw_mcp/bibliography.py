@@ -1,3 +1,17 @@
+"""Bibliography stages: indexing the reference entries, then enriching their fields.
+
+`accept_bibliography_index` takes the structure-stage text and the worker's `<pc-bib>` entry
+markers (echoed `<pc-bibliography>` wrappers are dropped), checks that every entry lies inside
+one marked region, and returns `(addressed text, records, metrics)`.  The server, not the
+worker, assigns canonical handles `bib_*` (printed number, label, author_year, author or title
+slug, else the ordinal; repeats get a `_2`, `_3` suffix) and a `reference_id` per entry, and
+types each region (numeric, alphanumeric, author_year, author, title, mixed, unknown) from the
+declared and observed entry shapes.  `accept_bibliography_enrichment` lets the worker add only
+metadata field markers (label, author, year, title, venue, volume, issue, pages, doi, arxiv)
+inside existing entries; it cannot add or rename handles, and server-parsed fields are merged
+in.  Content problems come back as confirmable concerns (see diagnostics.py); hard errors raise
+`ProposalValidationError`.  Nothing here touches a database.
+"""
 from __future__ import annotations
 
 import re

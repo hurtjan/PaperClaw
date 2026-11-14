@@ -5,6 +5,18 @@ return plain data. The service keeps the ``with self._database()`` blocks, the
 transactions and the decisions; this module only holds the statements, so the
 storage layout can change without touching the service logic. The module imports
 nothing from the service, autopilot, dispatch or rerun code.
+
+Conventions: the first argument of every function is the open connection that
+``database.locked_connection`` yielded; functions never open, commit or roll back
+a transaction, so a caller composes them inside one ``with self._database()`` block.
+Functions are grouped by table family, in this order: runs (ingest_runs, run_tasks,
+run_workers, run_last_action), revisions and sources, tasks and claims (tasks and the
+aggregation inputs read from them), submissions (task_submissions), imports
+(run_imports), comments and review, matching (match_*), identity review
+(identity_*) and debug/trace. Names ending in ``_row`` return one tuple or None
+(``fetchone``); names ending in ``_rows`` or returning ``list[tuple]`` return
+``fetchall`` results. Whenever a function returns tuples that callers index by
+position, its docstring names the columns in SELECT order.
 """
 
 from __future__ import annotations
@@ -97,6 +109,7 @@ def completed_run_count(database: Any) -> int:
 
 
 def run_of_task_row(database: Any, task_id: str) -> tuple[Any, ...] | None:
+    """(run_id,) of the run the task belongs to."""
     return database.execute(
         "SELECT run_id FROM run_tasks WHERE task_id = ?",
         [task_id],
@@ -104,6 +117,7 @@ def run_of_task_row(database: Any, task_id: str) -> tuple[Any, ...] | None:
 
 
 def run_of_revision_row(database: Any, revision_id: str) -> tuple[Any, ...] | None:
+    """(run_id,) of one run that holds a task of the revision."""
     return database.execute(
         """SELECT rt.run_id
            FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
@@ -119,6 +133,7 @@ def ensure_last_action_table(database: Any) -> None:
 
 
 def last_action_row(database: Any, run_id: str) -> tuple[Any, ...] | None:
+    """(action,) last recorded for the run."""
     return database.execute(
         "SELECT action FROM run_last_action WHERE run_id = ?", [run_id]
     ).fetchone()
@@ -269,6 +284,7 @@ def mark_enriching_unless_matching_pending(database: Any, revision_id: str) -> N
 
 
 def revision_status_row(database: Any, revision_id: str) -> tuple[Any, ...] | None:
+    """(status,) of the revision."""
     return database.execute(
         "SELECT status FROM revisions WHERE revision_id = ?", [revision_id]
     ).fetchone()
@@ -291,6 +307,7 @@ def revision_status_in_run(
 def maintenance_revision_row(
     database: Any, revision_or_ingest_id: str
 ) -> tuple[Any, ...] | None:
+    """(revision_id,) of the maintenance revision named by revision id or ingest id."""
     return database.execute(
         "SELECT revision_id FROM revisions WHERE status = 'maintenance' AND (revision_id = ? OR ingest_id = ?)",
         [revision_or_ingest_id, revision_or_ingest_id],
@@ -298,6 +315,7 @@ def maintenance_revision_row(
 
 
 def maintenance_revision_of_run(database: Any, run_id: str) -> tuple[Any, ...] | None:
+    """(revision_id,) of the maintenance revision whose ingest id is the run id."""
     return database.execute(
         "SELECT revision_id FROM revisions WHERE ingest_id = ? AND status = 'maintenance'",
         [run_id],
@@ -305,6 +323,7 @@ def maintenance_revision_of_run(database: Any, run_id: str) -> tuple[Any, ...] |
 
 
 def target_publication_row(database: Any, revision_id: str) -> tuple[Any, ...] | None:
+    """(target_publication_id,) of the revision; the value is NULL outside target mode."""
     return database.execute(
         "SELECT target_publication_id FROM revisions WHERE revision_id = ?",
         [revision_id],
@@ -324,6 +343,7 @@ def live_revisions_of_run(database: Any, run_id: str) -> list[tuple[Any, ...]]:
 
 
 def other_revision_ids(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
+    """(revision_id,) of every revision except the given one, ordered by id."""
     return database.execute(
         "SELECT revision_id FROM revisions WHERE revision_id <> ? ORDER BY revision_id",
         [revision_id],
@@ -403,6 +423,7 @@ CLAIM_CLEARED = "claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL,
 
 
 def task_format_row(database: Any, task_id: str) -> tuple[Any, ...] | None:
+    """(format_version,) of the task; the value is NULL for tasks created before it was stored."""
     return database.execute(
         "SELECT format_version FROM tasks WHERE task_id = ?", [task_id]
     ).fetchone()
@@ -452,6 +473,7 @@ def task_columns(
 
 
 def task_state_row(database: Any, task_id: str) -> tuple[Any, ...] | None:
+    """(state,) of the task."""
     return database.execute(
         "SELECT state FROM tasks WHERE task_id = ?",
         [task_id],
@@ -477,6 +499,7 @@ def task_attempt_row(database: Any, task_id: str) -> tuple[Any, ...] | None:
 
 
 def offered_marker(database: Any, task_id: str) -> tuple[Any, ...] | None:
+    """(offered_at,) of the task; the value is NULL while the task is not offered."""
     return database.execute(
         "SELECT offered_at FROM tasks WHERE task_id = ?", [task_id]
     ).fetchone()
@@ -491,6 +514,9 @@ def claim_row(database: Any, task_id: str) -> tuple[Any, ...] | None:
 
 
 def submit_row(database: Any, task_id: str) -> tuple[Any, ...] | None:
+    """(revision_id, stage, attempts, max_attempts, state, claim_token, lease_expires_at,
+    input_artifact, phase, accepted_content, last_error_key, same_error_count,
+    warning_count, scope_ranges, issues) of the task."""
     return database.execute(
         """SELECT revision_id, stage, attempts, max_attempts, state,
                   claim_token, lease_expires_at, input_artifact, phase,
@@ -644,6 +670,7 @@ def unblock_ready_dependents(database: Any) -> None:
 
 
 def aborted_front_matter_tasks(database: Any, run_id: str) -> list[tuple[Any, ...]]:
+    """(task_id,) of the run's aborted front_matter tasks."""
     return database.execute(
         """SELECT t.task_id FROM tasks t
            JOIN run_tasks rt ON rt.task_id = t.task_id
@@ -653,6 +680,7 @@ def aborted_front_matter_tasks(database: Any, run_id: str) -> list[tuple[Any, ..
 
 
 def excluded_tasks_of_revision(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
+    """(task_id,) of the revision's excluded tasks."""
     return database.execute(
         "SELECT task_id FROM tasks WHERE revision_id = ? AND state = 'excluded'",
         [revision_id],
@@ -702,7 +730,9 @@ def abort_exhausted_task(database: Any, task_id: str) -> None:
 
 
 def snapshot_task_rows(database: Any, run_id: str) -> list[tuple[Any, ...]]:
-    """Task rows of the run's live revisions; the last column is the ready rule."""
+    """Task rows of the run's live revisions (not not_a_paper or superseded): (task_id,
+    revision_id, stage, state, attempts, max_attempts, lease_expires_at, claimed (bool),
+    phase, scope_start, scope_end, warning_count, offered_at, ready); ready is the ready rule."""
     return database.execute(
         f"""SELECT t.task_id, t.revision_id, t.stage, t.state, t.attempts,
                   t.max_attempts, t.lease_expires_at,
@@ -733,6 +763,7 @@ def unoffered_ready_tasks(
 
 
 def task_state_counts_sorted(database: Any, run_id: str) -> list[tuple[Any, ...]]:
+    """(state, count) of the run's tasks, ordered by state."""
     return database.execute(
         """SELECT t.state, count(*) FROM run_tasks rt
            JOIN tasks t ON t.task_id = rt.task_id
@@ -906,6 +937,7 @@ def enrichment_tasks_exist(database: Any, revision_id: str) -> bool:
 
 
 def bibliography_task_row(database: Any, revision_id: str) -> tuple[Any, ...] | None:
+    """(task_id,) of the revision's bibliography task, in any state."""
     return database.execute(
         "SELECT task_id FROM tasks WHERE revision_id = ? AND stage = 'bibliography'",
         [revision_id],
@@ -915,6 +947,7 @@ def bibliography_task_row(database: Any, revision_id: str) -> tuple[Any, ...] | 
 def accepted_bibliography_task(
     database: Any, revision_id: str
 ) -> tuple[Any, ...] | None:
+    """(task_id,) of the revision's bibliography task when it is accepted (with or without warnings)."""
     return database.execute(
         """SELECT task_id FROM tasks
            WHERE revision_id = ? AND stage = 'bibliography'
@@ -965,6 +998,7 @@ def issue_rows_of_revisions(
 
 
 def issue_values_of_revision(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
+    """(issues,) of each of the revision's tasks that has issues (JSON text or value)."""
     return database.execute(
         "SELECT issues FROM tasks WHERE revision_id = ? AND issues IS NOT NULL",
         [revision_id],
@@ -989,6 +1023,7 @@ def insert_submission(
 
 
 def last_submission_outcome(database: Any, task_id: str) -> tuple[Any, ...] | None:
+    """(outcome,) of the task's newest submission row."""
     return database.execute(
         "SELECT outcome FROM task_submissions WHERE task_id = ? ORDER BY created_at DESC, attempt DESC LIMIT 1",
         [task_id],
@@ -1012,6 +1047,7 @@ def last_attempt_diagnostics(database: Any, task_id: str) -> tuple[Any, ...] | N
 
 
 def last_rejected_content(database: Any, task_id: str) -> tuple[Any, ...] | None:
+    """(content,) of the task's newest retry_required submission."""
     return database.execute(
         "SELECT content FROM task_submissions WHERE task_id = ? AND outcome = 'retry_required' ORDER BY attempt DESC, created_at DESC LIMIT 1",
         [task_id],
@@ -1019,6 +1055,7 @@ def last_rejected_content(database: Any, task_id: str) -> tuple[Any, ...] | None
 
 
 def submission_diagnostics_of_task(database: Any, task_id: str) -> list[tuple[Any, ...]]:
+    """(diagnostics,) of every submission of the task, in no guaranteed order."""
     return database.execute(
         "SELECT diagnostics FROM task_submissions WHERE task_id = ?",
         [task_id],
@@ -1026,6 +1063,7 @@ def submission_diagnostics_of_task(database: Any, task_id: str) -> list[tuple[An
 
 
 def not_a_paper_reason_row(database: Any, revision_id: str) -> tuple[Any, ...] | None:
+    """(content,) of the revision's newest declined_not_a_paper submission (the decline reason)."""
     return database.execute(
         """SELECT s.content FROM task_submissions s
            JOIN tasks t ON t.task_id = s.task_id
@@ -1165,6 +1203,7 @@ def requeue_import(database: Any, import_id: str) -> None:
 
 
 def import_state_counts(database: Any, run_id: str) -> list[tuple[Any, ...]]:
+    """(state, count) of the run's import rows, unordered."""
     return database.execute(
         "SELECT state, count(*) FROM run_imports WHERE run_id = ? GROUP BY state",
         [run_id],
@@ -1172,6 +1211,7 @@ def import_state_counts(database: Any, run_id: str) -> list[tuple[Any, ...]]:
 
 
 def import_state_counts_sorted(database: Any, run_id: str) -> list[tuple[Any, ...]]:
+    """(state, count) of the run's import rows, ordered by state."""
     return database.execute(
         "SELECT state, count(*) FROM run_imports WHERE run_id = ? GROUP BY state ORDER BY state",
         [run_id],
@@ -1253,6 +1293,7 @@ def close_finalize_deferrals(database: Any, revision_id: str) -> None:
 
 
 def open_revision_escalations(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
+    """(escalation_id,) of the revision's unresolved revision-scope escalations."""
     return database.execute(
         "SELECT escalation_id FROM run_escalations WHERE revision_id = ? AND scope = 'revision' AND resolved_at IS NULL",
         [revision_id],
@@ -1505,6 +1546,8 @@ def undecided_match_item_exists(database: Any, revision_id: str) -> bool:
 
 
 def match_decision_rows(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
+    """(direction, item_id, decision, target_id, origin, confidence, score, signals) of the
+    revision's stored matching decisions, unordered."""
     return database.execute(
         """SELECT direction, item_id, decision, target_id, origin,
                   confidence, score, signals
@@ -1514,6 +1557,8 @@ def match_decision_rows(database: Any, revision_id: str) -> list[tuple[Any, ...]
 
 
 def match_review_rows(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
+    """(direction, item_id, decision, target_id, origin, confidence, score) of the revision's
+    matching decisions, ordered by direction and item_id (no signals)."""
     return database.execute(
         """SELECT direction, item_id, decision, target_id, origin, confidence, score
            FROM match_decisions WHERE revision_id = ? ORDER BY direction, item_id""",
@@ -1589,7 +1634,9 @@ def identity_decisions(database: Any, revision_id: str) -> dict[str, tuple[Any, 
 
 
 def identity_candidate_rows(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
-    """Every stored candidate pair of the revision; the last column (handle) is NULL."""
+    """Every stored candidate pair of the revision, ordered by pair_id: (pair_id, a, b, route,
+    band, queue, features, flags, sides, high_impact, escalate_if_not_same, handle); the
+    last column (handle) is NULL."""
     return database.execute(
         """SELECT pair_id, a, b, route, band, queue, features, flags, sides,
                   high_impact, escalate_if_not_same, NULL
@@ -1601,7 +1648,8 @@ def identity_candidate_rows(database: Any, revision_id: str) -> list[tuple[Any, 
 def identity_shard_rows(
     database: Any, revision_id: str, stage: str
 ) -> list[tuple[Any, ...]]:
-    """The candidate pairs assigned to one identity task, in handle order, with their handle."""
+    """The candidate pairs assigned to one identity task, in handle order: the same columns as
+    identity_candidate_rows, with the assigned handle last."""
     return database.execute(
         """SELECT c.pair_id, c.a, c.b, c.route, c.band, c.queue, c.features, c.flags,
                   c.sides, c.high_impact, c.escalate_if_not_same, s.handle
@@ -1641,7 +1689,8 @@ def accept_identity_task(
 def identity_revision_of_pair(
     database: Any, pair_id: str, run_id: str | None
 ) -> list[tuple[Any, ...]]:
-    """The newest revision holding the pair (of the run, when given), as a 0 or 1 row list."""
+    """(revision_id,) of the newest revision holding the pair (of the run, when given), as a 0 or 1
+    row list."""
     return database.execute(
         """SELECT c.revision_id FROM identity_candidates c
            JOIN revisions r ON r.revision_id = c.revision_id
@@ -1673,6 +1722,7 @@ def mark_identity_batch_undone(database: Any, batch_id: str) -> None:
 
 
 def trace_run_by_id(database: Any, run_id: str) -> list[tuple[Any, ...]]:
+    """(run_id, debug) of the run, as a 0 or 1 row list."""
     return database.execute(
         "SELECT run_id, debug FROM ingest_runs WHERE run_id = ?",
         [run_id],
@@ -1680,6 +1730,7 @@ def trace_run_by_id(database: Any, run_id: str) -> list[tuple[Any, ...]]:
 
 
 def trace_runs_of_task(database: Any, task_id: str) -> list[tuple[Any, ...]]:
+    """(run_id, debug) of the runs that contain the task."""
     return database.execute(
         "SELECT r.run_id, r.debug FROM ingest_runs r JOIN run_tasks rt ON rt.run_id = r.run_id WHERE rt.task_id = ?",
         [task_id],
@@ -1687,6 +1738,7 @@ def trace_runs_of_task(database: Any, task_id: str) -> list[tuple[Any, ...]]:
 
 
 def trace_runs_open(database: Any) -> list[tuple[Any, ...]]:
+    """(run_id, debug) of every run that is not completed."""
     return database.execute(
         "SELECT run_id, debug FROM ingest_runs WHERE state <> 'completed'"
     ).fetchall()

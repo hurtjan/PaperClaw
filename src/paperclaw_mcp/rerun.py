@@ -80,6 +80,7 @@ class RerunMixin:
 
     @staticmethod
     def _superseded_view(database: Any, run_id: str) -> list[dict[str, Any]]:
+        """Superseded revisions of a run as dicts: revision_id, state, superseded_by, note."""
         rows = database.execute(
             """SELECT DISTINCT r.revision_id, n.revision_id
                FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
@@ -130,6 +131,7 @@ class RerunMixin:
         strong: bool = False,
         note: str = "",
     ) -> dict[str, Any]:
+        """Clone an unfinalized revision up to `stage` into a new one and supersede the old one."""
         if self._revision_finalized(revision_id):
             raise _bad(
                 "finalized: a re-run needs a new revision of the publication (step 5b path)"
@@ -169,6 +171,7 @@ class RerunMixin:
         note: str,
         killed: list[str],
     ) -> dict[str, Any]:
+        """Supersede the revision, seed the new one from it and plan its first re-run stage."""
         self._require_run(database, run_id)  # type: ignore[attr-defined]
         row = database.execute(
             """SELECT r.status, r.source_id, r.ingest_id, r.extractor, r.extractor_version,

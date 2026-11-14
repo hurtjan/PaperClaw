@@ -1,3 +1,16 @@
+"""Runtime settings: the `Settings` dataclass and the environment it reads.
+
+Layout under the project root (PAPERCLAW_PROJECT_ROOT, chosen by the server): `inbox/`,
+`processed/`, `data/` with `data/paperclaw.duckdb` (ingestion database), `data/artifacts/`,
+`data/debug/` and `data/corpus.duckdb`, which PAPERCLAW_CORPUS_DATABASE overrides.  Tunables
+come from PAPERCLAW_OFFER_SECONDS, _MAX_ATTEMPT_SECONDS, _S2_NOT_FOUND_TTL_DAYS,
+_S2_MIN_INTERVAL, _MAX_TASK_PAYLOAD_CHARS, _MAX_PARALLEL_PAGES, _WORKER_CONTEXT_TOKENS,
+_AUTO_FINALIZE, _MAX_WORKERS, _WORKER_STALL_SECONDS and _PDF_TIMEOUT_BASE/_PER_PAGE/_MAX;
+`claude_bin` reads PAPERCLAW_CLAUDE_BIN.  The S2 key comes from PAPERCLAW_S2_API_KEY, then
+S2_API_KEY, then `s2_api_key` in `<root>/paperclaw.local.yaml`.  `env_value` treats blank
+variables as unset.  Values are read when a `Settings` is created; `__post_init__` rejects
+out-of-range values.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
