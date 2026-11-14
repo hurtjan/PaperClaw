@@ -20,6 +20,7 @@ import duckdb
 
 from .config import env_value
 from .corpus import revision_scope_sql, schema_version
+from .visibility import visible_sql
 
 FTS_OPTIONS = "stemmer='english', stopwords='none', lower=1, strip_accents=1, overwrite=1"
 SNIPPET_CHARS = 240
@@ -110,13 +111,7 @@ def _load_fts(con: Any) -> None:
 
 def _visible(cat: str, have: set[str]) -> str:
     """WHERE clause over {cat}.publications (alias p): the same visibility the substring search applies."""
-    from .query import HIDDEN_STATES
-    hidden = ", ".join(f"'{s}'" for s in HIDDEN_STATES)
-    where = f"p.state NOT IN ({hidden})"
-    if "s2_citer_links" in have:
-        where += (f" AND NOT (p.state = 's2_stub' AND NOT EXISTS (SELECT 1 FROM {cat}.s2_citer_links k "
-                  "WHERE k.publication_id = p.publication_id AND k.status = 'accepted'))")
-    return where
+    return visible_sql(f"{cat}.s2_citer_links" if "s2_citer_links" in have else None)
 
 
 def build_index(corpus_path: Path, out_path: Path) -> dict[str, Any]:
@@ -284,13 +279,8 @@ def passage_result(fetched: list[tuple], by_pub: bool) -> dict[str, Any]:
 
 def fallback_passages(con: Any, query: str, in_ids: list[str] | None, top: int, by_pub: bool) -> dict[str, Any]:
     """No index: case-insensitive substring of the whole query over the corpus `text_lines` view (no section, no score)."""
-    from .query import HIDDEN_STATES
     have = _tables(con, None)
-    hidden = ", ".join(f"'{s}'" for s in HIDDEN_STATES)
-    vis = f"p.state NOT IN ({hidden})"
-    if "s2_citer_links" in have:
-        vis += (" AND NOT (p.state = 's2_stub' AND NOT EXISTS (SELECT 1 FROM s2_citer_links k "
-                "WHERE k.publication_id = p.publication_id AND k.status = 'accepted'))")
+    vis = visible_sql("s2_citer_links" if "s2_citer_links" in have else None)
     if "text_lines" not in have:
         return passage_result([], by_pub)
     params: list[Any] = [query]

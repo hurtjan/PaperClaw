@@ -193,3 +193,8 @@ def tsv_cell(value: Any) -> str:
 def render_tsv(table: Table) -> str:
     """Header line plus one line per row, each newline-terminated (shared by the CLI and the script engine)."""
     return "\n".join(["\t".join(table.columns), *("\t".join(tsv_cell(v) for v in row) for row in table.rows)]) + "\n"
+
+
+def table_text(table: Table) -> str:
+    """The script engine's output form of a table: TSV, then its notes and info as `# ` lines."""
+    return render_tsv(table) + "".join(f"# {n}\n" for n in [*table.notes, *table.info])

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shlex
 import sys
 from pathlib import Path
 
@@ -284,9 +283,10 @@ def query_server() -> FastMCP:
     @server.tool(structured_output=False)
     def start(label: str | None = None) -> str:
         """Start a query session and return its key; pass the key to run(key=) and to subagents."""
-        from .engine import run_scripts
+        from .rows import table_text
+        from .sessions import start_session
 
-        return run_scripts("start --label " + shlex.quote(label) if label else "start", None, service)
+        return table_text(start_session(label)).rstrip("\n")
 
     return server
 
