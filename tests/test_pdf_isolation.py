@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from paperclaw_mcp import service as service_module
+from paperclaw_mcp import service_imports
 from paperclaw_mcp.config import Settings
 from paperclaw_mcp.service import IngestService, ValidationError
 
@@ -227,7 +227,7 @@ def test_sleeping_page_count_falls_back_to_the_unknown_page_limit(
     monkeypatch.setenv("PAPERCLAW_PDF_TIMEOUT_BASE", "1")
     monkeypatch.setenv("PAPERCLAW_PDF_TIMEOUT_PER_PAGE", "0")
     monkeypatch.setenv("PAPERCLAW_PDF_TIMEOUT_MAX", "1000")
-    monkeypatch.setattr(service_module, "_PDF_PAGES_TIMEOUT", 1.0)
+    monkeypatch.setattr(service_imports, "_PDF_PAGES_TIMEOUT", 1.0)
     pages_script = tmp_path / "fake_pages.py"
     pages_script.write_text("import time\ntime.sleep(600)\n", encoding="utf-8")
     monkeypatch.setenv(

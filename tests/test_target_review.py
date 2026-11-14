@@ -161,7 +161,7 @@ def test_auto_finalize_with_open_escalation_writes_one_comment_and_manual_failur
 import duckdb  # noqa: E402
 import pytest  # noqa: E402
 
-import paperclaw_mcp.service as service_mod  # noqa: E402
+import paperclaw_mcp.service_finalize as service_mod  # noqa: E402
 
 _LOCK = duckdb.IOException('Could not set lock on file "x": Conflicting lock is held in python3.11 (PID 1)')
 
