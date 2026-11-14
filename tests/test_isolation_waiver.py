@@ -361,7 +361,7 @@ def test_a_swap_after_the_inbox_check_still_cannot_import_other_content(
 ) -> None:
     # Defense in depth: even if the inbox check were raced, the bytes actually
     # read for import must hash to the fixture.
-    from paperclaw_mcp import service as service_module
+    from paperclaw_mcp import service_imports as service_module
 
     service = make_service(tmp_path, marker=True)
     (service.settings.inbox / FIXTURE_INBOX_NAME).write_text(SOURCE_TEXT, encoding="utf-8")

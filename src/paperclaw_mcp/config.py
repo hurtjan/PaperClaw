@@ -1,3 +1,16 @@
+"""Runtime settings: the `Settings` dataclass and the environment it reads.
+
+Layout under the project root (PAPERCLAW_PROJECT_ROOT, chosen by the server): `inbox/`,
+`processed/`, `data/` with `data/paperclaw.duckdb` (ingestion database), `data/artifacts/`,
+`data/debug/` and `data/corpus.duckdb`, which PAPERCLAW_CORPUS_DATABASE overrides.  Tunables
+come from PAPERCLAW_OFFER_SECONDS, _MAX_ATTEMPT_SECONDS, _S2_NOT_FOUND_TTL_DAYS,
+_S2_MIN_INTERVAL, _MAX_TASK_PAYLOAD_CHARS, _MAX_PARALLEL_PAGES, _WORKER_CONTEXT_TOKENS,
+_AUTO_FINALIZE, _MAX_WORKERS, _WORKER_STALL_SECONDS and _PDF_TIMEOUT_BASE/_PER_PAGE/_MAX;
+`claude_bin` reads PAPERCLAW_CLAUDE_BIN.  The S2 key comes from PAPERCLAW_S2_API_KEY, then
+S2_API_KEY, then `s2_api_key` in `<root>/paperclaw.local.yaml`.  `env_value` treats blank
+variables as unset.  Values are read when a `Settings` is created; `__post_init__` rejects
+out-of-range values.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -46,6 +59,8 @@ def read_local_yaml_value(path: Path, key: str) -> str | None:
 
 @dataclass(frozen=True)
 class Settings:
+    """Immutable project settings: the root directory, its derived paths, and limits read from the environment."""
+
     root: Path
     debug: bool = False
     task_lease_seconds: int = 300
@@ -173,15 +188,11 @@ class Settings:
         return Path(override).expanduser() if override else self.data / "corpus.duckdb"
 
     @property
-    def search_database(self) -> Path:
-        override = env_value("PAPERCLAW_SEARCH_DATABASE")
-        return Path(override).expanduser() if override else self.data / "search.duckdb"
-
-    @property
     def debug_trace(self) -> Path | None:
         return self.data / "debug" / "trace.jsonl" if self.debug else None
 
     def run_debug_trace(self, run_id: str) -> Path:
+        """Per-run trace file `<data>/debug/<run_id>.jsonl`; a run_id that is not a bare name raises ValueError."""
         if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
             raise ValueError("run_id must be a bare identifier")
         return self.data / "debug" / f"{run_id}.jsonl"

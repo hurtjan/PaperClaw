@@ -102,6 +102,8 @@ def _insert_link(con: Any, live: str, link_id: str) -> None:
 
 
 def _transplant_one(con: Any, live: str, pub: str, rev: str, manifest_text: str, rev_tables: list[str], apply: bool) -> dict[str, Any]:
+    """Copy one revision's rows, child rows and links from the copy into live and (when `apply`) switch the
+    publication's representative to it. Returns `{"rows": per-table counts, "dropped_links", "deferred"}`."""
     rows: dict[str, int] = {}
     dropped: list[dict[str, Any]] = []
     for table in rev_tables:
@@ -202,6 +204,8 @@ def _missing_links(con: Any, rev: str) -> list[dict[str, Any]]:
 
 
 def _run(live_con: Any, copy_path: str | Path, publication_ids: list[str] | None, apply: bool = True) -> dict[str, Any]:
+    """Transplant every candidate publication from the attached copy into live, one transaction each, then
+    carry the deferred links in a final pass. Returns a report: `pubs`, `skipped`, `dropped_links`, `rows`."""
     live = _live_catalog(live_con)
     live_con.execute(f"ATTACH '{Path(copy_path)}' AS cp (READ_ONLY)")
     try:

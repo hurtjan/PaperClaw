@@ -7,19 +7,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import tempfile
-from pathlib import Path
 from typing import Any
 
 import duckdb
 from bashkit import Bash, BashError, BuiltinResult
 
-from . import rows
-from .chain import ChainError, apply_chain
-from .commands import READ_COMMANDS, REGISTRY, CliError, add_arguments, lookup, run_command
-from .rows import Table, render_tsv
+from .chain import ChainError, column_index
+from .cmdbase import CliError, EngineError, next_overflow, session_dir
+from .commands import READ_COMMANDS, REGISTRY, add_arguments, lookup, run_command
+from .rows import Table, table_text
+from .tablechain import apply_table_chain
 
 LIMITS = {"timeout_seconds": 30, "max_commands": 500, "max_loop_iterations": 1000, "max_memory": 256 * 1024 * 1024}
 MAX_COMMANDS = 16
@@ -29,13 +27,10 @@ MAX_SCRIPTS = 4
 TEXT_TOOLS = ("grep", "sed", "awk", "cut", "head", "tail", "sort", "uniq", "wc", "tr")
 STAGES = ("where", "sort", "cols", "unique", "count_by", "head", "tail", "py", "ids", "body")
 ID_COLUMNS = ("id", "publication_id", "citing_id", "target_id")
-ALLOWED = frozenset({"paperclaw", "out", *STAGES, *TEXT_TOOLS, *REGISTRY, *(a for c in REGISTRY.values() for a in c.aliases)})
+ID_ALIAS = {"id": "publication_id", "publication_id": "id"}      # a column ref may use either name for the other
+ALLOWED = frozenset({"paperclaw", "out", *STAGES, *TEXT_TOOLS, *REGISTRY})
 HINT = ("allowed: paperclaw commands (" + " ".join(REGISTRY) + "), stages (" + " ".join(STAGES) + "), out N, and "
         + " ".join(TEXT_TOOLS) + ", joined by | ; && || or newlines")
-
-
-class EngineError(Exception):
-    """A user-facing failure inside a built-in (becomes a `# error:` line)."""
 
 
 class HeaderMismatch(EngineError):
@@ -83,6 +78,8 @@ def _awk_code(prog: str) -> str:
 
 
 def check_awk(prog: str) -> None:
+    """Reject awk programs that run commands or read the environment (system, getline, ENVIRON, @) or
+    redirect/pipe print output; raises Deny."""
     if _AWK_BAN.search(prog):
         raise Deny("awk: system(), getline, ENVIRON and @ are not allowed")
     code = _awk_code(prog)
@@ -98,6 +95,7 @@ def check_awk(prog: str) -> None:
 
 
 def check_sed(args: list[str]) -> None:
+    """Reject sed invocations that write or execute: -i, -f, and the w, W, e commands or s///w, s///e flags; raises Deny."""
     scripts, skip = [], False
     for k, a in enumerate(args):
         if skip:
@@ -185,11 +183,9 @@ def is_note(line: str) -> bool:
 
 def resolve_col(ref: str, columns: list[str]) -> str:
     """The ONE column resolver of the stages: exact name wins, then the silent id <-> publication_id alias."""
-    if ref in columns:
-        return ref
-    alias = {"id": "publication_id", "publication_id": "id"}.get(ref)
-    if alias and alias in columns:
-        return alias
+    for name in (ref, ID_ALIAS.get(ref)):
+        if (i := column_index(columns, name)) is not None:
+            return columns[i]
     raise EngineError(f"unknown column {ref!r}; columns: {', '.join(columns)}")
 
 
@@ -272,13 +268,8 @@ def _flag_spec(argv: list[str]) -> tuple[str | None, bool, bool, bool]:
     return col, rev, num, uniq
 
 
-def _count_arg(argv: list[str], default: int = 10) -> int:
-    """head/tail count from `N`, `-N` or `-n N`."""
-    return _count_flag(argv, default)[0]
-
-
 def _count_flag(argv: list[str], default: int = 10) -> tuple[int, bool]:
-    """(count, flag form?) of `N` (False) / `-N`, `-n N` (True, like text head: the header line counts)."""
+    """(count, flag form?) of head/tail `N` (False) / `-N`, `-n N` (True, like text head: the header line counts)."""
     toks = [t for t in argv if t != "-n"]
     if len(toks) > 1:
         raise EngineError("expected one count, e.g. head 20")
@@ -307,25 +298,6 @@ def _text_sort(lines: list[str], argv: list[str]) -> list[str]:
 
 
 # ------------------------------------------------------------------- state
-
-def overflow_root() -> Path:
-    if os.environ.get("PAPERCLAW_OVERFLOW_DIR"):  # optional override of the overflow root
-        return Path(os.environ["PAPERCLAW_OVERFLOW_DIR"])
-    return Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / "paperclaw"
-
-
-def next_overflow(directory: Path) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    used = [int(m.group(1)) for p in directory.glob("out*.tsv") if (m := re.fullmatch(r"out(\d+)\.tsv", p.name))]
-    return directory / f"out{max(used, default=0) + 1}.tsv"
-
-
-def session_dir(key: str | None) -> Path:
-    key = key or "default"
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) or key.startswith("."):
-        raise EngineError("key must be 1-64 characters of letters, digits, _ . -")
-    return overflow_root() / key
-
 
 class Run:
     """State of one script: the service, the session key and the header of the last table a built-in printed."""
@@ -362,18 +334,20 @@ class Run:
 
     def emit(self, table: Table) -> BuiltinResult:
         self.header = list(table.columns)
-        text = render_tsv(table) + "".join(f"# {n}\n" for n in [*table.notes, *table.info])
-        return BuiltinResult(stdout=text, stderr="", exit_code=0)
+        return BuiltinResult(stdout=table_text(table), stderr="", exit_code=0)
 
     # -- commands
     def parser(self, cmd) -> argparse.ArgumentParser:
+        """Cached argparse parser of a command that raises EngineError instead of exiting."""
         if cmd.name not in self._parsers:
             p = _Parser(prog=cmd.name, add_help=False)
-            add_arguments(p, cmd, common=False)
+            add_arguments(p, cmd)
             self._parsers[cmd.name] = p
         return self._parsers[cmd.name]
 
     def command(self, cmd, argv: list[str], stdin: str | None) -> BuiltinResult:
+        """Run a registered read command inside a script. A `-` argument is filled from the ids (or `cite`
+        locators) of the piped table, one call per id unless the command takes an id list; results are merged."""
         p = self.parser(cmd)
         if cmd.name == "sql" and not any(a == "--max-rows" or a.startswith("--max-rows=") for a in argv):
             argv = [*argv, "--max-rows", "500"]   # inside run the final cap and `out N` handle overflow
@@ -412,6 +386,8 @@ class Run:
 
     # -- stages
     def stage(self, name: str, argv: list[str], stdin: str | None) -> BuiltinResult:
+        """Run a table stage (head, tail, sort, ids, unique, where, cols, count_by, py, body, ...) on piped
+        stdin; header-less text falls back to plain line semantics. Raises EngineError without input."""
         if name == "body":
             lines = (stdin or "").split("\n")
             hl = "\t".join(self.header or [])
@@ -496,16 +472,12 @@ class Run:
         if name == "sort":
             out = _text_sort(lines, argv)
         else:
-            n = _count_arg(argv)
+            n = _count_flag(argv)[0]
             out = lines[:n] if name == "head" else (lines[-n:] if n else [])
         return BuiltinResult(stdout="".join(ln + "\n" for ln in out), stderr="", exit_code=0)
 
     def chain(self, table: Table, chain: str) -> Table:
-        from .chain_graph import register_graph_steps
-
-        register_graph_steps()
-        cols, body = apply_chain(chain, table.columns, table.rows, context=self.svc)
-        return Table(list(cols), [list(r) for r in body])
+        return apply_table_chain(table, chain, self.svc)
 
     @staticmethod
     def _chain_for(name: str, argv: list[str], table: Table) -> str:
@@ -522,21 +494,11 @@ class Run:
                 raise EngineError("expected one column name")
             return f"{name}({q(int(argv[0]) if argv[0].isdigit() else resolve_col(argv[0], table.columns))})"
         if name in ("head", "tail"):
-            return f"{name}({_count_arg(argv)})"
-        if name == "sort":
-            col, rev, _num, _u = _flag_spec(argv)
-            if col is None:
-                raise EngineError("name a column (sort COL, sort -r COL, sort -k2nr)")
-            if col.isdigit():
-                if not 1 <= int(col) <= len(table.columns):
-                    raise EngineError(f"column {col} out of range 1-{len(table.columns)}")
-                col = table.columns[int(col) - 1]
-            else:
-                col = resolve_col(col, table.columns)
-            return f"sort({q(('-' if rev else '') + col)})"
+            return f"{name}({_count_flag(argv)[0]})"
         raise EngineError(f"unknown stage {name}")
 
     def out(self, argv: list[str]) -> BuiltinResult:
+        """Built-in `out N`: print the overflow file `out<N>.tsv` of this session and restore its table header."""
         if len(argv) != 1 or not argv[0].isdigit():
             raise EngineError("usage: out N  (N from the footer '# n lines, showing k -> out N')")
         path = self.dir / f"out{int(argv[0])}.tsv"
@@ -550,6 +512,8 @@ class Run:
 
     # -- dispatch
     def dispatch(self, name: str, argv: list[str], stdin: str | None) -> BuiltinResult:
+        """Entry for every built-in the script calls (`paperclaw X` is the same as `X`): route to `out`, a
+        stage or a command; user errors become a stderr line and exit code 2."""
         try:
             if name == "paperclaw":
                 if not argv:
@@ -583,7 +547,7 @@ class _Parser(argparse.ArgumentParser):
 def _bare_names(expr: str, header: list[str]) -> str:
     """`year > 2020` -> `r.year > 2020`: bare column names (outside quotes and calls) become r.<column>."""
     names = sorted({h for h in header if re.fullmatch(r"[A-Za-z_]\w*", h)}, key=len, reverse=True)
-    alias = {a: b for a, b in (("id", "publication_id"), ("publication_id", "id")) if a not in header and b in header}
+    alias = {a: b for a, b in ID_ALIAS.items() if a not in header and b in header}
     if not names:
         return expr
     pat = re.compile(r"(?<![\w.])(" + "|".join(map(re.escape, [*names, *alias])) + r")(?![\w(])")
@@ -629,7 +593,8 @@ def cap_output(text: str, run: Run, read: bool = False) -> str:
 
 
 def build_bash(run: Run) -> Bash:
-    names = set(REGISTRY) | {a for c in REGISTRY.values() for a in c.aliases} | {"paperclaw", "out", *STAGES}
+    """Sandboxed bash interpreter whose only commands are the registered built-ins, `paperclaw`, `out` and the stages."""
+    names = set(REGISTRY) | {"paperclaw", "out", *STAGES}
     builtins = {n: (lambda ctx, n=n: run.dispatch(n, list(ctx.argv), ctx.stdin)) for n in names}
     return Bash(custom_builtins=builtins, env={"HOME": "/home/agent", "LC_ALL": "C.UTF-8"}, cwd="/home/agent", **LIMITS)
 

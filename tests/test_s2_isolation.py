@@ -49,6 +49,6 @@ def test_only_s2_and_its_entry_points_reference_s2() -> None:
         p.name for p in root.glob("*.py")
         if p.name != "s2.py" and ("from .s2 " in p.read_text() or "import s2" in p.read_text())
     ]
-    assert offenders == ["service.py"]  # lazily, inside s2_fetch only
-    text = (root / "service.py").read_text()
+    assert offenders == ["service_runs.py"]  # lazily, inside s2_fetch only
+    text = (root / "service_runs.py").read_text()
     assert text.count("from .s2 import") == 1 and "def s2_fetch" in text

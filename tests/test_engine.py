@@ -1,12 +1,12 @@
-"""Script engine (`run` tool, `paperclaw run`): end-to-end over a synthetic corpus built like tests/test_cli_parity.py."""
+"""Script engine (`run` tool): end-to-end over a synthetic corpus (tests/query_helpers.py)."""
 from __future__ import annotations
 
 import asyncio
 
 import pytest
 
-from paperclaw_mcp import cli, engine, server
-from test_cli_parity import _corpus
+from paperclaw_mcp import engine, server
+from query_helpers import _corpus
 
 
 @pytest.fixture
@@ -113,11 +113,7 @@ def test_run_tool_takes_a_list_of_two_scripts(svc):
     assert text.splitlines()[1].startswith("c0\t2018")
 
 
-def test_cli_run_subcommand(svc, capsys):
-    assert cli.main(["run", "search carbon | where 'year > 2020' | cols id"]) == 0
-    assert capsys.readouterr().out == "id\nc2\nc3\n"
-    assert cli.main(["run", "rm x"]) == 1
-    assert "# error:" in capsys.readouterr().out
+
 
 
 def test_guide_run_examples_work(svc):

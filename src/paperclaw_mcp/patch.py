@@ -1,3 +1,17 @@
+"""Addressed paper text and source-anchored markup fragments.
+
+Paper text is shown to workers as addressed lines `[L<n>] <text>` (`render_addressed`,
+`addressed_units`, `addressed_view`; addresses must be sequential from 1).  A worker answers
+with fragment blocks: a header `@@ [L4] @@` or `@@ [L4:L6] @@` followed by the visible source
+text of those units with inline `<pc-...>` markers inserted.  `apply_fragments` anchors each
+fragment inside its declared unit window, optionally tolerating whitespace, ligature and
+line-break-hyphen differences (the accepted text always keeps the canonical source), checks
+markers, overlaps and unit count, and returns the new unit list; any problem raises
+`ProposalValidationError` with `Diagnostic`s.  A body made only of complete `<pc-cite>` spans
+may omit the text between them.  `split_fragments`, `fragment_range` and `canonical_substring`
+are helpers for sharding and quote checks.  Marker syntax and which markers are allowed per
+stage are in markup.py and the stage modules; this module never invents text.
+"""
 from __future__ import annotations
 
 import re
@@ -5,6 +19,7 @@ import unicodedata
 
 from .diagnostics import Diagnostic, ProposalValidationError, reject
 from .markup import TOKEN, invalid_markers, strip_markers
+from .units import unit_id, unit_ids, unit_index
 
 _HEADER = re.compile(r"^@@ \[(L[1-9][0-9]*)(?::(L[1-9][0-9]*))?\] @@$")
 _ADDRESS = re.compile(r"^\[L([1-9][0-9]*)\] (.*)$")
@@ -15,11 +30,12 @@ _CITATION = re.compile(
 
 
 def addressed_view(text: str) -> str:
-    lines = text.removesuffix("\n").split("\n") if text else []
-    return "\n".join(f"[L{index}] {line}" for index, line in enumerate(lines, 1)) + "\n"
+    return render_addressed(text.removesuffix("\n").split("\n") if text else [])
 
 
 def addressed_units(text: str) -> list[str]:
+    """Strip the `[L#]` addresses from addressed text and return the lines; rejects text whose
+    addresses are not sequential from L1."""
     result: list[str] = []
     for expected, line in enumerate(text.removesuffix("\n").split("\n"), 1):
         match = _ADDRESS.fullmatch(line)
@@ -27,7 +43,7 @@ def addressed_units(text: str) -> list[str]:
             reject(
                 "invalid_addressed_text",
                 f"Paper text must contain sequential [L#] addresses; expected L{expected}.",
-                units=(f"L{expected}",),
+                units=(unit_id(expected - 1),),
             )
         result.append(match.group(2))
     return result
@@ -59,10 +75,6 @@ def _independent_citations(fragment: str) -> list[str]:
     if fragment[cursor:].strip():
         return [fragment]
     return [match.group(0) for match in matches]
-
-
-def _invalid_pc_markers(fragment: str) -> list[str]:
-    return invalid_markers(fragment)
 
 
 def _whitespace_matches(
@@ -240,6 +252,84 @@ def _reanchor_whitespace(fragment: str, canonical: str) -> str:
     return "".join(result)
 
 
+def _blocks(content: str, diagnostics: list[Diagnostic]):
+    """Yield ``(header, body_lines)`` per ``@@`` block; stray lines become diagnostics."""
+    lines = content.splitlines()
+    cursor = 0
+    while cursor < len(lines):
+        if not lines[cursor]:
+            cursor += 1
+            continue
+        header = _HEADER.fullmatch(lines[cursor])
+        cursor += 1
+        if header is None:
+            diagnostics.append(
+                Diagnostic(
+                    "malformed_fragment_header",
+                    "Expected an addressed fragment header such as '@@ [L4] @@'.",
+                    received=lines[cursor - 1],
+                )
+            )
+            continue
+        body: list[str] = []
+        while cursor < len(lines) and _HEADER.fullmatch(lines[cursor]) is None:
+            body.append(lines[cursor])
+            cursor += 1
+        yield header, body
+
+
+def _header_units(header: re.Match[str]) -> tuple[str, str]:
+    return header.group(1), header.group(2) or header.group(1)
+
+
+def _anchor_piece(
+    piece: str,
+    source: str,
+    search: tuple[int, int],
+    *,
+    allow_whitespace_variance: bool,
+) -> list[tuple[int, int, str]]:
+    """All anchored placements of one piece inside the (start, end) window."""
+    plain = strip_markers(piece)
+    start, end = search
+    matches: list[tuple[int, int, str]] = []
+    position = source.find(plain, start, end)
+    while position >= 0:
+        matches.append((position, position + len(plain), piece))
+        position = source.find(plain, position + 1, end)
+    if not matches and allow_whitespace_variance:
+        matches = [
+            (left, right, _reanchor_whitespace(piece, source[left:right]))
+            for left, right in _whitespace_matches(source, plain, start, end)
+        ]
+    if not matches and allow_whitespace_variance:
+        matches = [
+            (left, right, _reanchor_tolerant(piece, source, (left, right)))
+            for left, right in _tolerant_matches(source, plain, start, end)
+        ]
+    return matches
+
+
+def _overlap_diagnostics(
+    ordered: list[tuple[int, int, str, tuple[str, ...]]], upstream: list[str]
+) -> list[Diagnostic]:
+    diagnostics: list[Diagnostic] = []
+    for left, right in zip(ordered, ordered[1:]):
+        if left[1] > right[0]:
+            units = left[3] + right[3]
+            diagnostics.append(
+                Diagnostic(
+                    "overlapping_fragments",
+                    "Markup fragments may not overlap the same visible source text.",
+                    units=units,
+                    source_text="\n".join(
+                        upstream[unit_index(unit)] for unit in dict.fromkeys(units)
+                    ),
+                )
+            )
+    return diagnostics
+
+
 def apply_fragments(
     content: str,
     upstream: list[str],
@@ -255,38 +345,14 @@ def apply_fragments(
     may tolerate whitespace-only differences; accepted output always retains the
     canonical source whitespace.
     """
-    lines = content.splitlines()
-    cursor = 0
     fragments: list[tuple[int, int, str, tuple[str, ...]]] = []
     diagnostics: list[Diagnostic] = []
     source = "\n".join(upstream)
     offsets = _range_offsets(upstream)
 
-    while cursor < len(lines):
-        if not lines[cursor]:
-            cursor += 1
-            continue
-        header = _HEADER.fullmatch(lines[cursor])
-        if header is None:
-            diagnostics.append(
-                Diagnostic(
-                    "malformed_fragment_header",
-                    "Expected an addressed fragment header such as '@@ [L4] @@'.",
-                    received=lines[cursor],
-                )
-            )
-            cursor += 1
-            continue
-
-        first = int(header.group(1)[1:]) - 1
-        last = int((header.group(2) or header.group(1))[1:]) - 1
-        cursor += 1
-        body: list[str] = []
-        while cursor < len(lines) and _HEADER.fullmatch(lines[cursor]) is None:
-            body.append(lines[cursor])
-            cursor += 1
-
-        named_units = (header.group(1), header.group(2) or header.group(1))
+    for header, body in _blocks(content, diagnostics):
+        named_units = _header_units(header)
+        first, last = (unit_index(unit) for unit in named_units)
         if first < 0 or last < first or last >= len(upstream):
             diagnostics.append(
                 Diagnostic(
@@ -297,10 +363,10 @@ def apply_fragments(
             )
             continue
 
-        units = tuple(f"L{index + 1}" for index in range(first, last + 1))
+        units = unit_ids(first, last)
         source_text = "\n".join(upstream[first : last + 1])
         fragment = "\n".join(body)
-        malformed = _invalid_pc_markers(fragment)
+        malformed = invalid_markers(fragment)
         if malformed:
             diagnostics.extend(
                 Diagnostic(
@@ -314,9 +380,8 @@ def apply_fragments(
             )
             continue
         pieces = _independent_citations(fragment)
-        window_start = offsets[first]
         window_end = offsets[last] + len(upstream[last])
-        search_start = window_start
+        search_start = offsets[first]
 
         for piece in pieces:
             plain = strip_markers(piece)
@@ -331,25 +396,12 @@ def apply_fragments(
                 )
                 continue
 
-            matches: list[tuple[int, int, str]] = []
-            position = source.find(plain, search_start, window_end)
-            while position >= 0:
-                matches.append((position, position + len(plain), piece))
-                position = source.find(plain, position + 1, window_end)
-            if not matches and allow_whitespace_variance:
-                matches = [
-                    (start, end, _reanchor_whitespace(piece, source[start:end]))
-                    for start, end in _whitespace_matches(
-                        source, plain, search_start, window_end
-                    )
-                ]
-            if not matches and allow_whitespace_variance:
-                matches = [
-                    (start, end, _reanchor_tolerant(piece, source, (start, end)))
-                    for start, end in _tolerant_matches(
-                        source, plain, search_start, window_end
-                    )
-                ]
+            matches = _anchor_piece(
+                piece,
+                source,
+                (search_start, window_end),
+                allow_whitespace_variance=allow_whitespace_variance,
+            )
             if not matches:
                 diagnostics.append(
                     Diagnostic(
@@ -393,20 +445,7 @@ def apply_fragments(
         )
 
     ordered = sorted(fragments, key=lambda fragment: fragment[0])
-    for left, right in zip(ordered, ordered[1:]):
-        if left[1] > right[0]:
-            units = left[3] + right[3]
-            diagnostics.append(
-                Diagnostic(
-                    "overlapping_fragments",
-                    "Markup fragments may not overlap the same visible source text.",
-                    units=units,
-                    source_text="\n".join(
-                        upstream[int(unit[1:]) - 1] for unit in dict.fromkeys(units)
-                    ),
-                )
-            )
-
+    diagnostics.extend(_overlap_diagnostics(ordered, upstream))
     if diagnostics:
         raise ProposalValidationError(*diagnostics)
 
@@ -424,30 +463,10 @@ def apply_fragments(
 
 def split_fragments(content: str) -> list[str]:
     """Split a worker response into independently addressable fragments."""
-    lines = content.splitlines()
-    fragments: list[str] = []
-    cursor = 0
     diagnostics: list[Diagnostic] = []
-    while cursor < len(lines):
-        if not lines[cursor]:
-            cursor += 1
-            continue
-        header = _HEADER.fullmatch(lines[cursor])
-        if header is None:
-            diagnostics.append(
-                Diagnostic(
-                    "malformed_fragment_header",
-                    "Expected an addressed fragment header such as '@@ [L4] @@'.",
-                    received=lines[cursor],
-                )
-            )
-            cursor += 1
-            continue
-        block = [lines[cursor]]
-        cursor += 1
-        while cursor < len(lines) and _HEADER.fullmatch(lines[cursor]) is None:
-            block.append(lines[cursor])
-            cursor += 1
+    fragments: list[str] = []
+    for header, body in _blocks(content, diagnostics):
+        block = [header.string, *body]
         while len(block) > 1 and not block[-1]:
             block.pop()
         fragments.append("\n".join(block))
@@ -466,6 +485,5 @@ def fragment_range(fragment: str) -> tuple[int, int]:
             "Expected an addressed fragment header such as '@@ [L4] @@'.",
             received=first_line,
         )
-    first = int(header.group(1)[1:])
-    last = int((header.group(2) or header.group(1))[1:])
+    first, last = (unit_index(unit) + 1 for unit in _header_units(header))
     return first, last

@@ -46,7 +46,6 @@ from .matching import TargetIndex, fetch_corpus_targets, generate_candidates, sc
 # ---------------------------------------------------------------------------
 
 BANDS = ("AUTO_SAME", "AUTO_DIFFERENT", "REVIEW")
-QUEUES = ("auto", "llm", "human")
 
 # Hard flags; any one blocks AUTO_SAME.
 C_TITLE = "C_TITLE"
@@ -57,7 +56,6 @@ C_DOI_SUSPECT = "C_DOI_SUSPECT"
 C_JUNK = "C_JUNK"
 C_VOLUME = "C_VOLUME"
 GENERIC = "GENERIC"  # generic-title stoplist -> review
-HARD_FLAGS = (C_TITLE, C_AUTHOR, C_YEAR, C_DOI, C_DOI_SUSPECT, C_JUNK, C_VOLUME, GENERIC)
 FORCE_REVIEW_FLAGS = {C_DOI_SUSPECT, C_VOLUME, GENERIC}
 
 C_TITLE_SIM = 0.50  # below this (and no prefix containment) -> C_TITLE; both titles non-empty only
@@ -276,6 +274,7 @@ def is_generic_title(title: str) -> bool:
 
 
 def junk_reasons(side: Mapping[str, Any]) -> list[str]:
+    """Reasons a record looks like junk: numeric id, empty/journal-name/very short title, year 0."""
     reasons = []
     local = _text(side.get("local_id"))
     if local and re.fullmatch(r"\d+", local):
@@ -411,6 +410,7 @@ def band(f: Mapping[str, Any], fl: Sequence[str]) -> tuple[str, str | None]:
 
 
 def high_impact(f: Mapping[str, Any], fl: Sequence[str]) -> list[str]:
+    """Reasons a pair's decision matters enough for a human: many citation edges, legacy text/section data, junk flag."""
     reasons = []
     if f["edges"] > HIGH_IMPACT_EDGES:
         reasons.append("edges")
@@ -639,6 +639,7 @@ def dry_run(con: Any, *, recheck: bool = False) -> dict[str, Any]:
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
+    """Render a dry-run report (counts per band, queue, flag, route; top pairs by impact; new publications) as markdown."""
     out = [f"# Identity review dry run (scope `{report['scope']}`)", "", f"Pairs: {report['pairs']}. Nothing was written.", ""]
     for title, key in (("Bands", "bands"), ("Queues", "queues"), ("Flags", "flags"), ("Routes", "routes"), ("High impact reasons", "high_impact")):
         out += [f"## {title}", "", "| key | n |", "|---|---|"]
@@ -788,6 +789,7 @@ def resolve_publication(con: Any, key: str) -> str | None:
 
 
 def write_history(con: Any, publication_id: str, scheme: str, value: str, action: str, batch_id: str) -> None:
+    """Append one row to `identifier_history` recording an identifier change (used for undo)."""
     con.execute(
         "INSERT INTO identifier_history(history_id, publication_id, scheme, value, action, batch_id) VALUES (?, ?, ?, ?, ?, ?)",
         [_history_id(), publication_id, scheme, value, action, batch_id])
@@ -800,6 +802,8 @@ def identifier_owner(con: Any, scheme: str, value: str) -> str | None:
 
 def add_identifier(con: Any, publication_id: str, scheme: str, value: str, batch_id: str, *, source: str = "identity_review",
                    provenance: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Insert an identifier row for the publication plus a history row; returns the record
+    `{scheme, value, action: "add", to}`."""
     con.execute(
         "INSERT INTO publication_identifiers(publication_id, scheme, value, source, provenance) VALUES (?, ?, ?, ?, CAST(? AS JSON))",
         [publication_id, scheme, value, source, _json(dict(provenance or {"kind": "identity_review", "batch_id": batch_id}))])

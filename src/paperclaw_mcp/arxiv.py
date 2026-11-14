@@ -35,7 +35,7 @@ PDF = "https://arxiv.org/pdf/"
 
 
 class ArxivError(RuntimeError):
-    pass
+    """An arXiv lookup or download failed (HTTP, network, size limit, or nothing to download)."""
 
 
 def file_stem(arxiv_id: str, version: int) -> str:
@@ -43,6 +43,8 @@ def file_stem(arxiv_id: str, version: int) -> str:
 
 
 class ArxivClient:
+    """Minimal arXiv HTTP client: one paced, retrying, size-capped GET (opener and clock are injectable)."""
+
     def __init__(
         self,
         *,
@@ -103,6 +105,9 @@ def _latest(client: ArxivClient, arxiv_id: str) -> tuple[int, str | None]:
 
 
 class ArxivService:
+    """Downloads arXiv papers (LaTeX source or PDF) into the inbox on explicit request, with a sidecar
+    `.meta.json`; reads the corpus only to resolve ids and skip papers already present."""
+
     def __init__(self, settings: Settings, client: ArxivClient | None = None, store: CorpusStore | None = None) -> None:
         self.settings = settings
         self.client = client or ArxivClient()
@@ -157,6 +162,9 @@ class ArxivService:
     # -- fetch -----------------------------------------------------------------
 
     def fetch(self, ids: list[str], prefer: str = "source", force: bool = False) -> dict[str, Any]:
+        """Fetch each arXiv id or publication id into the inbox; `prefer` is "source" or "pdf".
+        Returns `{"results": {id: outcome text}, "counts": {first word of outcome: n}}`; failures are
+        reported per id, not raised."""
         if prefer not in {"source", "pdf"}:
             raise ValueError("prefer must be 'source' or 'pdf'")
         report: dict[str, str] = {}
@@ -174,6 +182,8 @@ class ArxivService:
         return {"results": report, "counts": counts}
 
     def _fetch_one(self, wanted: str, prefer: str, force: bool) -> str:
+        """Download one paper (source first when preferred, PDF as fallback) and write file plus sidecar
+        to the inbox. Returns "fetched <name>", "no_arxiv_id", "already_in_corpus" or "already_fetched"."""
         arxiv, publication_id, s2_id = self._resolve(wanted)
         if arxiv is None:
             return "no_arxiv_id"

@@ -5,11 +5,11 @@ from paperclaw_mcp.chain import ChainError, apply_chain
 
 H = ["src", "page", "text", "value"]
 ROWS = [
-    ("S1", 3, "Scope 1 emissions", "12,300"),
-    ("S2", 10, "Scope 2 market-based", "1.2 Mio"),
-    ("S3", 10, "Draft note", "(450)"),
+    ("S1", 3, "Scope 1 emissions", "12300"),
+    ("S2", 10, "Scope 2 market-based", "1200000"),
+    ("S3", 10, "Draft note", "-450"),
     ("S4", 55, "Scope 3 upstream", "n/a"),
-    ("S5", 60, "scope 3 downstream", "2.000"),
+    ("S5", 60, "scope 3 downstream", "2000"),
 ]
 
 

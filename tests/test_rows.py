@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from paperclaw_mcp import rows
-from test_cli import FakeService
+from query_helpers import FakeService
 
 
 def test_cell_normalises_nested():

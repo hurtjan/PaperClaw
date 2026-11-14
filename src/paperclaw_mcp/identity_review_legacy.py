@@ -41,6 +41,7 @@ def _rows(con: Any, table: str, tables: set[str]) -> dict[str, dict[str, Any]]:
 
 
 def legacy_side(key: str, row: Mapping[str, Any], *, kind: str, publication_id: str | None) -> dict[str, Any]:
+    """Turn a legacy table row into the "side" record the identity review compares (normalized doi, arxiv, year, authors)."""
     doi_raw = row.get("doi")
     doi, arxiv = normalize_doi(doi_raw), normalize_arxiv(row.get("arxiv_id"))
     if doi is None and arxiv is None:
@@ -107,6 +108,7 @@ class P0cEvidence:
         return side
 
     def evidence(self, la: str | None, lb: str | None) -> dict[str, Any]:
+        """P0c facts for a pair of legacy ids: `alias_origin`, `pre` (per side a/b) and `doi_listed`/`doi_owner`; only keys that apply."""
         out: dict[str, Any] = {}
         origin = {n: self.origin[i] for n, i in (("a", la), ("b", lb)) if i and i in self.origin}
         if origin:
@@ -124,6 +126,7 @@ _P0C_CACHE: dict[str, P0cEvidence] = {}
 
 
 def load_p0c(root: Path | str | None = None) -> P0cEvidence:
+    """The P0c evidence for a directory (default directory when None), loaded once and cached."""
     key = str(DEFAULT_P0C_DIR if root is None else root)
     if key not in _P0C_CACHE:
         _P0C_CACHE[key] = P0cEvidence(root)
@@ -145,6 +148,7 @@ class LegacyCorpus:
         self._sections: Counter[str] | None = None
 
     def side(self, legacy_id: str) -> dict[str, Any] | None:
+        """Side record for a legacy id from the live or archive table (completed with P0c data), None if unknown."""
         if legacy_id in self.live:
             pub = "legacy_pub_" + legacy_id
             side = legacy_side("live:" + legacy_id, self.live[legacy_id], kind="live", publication_id=pub if pub in self.pub_ids else None)
@@ -161,16 +165,19 @@ class LegacyCorpus:
                 self._in.setdefault(_text(cited), []).append(_text(printed))
 
     def outgoing(self, legacy_id: str) -> set[str]:
+        """Legacy ids cited by this legacy paper."""
         if self._out is None:
             self._citations()
         return self._out.get(legacy_id, set())  # type: ignore[union-attr]
 
     def incoming_titles(self, legacy_id: str) -> list[str]:
+        """The cited-title strings printed in citing papers' references to this legacy id, one per incoming citation."""
         if self._out is None:
             self._citations()
         return self._in.get(legacy_id, [])
 
     def sections(self, legacy_id: str) -> int:
+        """Number of legacy section rows stored for this legacy id."""
         if self._sections is None:
             self._sections = Counter()
             if "legacy_sections" in self.tables:
@@ -191,6 +198,8 @@ class LegacyCorpus:
         return side
 
     def evidence(self, a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, Any]:
+        """Pair evidence from the legacy data: `cite_overlap` (Jaccard of cited ids, None if neither cites), `cited_title_votes`,
+        `edges` (incoming citations of both), `data` (raw text/section counts per side), plus the P0c facts."""
         la, lb = _legacy_id(a), _legacy_id(b)
         out_a = self.outgoing(la) if la else set()
         out_b = self.outgoing(lb) if lb else set()

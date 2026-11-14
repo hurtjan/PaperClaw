@@ -1,4 +1,4 @@
-"""Pure flattening of QueryService results into (columns, rows) tables, shared by the CLI and MCP tools."""
+"""Pure flattening of QueryService results into (columns, rows) tables, used by the query commands."""
 from __future__ import annotations
 
 import re
@@ -78,6 +78,7 @@ def schema_rows(result: dict[str, Any], names: list[str] | None = None) -> Table
 
 
 def publication_rows(item: dict[str, Any]) -> Table:
+    """One-row table of a publication record (id, revision, state, year, authors, S2 fields, venue, abstract, title)."""
     authors = item.get("authors") or []
     names = "; ".join(authors) if all(isinstance(x, str) for x in authors) else authors
     cols = ["publication_id", "revision_id", "state", "year", "authors", "external", "s2_cites", "manifest", "venue", "abstract", "title"]
@@ -88,6 +89,7 @@ def publication_rows(item: dict[str, Any]) -> Table:
 
 
 def citations_rows(occurrences: list[dict[str, Any]]) -> Table:
+    """Table of a publication's in-text citation occurrences, one row per occurrence and cited reference."""
     rows = []
     for occ in occurrences:
         for ref in occ.get("references") or [{}]:
@@ -99,6 +101,8 @@ def citations_rows(occurrences: list[dict[str, Any]]) -> Table:
 
 
 def references_rows(refs: list[dict[str, Any]], contexts: bool = False) -> Table:
+    """Table of a bibliography: one row per reference with its link target and mention counts, or with
+    `contexts` one row per citing context."""
     rows = []
     if contexts:
         for ref in refs:
@@ -122,6 +126,8 @@ def references_rows(refs: list[dict[str, Any]], contexts: bool = False) -> Table
 
 def cited_by_rows(result: dict[str, Any], target_id: str, contexts: bool = False,
                   with_contexts_only: bool = False, offset: int = 0) -> Table:
+    """Table of the publications citing `target_id`: one row per citer, or with `contexts` one row per
+    citing context. A note says how to page on when the result was truncated."""
     rows = []
     if contexts:
         for c in result["citing"]:
@@ -155,7 +161,7 @@ SUMMARY_COLUMNS = ["scope", "section_id", "heading", "level", "status", "summary
 
 
 def summaries_rows(result: dict[str, Any]) -> Table:
-    """Shared by the CLI and MCP: heading indented by (level - 1) * 2 spaces, evidence as unit ranges."""
+    """Heading indented by (level - 1) * 2 spaces, evidence as unit ranges."""
     rows = []
     if result.get("paper"):
         p = result["paper"]
@@ -191,5 +197,10 @@ def tsv_cell(value: Any) -> str:
 
 
 def render_tsv(table: Table) -> str:
-    """Header line plus one line per row, each newline-terminated (shared by the CLI and the script engine)."""
+    """Header line plus one line per row, each newline-terminated (used by the script engine)."""
     return "\n".join(["\t".join(table.columns), *("\t".join(tsv_cell(v) for v in row) for row in table.rows)]) + "\n"
+
+
+def table_text(table: Table) -> str:
+    """The script engine's output form of a table: TSV, then its notes and info as `# ` lines."""
+    return render_tsv(table) + "".join(f"# {n}\n" for n in [*table.notes, *table.info])

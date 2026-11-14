@@ -317,7 +317,6 @@ def _rebuild_reference_links(con: Any) -> None:
             con.execute(s)
 
 
-LINK_METHODS =("doi", "arxiv", "title_author_year", "worker_judged", "legacy_import", "manual")
 # cited_by(include_contexts=True) returns at most this many contexts per citing reference.
 MAX_CONTEXTS_PER_REFERENCE = 3
 _LOCK_RETRY_SECONDS = 3.0
@@ -1252,6 +1251,8 @@ def write_publication_keys(con: Any, publication_id: str, title: Any, authors: A
 
 
 def reference_key_row(reference_id: str, publication_id: str, fields: dict[str, Any]) -> list[Any]:
+    """One `reference_keys` row from a reference's fields: reference_id, publication_id, title key,
+    title prefix, author key, year, normalized DOI, normalized arXiv id."""
     year = fields.get("year")
     return [
         reference_id, publication_id,
@@ -1449,6 +1450,21 @@ class CorpusStore:
         finally:
             con.close()
 
+    def source_hashes(self) -> set[str]:
+        """SHA-256 of every source file a published revision came from (import skips these).
+        Empty when the corpus does not exist yet."""
+        if not self.path.is_file():
+            return set()
+        with self._read_connection() as con:
+            if not con.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_name = 'publication_revisions'"
+            ).fetchone():
+                return set()
+            rows = con.execute(
+                "SELECT DISTINCT json_extract_string(provenance, '$.source.sha256') FROM publication_revisions"
+            ).fetchall()
+        return {row[0] for row in rows if row[0]}
+
     def _open_read(self) -> duckdb.DuckDBPyConnection:
         if not self.path.is_file():
             raise FileNotFoundError(f"corpus database does not exist: {self.path}")
@@ -1470,8 +1486,12 @@ class CorpusStore:
         revision_id: str,
         on_duplicate: str | None = None,
         target_publication_id: str | None = None,
+        provenance_extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Publish one ready workflow revision from immutable artifacts.
+
+        ``provenance_extra`` (source file, run, software, stages, models) is stored with
+        the revision in ``publication_revisions.provenance``.
 
         The workflow connection is read-only.  Re-running the same revision is
         safe only when its artifact digest is unchanged.
@@ -1572,7 +1592,7 @@ class CorpusStore:
         metadata = structure.get("metadata", {})
         target_mode = target_publication_id is not None
         publication_id = target_publication_id if target_mode else "pub_" + revision_id
-        provenance = {"kind": "workflow_artifact", "revision_id": revision_id}
+        provenance = {**(provenance_extra or {}), "kind": "workflow_artifact", "revision_id": revision_id}
         if target_mode:
             provenance["origin"] = "legacy_rerun"
         with self._connection() as con:
@@ -2192,6 +2212,8 @@ class CorpusStore:
             )
 
     def publication(self, publication_id: str) -> dict[str, Any] | None:
+        """The publication's row as a dict (authors and manifest decoded; venue and abstract when the
+        schema has them), or None if unknown."""
         con = self._open_read()
         try:
             have = {r[0] for r in con.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'publications'").fetchall()}
@@ -2711,6 +2733,8 @@ class CorpusStore:
         return result
 
     def summaries_for(self, publication_id: str, revision: str | None = None) -> dict[str, Any]:
+        """The document summary (`paper`, or None) and the per-section summaries in section order
+        (`sections`, summary fields None for sections without one), for the given or current revision."""
         con = self._open_read()
         try:
             version = schema_version(con)
@@ -2736,6 +2760,8 @@ class CorpusStore:
         }
 
     def analysis_for(self, publication_id: str, kind: str | None = None) -> list[dict[str, Any]]:
+        """The publication's analysis records (record_id, kind, payload, status, provenance),
+        optionally only one kind."""
         con = self._open_read()
         try:
             if kind is None:
@@ -2897,6 +2923,7 @@ class CorpusStore:
         return len(counts)
 
     def s2_citing_known(self, publication_id: str) -> set[str]:
+        """The S2 ids of citers already stored for this publication."""
         con = self._open_read()
         try:
             return {r[0] for r in con.execute("SELECT s2_id FROM s2_citing WHERE cited_publication_id = ?", [publication_id]).fetchall()}
@@ -2904,6 +2931,7 @@ class CorpusStore:
             con.close()
 
     def s2_save_citing(self, publication_id: str, rows: list[dict[str, Any]]) -> int:
+        """Store (insert or replace) S2 citer rows for a cited publication; returns how many rows."""
         if not rows:
             return 0
         with self._connection() as con:

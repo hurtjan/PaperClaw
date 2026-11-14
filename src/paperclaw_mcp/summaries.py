@@ -1,28 +1,24 @@
+"""Summaries stage: source-grounded paper and section summaries.
+
+Unlike the markup stages the worker answers with one JSON object.  `accept_summaries`
+validates it for either a `paper` assignment (exactly `{"paper": {...}}`, null allowed only as
+a confirmable `missing_paper_summary` concern) or a `sections` assignment (exactly
+`{"sections": [...]}`, one record per assigned `section_id`).  Every record has exactly
+`summary`, `evidence` and `limitations` (plus `section_id` for sections); each evidence block
+is `{source_units, quote}` with contiguous `L<n>` units inside the task's ranges, and the quote
+must be one unambiguous substring of the visible text (markers stripped), which is stored in
+its canonical source form.  All failing records are reported together so one retry can fix
+them.  Returns `(records, metrics)`; it never touches a database.
+"""
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
 from .diagnostics import Concerns, Diagnostic, ProposalValidationError, reject
 from .markup import strip_markers
 from .patch import addressed_units, canonical_substring
-
-
-def _object(content: str) -> dict[str, Any]:
-    try:
-        value = json.loads(content)
-    except (TypeError, json.JSONDecodeError):
-        reject(
-            "invalid_json_response",
-            "The summary response must be one complete JSON object.",
-        )
-    if not isinstance(value, dict):
-        reject(
-            "invalid_json_response",
-            "The summary response must be one complete JSON object.",
-        )
-    return value
+from .stage import document_header, parse_json_object
 
 
 def _unit_number(unit: Any) -> int | None:
@@ -38,6 +34,8 @@ def _evidence_block(
     allowed_lines: set[int],
     field: str,
 ) -> dict[str, Any]:
+    """Validate one evidence block (consecutive allowed source units plus a quote found in their
+    text) and return it with the quote in its canonical source form."""
     if not isinstance(block, dict) or set(block) != {"source_units", "quote"}:
         reject(
             "invalid_summary_evidence",
@@ -141,6 +139,8 @@ def _summary_record(
     allowed_lines: set[int],
     expected_section_id: str | None,
 ) -> dict[str, Any]:
+    """Validate one summary record (summary text, grounded evidence, limitations, and the
+    assigned section_id for a section summary) and return it normalized."""
     expected_keys = {"summary", "evidence", "limitations"}
     if expected_section_id is not None:
         expected_keys.add("section_id")
@@ -203,7 +203,7 @@ def accept_summaries(
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Validate one paper or bounded section-summary task."""
     concerns = Concerns(waived)
-    payload = _object(content)
+    payload = parse_json_object(content, "summary")
     visible_lines = [
         strip_markers(line)
         for line in addressed_units(addressed_citations)
@@ -236,11 +236,11 @@ def accept_summaries(
         warnings = concerns.settle()
         return (
             {
-                "document": {
-                    "revision_id": revision_id,
-                    "stage": "summaries",
-                    "status": "complete" if paper is not None else "missing",
-                },
+                "document": document_header(
+                    revision_id,
+                    "summaries",
+                    "complete" if paper is not None else "missing",
+                ),
                 "paper": paper,
                 "sections": [],
                 "warnings": warnings,
@@ -297,11 +297,7 @@ def accept_summaries(
         raise ProposalValidationError(*failures)
     return (
         {
-            "document": {
-                "revision_id": revision_id,
-                "stage": "summaries",
-                "status": "complete",
-            },
+            "document": document_header(revision_id, "summaries"),
             "paper": None,
             "sections": records,
             "warnings": concerns.settle(),

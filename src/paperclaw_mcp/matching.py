@@ -54,7 +54,6 @@ MIN_CANDIDATE_SCORE = 1.0
 MAX_SHARD_REFERENCES = 20
 
 DECISIONS = ("match", "none")
-ORIGINS = ("auto", "worker", "degraded")
 CONFIDENCES = ("exact", "probable")
 
 _EXACT_SIGNALS = {"doi_match", "arxiv_match", "s2_id_match", "title_exact"}
@@ -100,6 +99,7 @@ def title_text(record: Mapping[str, Any]) -> str:
 
 
 def year_difference(left: Mapping[str, Any], right: Mapping[str, Any]) -> int | None:
+    """Absolute difference of the two records' years, None when either year is missing or not four digits."""
     left_year = year_value(left.get("year"))
     right_year = year_value(right.get("year"))
     if left_year is None or right_year is None:
@@ -122,6 +122,7 @@ def title_similarity(left: str, right: str) -> tuple[float, float]:
 
 
 def title_sim_band(title_sim: float) -> str:
+    """Name of the similarity band: exact (>= 0.97), high (0.90), mid_high (0.80), mid (0.70), low (> 0), none."""
     if title_sim >= 0.97:
         return "exact"
     if title_sim >= 0.90:
@@ -774,6 +775,7 @@ def decision_line(
     target_id: str | None = None,
     confidence: str | None = None,
 ) -> str:
+    """Worker-format decision line for one reference: `@@h@@ [match] @@target@@ [confidence]` or `@@h@@ [no]`."""
     if decision == "match" and target_id:
         line = f"@@{handle}@@ [match] @@{target_id}@@"
         return f"{line} [{confidence}]" if confidence in CONFIDENCES else line
@@ -781,6 +783,7 @@ def decision_line(
 
 
 def source_line_bounds(source_units: Sequence[str]) -> tuple[int, int] | None:
+    """`(first, last)` line numbers among the `L<n>` source units, None when there are none."""
     numbers = [
         int(match.group(1))
         for unit in source_units

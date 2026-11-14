@@ -8,29 +8,19 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from .chain import ChainError, graph_budget_left, register_step
-from .rows import cell, cited_by_rows, columnar_rows, publication_rows, references_rows
+from .chain import ChainError, Rows, graph_budget_left, register_step
+from .rows import cell, cited_by_rows, columnar_rows, references_rows
 
 MAX_IDS = 50
 MAX_OUT_ROWS = 20_000
 CITED_BY_LIMIT = 1000
 STEP_BUDGET = 20.0          # seconds of service calls per step
 
-_registered = False
-
 
 def _id_column(columns: list, args: list, what: str) -> int:
     if not args:
         raise ChainError(f"{what}() needs an id column, e.g. {what}(\"id\")")
-    ref = args[0]
-    if isinstance(ref, bool) or not isinstance(ref, (str, int)):
-        raise ChainError(f"{what}(): first argument must be a column name or 1-based number")
-    if isinstance(ref, int):
-        if 1 <= ref <= len(columns):
-            return ref - 1
-    elif ref in columns:
-        return columns.index(ref)
-    raise ChainError(f"{what}(): unknown column {ref!r}. Columns: {', '.join(map(str, columns))}")
+    return Rows(columns).col(args[0], f"{what}() column")
 
 
 def _flags(args: list, allowed: set[str], what: str) -> set[str]:
@@ -149,10 +139,7 @@ def _seed_step(what, allowed, call):
 
 
 def register_graph_steps() -> None:
-    """Add the graph steps to the chain registry (idempotent)."""
-    global _registered
-    if _registered:
-        return
+    """Add the graph steps to the chain registry (idempotent: done once at import; kept for callers that re-register)."""
     register_step("refs", _refs)
     register_step("cited_by", _cited_by)
     register_step("pub", _pub)
@@ -161,4 +148,6 @@ def register_graph_steps() -> None:
         lambda svc, ids, f: svc.related(ids, method=next(iter(f), "cocited"), limit=200)))
     register_step("rank", _seed_step(
         "rank", {"reverse"}, lambda svc, ids, f: svc.rank(seeds=ids, limit=200, reverse="reverse" in f)))
-    _registered = True
+
+
+register_graph_steps()

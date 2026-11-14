@@ -3,7 +3,6 @@ Job: answer corpus, paper and literature questions, read-only, from the corpus o
 outside it (files, web, other DBs), saying what and why. If nothing is relevant, say so; do not widen the search.
 Subagents get these rules and this key, and call `guide` first.
 Tools: `guide(topic)`, `run(script | [scripts], key=, input=)`, `start(label)` (new key). One key per research task, passed to subagents.
-Terminal: `paperclaw run --key K '...'`, or `paperclaw <command>` for non-session commands.
 Cheat sheet (`guide("commands")` has every flag and column):
 - `search TERMS [--limit N --no-stubs]` papers by BM25; `passages Q [--in IDS|-] [--top N --by-pub --count]` full text -> id, src, snippet
 - `read SRC` (`PUB`, `PUB:L12-L30`, `PUB:S<section_id>` from `outline`, `PUB:abstract`), `context PUB:L12 -n 5`, `section PUB SEC`, `outline PUB`
@@ -35,7 +34,6 @@ Topics (`guide("<topic>")`): commands, graph, text, sql, chains, ids, session, c
 Every command, generated from the registry. `-` among the positionals reads ids from the previous stage (first id-like column:
 id, publication_id, citing_id, target_id; `ids COL` or `--ids-from COL` pick another). Locators: `PUB:L12-L30`, `PUB:S<section_id>`.
 `run(script)` takes up to 4 scripts as a list (sections `## [i/n]`). Commands chain with `|`, `;`, `&&`, `||` or newlines (max 16).
-`paperclaw <cmd>` is the same as `<cmd>`; `--json` and `--py` exist only on the CLI.
 
 {{COMMANDS}}
 
@@ -106,6 +104,6 @@ log reads and `search`, `passages` log searches per key. `unread PUB` (line rang
 Tag: `{src:<pub>:L<a>[-L<b>] "quote"}` (quote optional, at most 300 chars, `'` inside); for the abstract `{src:<pub>:abstract "quote"}`
 (after `read PUB:abstract`; `check` matches the quote against the abstract). `cite -` also works on `read`/`context`/`section` output (locators from its lines). `cite SRC...|-` gives
 `src tag` rows with the quote taken from the cited lines: `run("passages 'carbon budget' --top 5 | cite -")`.
-`check` reads the draft as `run("check", input=<text>)` (CLI `run --input FILE check`) and returns `tag ok problem`: unknown
+`check` reads the draft as `run("check", input=<text>)` and returns `tag ok problem`: unknown
 publication, line out of range, quote not found, quote found outside the range, malformed tags, plus `no tag` rows for untagged
 paragraphs of 80+ chars. Fix every problem before reporting; the main session runs it on subagent reports too.

@@ -4,6 +4,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import time as _time
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -11,15 +12,13 @@ from typing import Any
 
 import duckdb
 
-from .corpus import (REVISION_SCOPE_VERSION, CorpusStore, publication_text_info, read_publication_lines,
+from .corpus import (_LOCK_RETRY_SECONDS, REVISION_SCOPE_VERSION, CorpusStore, publication_text_info, read_publication_lines,
                      revision_scope_sql, schema_version)
 from .markup import strip_markers
+from .visibility import HIDDEN_STATES, visible_sql
 
 
 _MAX_ROWS = 500
-# States no search/rank/related result returns, on top of the caller's exclude_states. An identity-review undo
-# retires the publications it created; they stay in the corpus (audit trail), only the read paths hide them.
-HIDDEN_STATES = ("retired",)
 # text(): at most this many lines / characters per call; the rest is offered as ``next``.
 TEXT_MAX_LINES = 200
 TEXT_MAX_CHARS = 6000
@@ -126,7 +125,6 @@ def _revision_scope(alias: str, version: int = 0) -> str:
 def _view_sql(version: int = 0) -> dict[str, tuple[tuple[str, ...], Any]]:
     """view name -> (required tables, builder(columns_of) -> SQL).  Order matters only for readability.
     ``version`` is the corpus schema version (revision scoping from v10)."""
-    hidden = ", ".join(f"'{s}'" for s in HIDDEN_STATES)
 
     def papers(have: Any) -> str:
         # Mirrors CorpusStore.publication (venue/abstract only when the columns exist), search_columnar
@@ -135,8 +133,7 @@ def _view_sql(version: int = 0) -> dict[str, tuple[tuple[str, ...], Any]]:
         abstract = "p.abstract" if "abstract" in have("publications") else "CAST(NULL AS VARCHAR)"
         doi = ("(SELECT min(i.value) FROM publication_identifiers i WHERE i.publication_id = p.publication_id AND i.scheme = 'doi')"
                if have("publication_identifiers") else "CAST(NULL AS VARCHAR)")
-        stub = (" AND NOT (p.state = 's2_stub' AND NOT EXISTS (SELECT 1 FROM s2_citer_links k "
-                "WHERE k.publication_id = p.publication_id AND k.status = 'accepted'))") if have("s2_citer_links") else ""
+        visible = visible_sql("s2_citer_links" if have("s2_citer_links") else None)
         # work_id: connected components over accepted same_work relations (publication_relations), min-label propagation.
         if have("publication_relations"):
             accepted = " AND status = 'accepted'" if "status" in have("publication_relations") else ""
@@ -163,7 +160,7 @@ def _view_sql(version: int = 0) -> dict[str, tuple[tuple[str, ...], Any]]:
               COALESCE(nl.n, 0) DESC, p.publication_id) AS rn
             FROM comp c JOIN multi USING (comp) JOIN publications p ON p.publication_id = c.node
             LEFT JOIN nl ON nl.publication_id = p.publication_id
-            WHERE p.state NOT IN ({hidden}){stub}) WHERE rn = 1)
+            WHERE {visible}) WHERE rn = 1)
         """
             work = "COALESCE(rep.rep, p.publication_id)"
             join = "LEFT JOIN comp ON comp.node = p.publication_id LEFT JOIN rep ON rep.comp = comp.comp"
@@ -176,7 +173,7 @@ def _view_sql(version: int = 0) -> dict[str, tuple[tuple[str, ...], Any]]:
                CASE WHEN p.publication_id LIKE 'legacy_pub_%' OR p.state LIKE 'legacy%' THEN 'legacy' ELSE 'pipeline' END AS source,
                p.representative_revision_id
         FROM publications p {join}
-        WHERE p.state NOT IN ({hidden}){stub}"""
+        WHERE {visible}"""
 
     def lines(have: Any) -> str:
         # Mirrors the text_lines view (corpus._ensure_text_lines_view / read_publication_lines).
@@ -248,20 +245,27 @@ class QueryService:
         self.path = Path(path)
         self.store = CorpusStore(self.path)
 
-    def _connect(self) -> duckdb.DuckDBPyConnection:
+    def connect(self, views: bool = False) -> duckdb.DuckDBPyConnection:
+        """A fresh read-only connection (the caller closes it); `views=True` adds the TEMP agent views (sql/schema only)."""
         if not self.path.is_file():
             raise FileNotFoundError(f"corpus database does not exist: {self.path}")
-        con = duckdb.connect(
-            str(self.path),
-            read_only=True,
-            config={"enable_external_access": "false"},
-        )
-        create_agent_views(con)
+        deadline = _time.monotonic() + _LOCK_RETRY_SECONDS      # a finalize write may hold the file for a moment
+        while True:
+            try:
+                con = duckdb.connect(str(self.path), read_only=True, config={"enable_external_access": "false"})
+                break
+            except (duckdb.IOException, duckdb.ConnectionException) as error:
+                text = str(error).lower()
+                if ("lock" not in text and "different configuration" not in text) or _time.monotonic() >= deadline:
+                    raise
+                _time.sleep(0.05)
+        if views:
+            create_agent_views(con)
         return con
 
     def schema(self) -> dict[str, Any]:
         """List tables and columns in the current schema without reading rows."""
-        con = self._connect()
+        con = self.connect(views=True)
         try:
             return self._schema(con)
         finally:
@@ -310,7 +314,7 @@ class QueryService:
         if not query or not query.strip():
             raise ValueError("query must not be empty")
 
-        con = self._connect()
+        con = self.connect(views=True)
         try:
             statements = con.extract_statements(query)
             if len(statements) != 1:
@@ -343,13 +347,15 @@ class QueryService:
             con.close()
 
     @staticmethod
-    def _hidden(exclude_states: list[str] | None) -> list[str]:
+    def hidden_states(exclude_states: list[str] | None) -> list[str]:
+        """The caller's exclude_states plus the states no read path returns."""
         return sorted({*(exclude_states or ()), *HIDDEN_STATES})
 
     def search(self, query: str | list[str], limit: int = 20, exclude_states: list[str] | None = None) -> dict[str, Any]:
-        return self.store.search_columnar(query, limit=limit, exclude_states=self._hidden(exclude_states))
+        return self.store.search_columnar(query, limit=limit, exclude_states=self.hidden_states(exclude_states))
 
     def publication(self, publication_id: str) -> dict[str, Any] | None:
+        """The publication's record, with stored S2 rows under `external` and `s2_cites` when present; None if unknown."""
         item = self.store.publication(publication_id)
         if item is not None and (external := self._external(publication_id)):
             item["external"] = external
@@ -371,6 +377,8 @@ class QueryService:
         self, publication_id: str, limit: int = 200, include_contexts: bool = False,
         include_s2: bool = True, offset: int = 0,
     ) -> dict[str, Any]:
+        """Publications citing this one, paged by `limit`/`offset`, optionally with citation contexts and S2
+        citers; stored S2 rows are added under `external`."""
         result = self.store.cited_by(publication_id, limit=limit, include_contexts=include_contexts,
                                      include_s2=include_s2, offset=offset)
         if external := self._external(publication_id):
@@ -380,13 +388,16 @@ class QueryService:
     def rank(self, seeds: list[str] | None = None, limit: int = 50, reverse: bool = False,
              include_s2: bool = True, exclude_seeds: bool = True, states: list[str] | None = None,
              exclude_states: list[str] | None = None) -> dict[str, Any]:
+        """PageRank over the citation graph (`reverse` ranks by what a paper cites), optionally personalized
+        on `seeds`; hidden states are always excluded."""
         return self.store.rank(seeds=seeds, limit=limit, reverse=reverse, include_s2=include_s2,
-                               exclude_seeds=exclude_seeds, states=states, exclude_states=self._hidden(exclude_states))
+                               exclude_seeds=exclude_seeds, states=states, exclude_states=self.hidden_states(exclude_states))
 
     def related(self, seeds: list[str], method: str = "cocited", limit: int = 50, include_s2: bool = True,
                 exclude_states: list[str] | None = None) -> dict[str, Any]:
+        """Publications related to the seeds by `method` (default "cocited"); hidden states are always excluded."""
         return self.store.related(seeds, method=method, limit=limit, include_s2=include_s2,
-                                  exclude_states=self._hidden(exclude_states))
+                                  exclude_states=self.hidden_states(exclude_states))
 
     def text(self, publication_id: str, lines: str | None = None, section_id: str | None = None) -> dict[str, Any]:
         """Stored full text by line range or section: ``L<n> text`` lines, markers stripped, capped.
@@ -395,7 +406,7 @@ class QueryService:
         ``next`` (a range string to pass as ``lines``).  No stored text (v8 corpus, no row) gives
         ``{"publication_id", "error": "no stored text ..."}``.
         """
-        con = self._connect()
+        con = self.connect()
         try:
             info = publication_text_info(con, publication_id)
             if info is None:
@@ -440,78 +451,24 @@ class QueryService:
             result["next"] = unit_ranges([f"L{n}" for n in wanted[len(out):]])
         return result
 
+    def full_text(self, publication_id: str) -> list[str] | None:
+        """Every stored line (markers stripped, uncapped; missing lines empty) or None when the publication has no stored text."""
+        con = self.connect()
+        try:
+            info = publication_text_info(con, publication_id)
+            if info is None:
+                return None
+            body = dict(read_publication_lines(con, publication_id, 1, info["n_lines"] or None,
+                                               revision_id=info["revision_id"] if info["source"] == "pipeline" else None))
+        finally:
+            con.close()
+        return [strip_markers(body.get(i, "")) for i in range(1, int(info["n_lines"] or 0) + 1)]
+
     def summaries(self, publication_id: str, revision: str | None = None) -> dict[str, Any]:
         return self.store.summaries_for(publication_id, revision=revision)
 
     def analysis(self, publication_id: str, kind: str | None = None) -> list[dict[str, Any]]:
         return self.store.analysis_for(publication_id, kind=kind)
-
-
-# ------------------------------------------------------------- row chains
-
-CHAIN_PAGE = {"search": 100, "sql": _MAX_ROWS, "cited_by": 1000, "rank": 300, "related": 300}
-
-
-def chain_table(service: "QueryService", tool: str, chain: str, args: dict[str, Any], contexts: bool = False):
-    """Fetch `tool` with a large internal page, flatten via rows.py, apply `chain`; return a rows.Table.
-
-    Raises chain.ChainError on bad chains. `args` are the tool's own arguments (limit/max_rows are enlarged)."""
-    from . import rows
-    from .chain import ChainError, apply_chain
-
-    try:
-        from .chain_graph import register_graph_steps
-        register_graph_steps()
-    except ImportError:
-        pass
-    try:
-        args = dict(args)
-        page = CHAIN_PAGE.get(tool)
-        wanted = args.pop("limit", None)
-        if wanted is not None and tool != "sql":
-            page = min(page, wanted) if page else wanted  # an explicit limit caps the rows fed to the chain
-        if page:
-            args["max_rows" if tool == "sql" else "limit"] = page
-        if tool == "search":
-            table = rows.search_rows(service.search(**args))
-        elif tool == "sql":
-            table = rows.sql_rows(service.sql(**args))
-        elif tool == "rank":
-            table = rows.rank_rows(service.rank(**args))
-        elif tool == "related":
-            table = rows.related_rows(service.related(**args))
-        elif tool == "cited_by":
-            res = service.cited_by(**args, include_contexts=contexts)
-            table = rows.cited_by_rows(res, args["publication_id"], contexts=contexts, offset=args.get("offset", 0))
-        elif tool == "references":
-            table = rows.references_rows(service.references(**args), contexts=contexts)
-        elif tool == "citations":
-            table = rows.citations_rows(service.citations(**args))
-        elif tool == "summaries":
-            table = rows.summaries_rows(service.summaries(**args))
-        elif tool == "analysis":
-            table = rows.analysis_rows(service.analysis(**args))
-        elif tool == "publication":
-            item = service.publication(**args)
-            table = rows.publication_rows(item) if item else rows.Table(["publication_id"], [])
-        elif tool == "schema":
-            table = rows.schema_rows(service.schema())
-        else:
-            raise ValueError(f"no chain support for {tool}")
-    except ChainError:
-        raise
-    except ValueError:
-        raise
-    except Exception:
-        raise ChainError(f"internal error in chain step {tool}") from None
-    cooked = [[rows.cell(v) for v in r] for r in table.rows]
-    try:
-        cols, out = apply_chain(chain, table.columns, cooked, context=service)
-    except ChainError:
-        raise
-    except Exception:
-        raise ChainError("internal error in chain step") from None
-    return rows.Table(list(cols), [list(r) for r in out], table.notes, table.info)
 
 
 # ------------------------------------------------------------- SQL error hints

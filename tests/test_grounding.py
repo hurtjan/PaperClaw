@@ -1,7 +1,6 @@
 """Grounding (query v2 P6): cite + check tags, run(input=) via engine, MCP and CLI. Tmp corpus only."""
 from __future__ import annotations
 
-import io
 import time
 
 import duckdb
@@ -82,12 +81,6 @@ def test_untagged_paragraphs_and_input_paths(svc, tmp_path, monkeypatch):
     assert tool(["check"], input=text).splitlines()[0].startswith("## [1/1] check")
     assert tool("check", input="x" * 200_001).startswith("# error: input is 200001")
 
-    f = tmp_path / "answer.txt"
-    f.write_text(text, encoding="utf-8")
-    cap = io.StringIO()
-    monkeypatch.setattr("sys.stdout", cap)
-    assert cli.main(["run", "check", "--input", str(f)]) == 0
-    assert "\tyes\t" in cap.getvalue()
     heredoc = run(svc, "check <<'EOF'\n{src:pub_rev_a:L1 \"Carbon budgets for stranded assets\"}\nEOF")
     assert heredoc[1].split("\t")[1] == "yes", heredoc
 
@@ -96,7 +89,7 @@ def test_check_is_fast_and_capped(svc):
     tags = " ".join('{src:pub_rev_a:L2 "remaining carbon budget is small"}' for _ in range(1000))
     text = (tags + " {src:" * 20_000 + " {" * 20_000)[:199_000]
     t0 = time.time()
-    out = run(svc, "check", text)
+    run(svc, "check", text)
     assert time.time() - t0 < 5
     assert run(svc, "out 1 | grep 'only the first'")
     t0 = time.time()

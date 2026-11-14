@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import sha256
+from .task_rules import ValidationError
 
 FAMILIES = ("structure", "front_matter", "bibliography", "citations", "enrichment", "matching")
 _ACCEPTED = ("accepted", "accepted_with_warnings")
@@ -54,12 +55,12 @@ _MATCH_FILES = ("matches.json",)
 
 
 def _bad(message: str) -> Exception:
-    from .service import ValidationError
-
     return ValidationError(message)
 
 
 class RerunMixin:
+    """Behaviour of IngestService for re-running one stage of an unfinalized revision as a clone."""
+
     # ---- superseded helpers used by service.py --------------------------------
     @staticmethod
     def _is_superseded(database: Any, revision_id: str) -> bool:
@@ -81,6 +82,7 @@ class RerunMixin:
 
     @staticmethod
     def _superseded_view(database: Any, run_id: str) -> list[dict[str, Any]]:
+        """Superseded revisions of a run as dicts: revision_id, state, superseded_by, note."""
         rows = database.execute(
             """SELECT DISTINCT r.revision_id, n.revision_id
                FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
@@ -131,6 +133,7 @@ class RerunMixin:
         strong: bool = False,
         note: str = "",
     ) -> dict[str, Any]:
+        """Clone an unfinalized revision up to `stage` into a new one and supersede the old one."""
         if self._revision_finalized(revision_id):
             raise _bad(
                 "finalized: a re-run needs a new revision of the publication (step 5b path)"
@@ -170,6 +173,7 @@ class RerunMixin:
         note: str,
         killed: list[str],
     ) -> dict[str, Any]:
+        """Supersede the revision, seed the new one from it and plan its first re-run stage."""
         self._require_run(database, run_id)  # type: ignore[attr-defined]
         row = database.execute(
             """SELECT r.status, r.source_id, r.ingest_id, r.extractor, r.extractor_version,

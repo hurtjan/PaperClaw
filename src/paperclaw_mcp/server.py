@@ -1,11 +1,22 @@
+"""The three stdio MCP servers (FastMCP); every tool is a thin wrapper over a service call.
+
+`coordinator_server()` ("paperclaw-coordinator", `IngestService`) offers ingest, ingest_status,
+ingest_resume, ingest_continue, review_detail, identity_review (+ _decide/_apply/_undo),
+legacy_rerun (+ _undo), run_status/run_holds/run_resolve/run_control/run_rerun_stage/
+run_authorize_finalize (autopilot), record_run_event, inbox_scan, task_list_ready,
+finalize_revision, remove_publication, s2_fetch and arxiv_fetch.  `task_server()`
+("paperclaw-task", also `IngestService`) is the worker side: get_task, read_task_lines,
+submit_task, renew_task_lease.  `query_server()` ("paperclaw-query", read-only `QueryService`
+on the corpus) offers guide, run and start.  Task tools return plain wire text via
+`service.wire`; coordinator tools return compact text.  Every server reads
+PAPERCLAW_PROJECT_ROOT (default ".") at startup; PAPERCLAW_DEBUG=1 enables tracing and
+PAPERCLAW_LEASE_SECONDS (or PAPERCLAW_TASK_LEASE_SECONDS) sets the claim lease.  The service
+layer owns the behaviour; nothing here touches a database directly.
+"""
 from __future__ import annotations
 
-import shlex
 import sys
-from functools import lru_cache
-from importlib.resources import files
 from pathlib import Path
-from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
@@ -52,6 +63,8 @@ def _query_guide(topic: str | None = None) -> str:
 
 
 def coordinator_server() -> FastMCP:
+    """Build the paperclaw-coordinator MCP server: the run, status, review, finalize, autopilot,
+    identity-review, legacy re-run and S2/arXiv tools, each wrapping an IngestService call."""
     service = _service()
 
     def _dispatch_mode(requested: str | None) -> str:
@@ -213,6 +226,8 @@ def coordinator_server() -> FastMCP:
 
 
 def task_server() -> FastMCP:
+    """Build the paperclaw-task MCP server used by workers: get_task, read_task_lines, submit_task
+    and renew_task_lease."""
     # No import-queue recovery here: it takes the run-DB lock before the MCP handshake,
     # and under a long lock queue the worker's MCP startup timed out (server "failed").
     service = IngestService(_server_settings(), background_imports=False)
@@ -260,6 +275,7 @@ def task_server() -> FastMCP:
 
 
 def query_server() -> FastMCP:
+    """Build the read-only paperclaw-query MCP server with the guide, run and start tools."""
     service = _query_service()
     server = FastMCP("paperclaw-query", instructions=_QUERY_INSTRUCTIONS)
 
@@ -289,9 +305,10 @@ def query_server() -> FastMCP:
     @server.tool(structured_output=False)
     def start(label: str | None = None) -> str:
         """Start a query session and return its key; pass the key to run(key=) and to subagents."""
-        from .engine import run_scripts
+        from .rows import table_text
+        from .sessions import start_session
 
-        return run_scripts("start --label " + shlex.quote(label) if label else "start", None, service)
+        return table_text(start_session(label)).rstrip("\n")
 
     return server
 

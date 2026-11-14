@@ -1,3 +1,17 @@
+"""PaperClaw inline marker syntax: parsing, validation and preservation checks.
+
+Markers are XML-like tags `<pc-NAME attr="v">...</pc-NAME>` placed in addressed source lines.
+NAME is one of `ELEMENT_NAMES` (title, author, year, heading, bibliography, bib, label, venue,
+volume, issue, pages, doi, arxiv, cite, affil, orcid, email).  Attributes are double-quoted and
+only these are permitted: author affils; affil key; bibliography type (`BIBLIOGRAPHY_TYPES`);
+bib id; cite ref | refs | resolution (ambiguous, missing_reference, unresolved; never together
+with ref/refs); heading level 1-6.  Elements may span lines and nest; `parse_elements` returns
+`Element`s (with parent name and the marker-free source text) or raises
+`ProposalValidationError`.  `strip_markers` recovers the plain text, `ensure_preserved` checks
+that a later stage kept the source text and every upstream marker, and
+`reject_disallowed_markers` limits which names a stage may add.  Which stage may add which
+markers is decided by the stage modules, not here.
+"""
 from __future__ import annotations
 
 from collections import Counter
@@ -6,6 +20,7 @@ from dataclasses import dataclass
 import re
 
 from .diagnostics import Diagnostic, ProposalValidationError, reject
+from .units import unit_id
 
 ELEMENT_NAMES = (
     "title",
@@ -54,6 +69,9 @@ _ALLOWED_ATTRIBUTES = {
 
 @dataclass(frozen=True)
 class Element:
+    """One parsed marker pair: name, attributes, line span, character offsets of the open and
+    close markers, the visible source text inside, and the name of the enclosing element."""
+
     name: str
     attributes: dict[str, str]
     first: int
@@ -67,6 +85,8 @@ class Element:
 
 
 def marker_attributes(match: re.Match[str]) -> dict[str, str]:
+    """Parse and validate the attributes of an opening marker match; rejects malformed, unknown or
+    conflicting attributes and invalid values."""
     raw = match.group("attrs") or ""
     attributes: dict[str, str] = {}
     offset = 0
@@ -119,6 +139,7 @@ def marker_attributes(match: re.Match[str]) -> dict[str, str]:
 
 
 def invalid_markers(text: str) -> list[str]:
+    """Marker-like strings in the text that are not well-formed supported markers."""
     return [
         match.group(0)
         for match in _POTENTIAL_MARKER.finditer(text)
@@ -130,17 +151,8 @@ def strip_markers(text: str) -> str:
     return TOKEN.sub("", text)
 
 
-def added_markers(before: list[str], after: list[str]) -> list[str]:
-    existing = Counter(
-        match.group(0) for line in before for match in TOKEN.finditer(line)
-    )
-    accepted = Counter(
-        match.group(0) for line in after for match in TOKEN.finditer(line)
-    )
-    return list((accepted - existing).elements())
-
-
 def marker_name(marker: str) -> str:
+    """The element name of one opening or closing marker string ("" if it is not a marker)."""
     match = TOKEN.fullmatch(marker)
     if match is None:
         return ""
@@ -180,6 +192,8 @@ def reject_disallowed_markers(
 
 
 def ensure_preserved(before: list[str], after: list[str]) -> None:
+    """Reject a submission that changes the visible source text of any line or drops or changes
+    markers already present in `before`."""
     for index, (old, new) in enumerate(zip(before, after, strict=True), 1):
         if strip_markers(old) != strip_markers(new):
             reject(
@@ -215,6 +229,8 @@ def _source_span(
 
 
 def parse_elements(lines: list[str]) -> list[Element]:
+    """Parse the markers in the lines into Elements, sorted by position; raises with all
+    diagnostics for malformed, mismatched or unclosed markers."""
     diagnostics: list[Diagnostic] = []
     for index, line in enumerate(lines):
         for marker in invalid_markers(line):
@@ -222,7 +238,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
                 Diagnostic(
                     "malformed_pc_marker",
                     "Use a supported, well-formed PaperClaw XML-like marker.",
-                    units=(f"L{index + 1}",),
+                    units=(unit_id(index),),
                     received=marker,
                 )
             )
@@ -242,7 +258,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
                         Diagnostic(
                             item.code,
                             item.message,
-                            units=(f"L{index + 1}",),
+                            units=(unit_id(index),),
                             received=match.group(0),
                         )
                         for item in exc.diagnostics
@@ -266,7 +282,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
                     Diagnostic(
                         "mismatched_pc_marker",
                         f"Closing </pc-{closing}> does not match the active element.",
-                        units=(f"L{index + 1}",),
+                        units=(unit_id(index),),
                         received=match.group(0),
                     )
                 )
@@ -291,7 +307,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
         Diagnostic(
             "unclosed_pc_marker",
             f"Add the missing </pc-{name}> closing marker.",
-            units=(f"L{first + 1}",),
+            units=(unit_id(first),),
         )
         for name, _, first, _, _, _ in stack
     )
@@ -301,6 +317,8 @@ def parse_elements(lines: list[str]) -> list[Element]:
 
 
 def heading_role(heading: str) -> str:
+    """Classify a heading by its text (number and `#` prefix ignored): references, bibliography,
+    a standard section such as abstract or methods, or "other"."""
     normalized = re.sub(r"^\s*#+\s*", "", heading)
     normalized = re.sub(
         r"^\s*\d+(?:\.\d+)*[.)]?\s*", "", normalized

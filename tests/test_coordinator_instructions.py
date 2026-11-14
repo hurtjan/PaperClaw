@@ -1,3 +1,4 @@
+import inspect
 import re
 from pathlib import Path
 
@@ -48,9 +49,7 @@ def test_completed_and_overview_instructions(tmp_path: Path) -> None:
 
 
 def test_every_emitted_next_action_has_a_section() -> None:
-    source = (ROOT / "src/paperclaw_mcp/service.py").read_text(encoding="utf-8")
-    body = source[source.index("action = \"delegate_ready_tasks\""):]
-    body = body[: body.index("worker_rows = ")]
+    body = inspect.getsource(IngestService._next_action)
     actions = set(re.findall(r'"([a-z_]+)"', body))
     emitted = {
         "delegate_ready_tasks",

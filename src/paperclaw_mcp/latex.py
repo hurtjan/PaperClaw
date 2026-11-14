@@ -35,6 +35,8 @@ class LatexError(Exception):
 
 @dataclass(frozen=True)
 class LatexText:
+    """Result of a LaTeX conversion: the markdown text, the converter's name and version, and the main .tex file used."""
+
     text: str
     converter: str
     main_file: str
@@ -115,6 +117,8 @@ def strip_comments(text: str) -> str:
 
 
 def find_main(files: dict[str, str]) -> str:
+    """Name of the main .tex file: one with \\documentclass and \\begin{document}; prefers one with a
+    matching .bbl, then the longest. Raises LatexError when there is none."""
     candidates = [
         name for name, text in files.items()
         if name.endswith((".tex", ".ltx"))
@@ -150,6 +154,7 @@ def _lookup(files: dict[str, str], name: str, base: str) -> str | None:
 
 
 def flatten(files: dict[str, str], main: str) -> str:
+    """The main file with comments stripped and \\input/\\include/\\subfile expanded inline (depth-limited; cycles and missing files dropped)."""
     def expand(name: str, depth: int, seen: tuple[str, ...]) -> str:
         text = strip_comments(files[name])
         if depth >= MAX_DEPTH:
@@ -173,6 +178,8 @@ def flatten(files: dict[str, str], main: str) -> str:
 
 @dataclass
 class Entry:
+    """One bibliography item: cite key, printed reference text, and optionally the natbib author label and year."""
+
     key: str
     body: str  # LaTeX-ish printed reference text
     short: str | None = None  # natbib author part, e.g. "Smith et~al."
@@ -198,10 +205,10 @@ def _balanced(text: str, start: int, open_char: str = "{", close_char: str = "}"
     return len(text)
 
 
-_BIBITEM = re.compile(r"\\bibitem\s*(?:\[)?")
 
 
 def parse_bbl(text: str) -> list[Entry]:
+    """Entries of a `thebibliography` environment (a .bbl file or inline block), one per \\bibitem; empty if there is none."""
     text = strip_comments(text)
     match = re.search(r"\\begin\{thebibliography\}\s*\{[^}]*\}", text)
     if match is None:
@@ -365,6 +372,7 @@ def _cite_kind(cmd: str) -> str:
 
 
 def cited_keys(text: str) -> list[str]:
+    """Citation keys used in \\cite-style commands, in order of first use, without duplicates."""
     order: list[str] = []
     for match in _CITE.finditer(text):
         for key in (k.strip() for k in match.group("keys").split(",")):
@@ -428,6 +436,8 @@ def _reference_block(entries: list[Entry], style: str) -> str:
 
 
 def build_document(files: dict[str, str], main: str) -> str:
+    """Flattened LaTeX with citations rewritten and one reference list in place of the bibliography commands.
+    The entries come from an inline thebibliography, else a .bbl, else cited entries of the .bib files."""
     flat = flatten(files, main)
     bbl_name = PurePosixPath(main).with_suffix(".bbl").as_posix()
     bbl = files.get(bbl_name)
@@ -549,6 +559,8 @@ def _clean_inline(text: str) -> str:
 
 
 def _body_to_markdown(source: str) -> str:
+    """Convert a LaTeX fragment to markdown: keep math and verbatim, turn headings, lists, floats and
+    abstract into markdown, then let pylatexenc flatten the rest to plain text."""
     from pylatexenc.latex2text import LatexNodes2Text
 
     stash: list[str] = []
@@ -636,6 +648,8 @@ def _front(preamble: str) -> str:
 
 
 def convert(document: str) -> tuple[str, str]:
+    """Markdown of a complete document (title and authors from the preamble, then the body) and the
+    converter label "pylatexenc <version>"."""
     from pylatexenc import __version__ as ver
 
     begin = document.find(r"\begin{document}")
@@ -654,6 +668,7 @@ def _tidy(markdown: str) -> str:
 
 
 def extract_latex(content: bytes) -> LatexText:
+    """Entry point: unpack a .tex/.tar.gz source bundle and convert it to markdown text; raises LatexError on failure."""
     raw = unpack(content)
     files = {name: _decode(data) for name, data in raw.items()}
     if not files:

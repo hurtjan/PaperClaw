@@ -1,3 +1,11 @@
+"""Append-only JSON-lines debug trace.
+
+`append_trace` writes one record per line (at, event, run_id, request_id, payload) under an
+exclusive `flock`, so several processes can share one trace file.  Any dict key containing
+"token" (case-insensitive) is replaced by "[redacted]" before writing, so lease credentials
+never reach the trace.  Choosing which file to write and when is the caller's job (see
+`Settings.debug_trace` and `Settings.run_debug_trace`).
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone

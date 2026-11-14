@@ -99,6 +99,17 @@ def _ascii(value: str) -> str:
     )
 
 
+def _lastname_token(name: str) -> str:
+    """Comparison form of one name token: ASCII, lower case, no apostrophes or punctuation."""
+    token = _ascii(name).lower().replace("'", "").replace("-", "_")
+    return re.sub(r"\W+", "", token)
+
+
+def is_plain_year(number: int | str) -> bool:
+    """Whether a bare number is a plausible year, so it is not a printed list label."""
+    return 1800 <= int(number) <= 2199
+
+
 # ---------------------------------------------------------------------------
 # Identifiers
 # ---------------------------------------------------------------------------
@@ -195,6 +206,7 @@ def title_prefix(value: Any) -> str:
 
 
 def year_value(value: Any) -> int | None:
+    """The value as an int when it is exactly four digits, else None."""
     text = _text(value)
     if len(text) != 4 or not text.isdigit():
         return None
@@ -313,8 +325,7 @@ def normalize_author_lastname(author: Any) -> str:
             lastname = tokens[0]
         else:
             lastname = tokens[-1]
-    lastname = _ascii(lastname).lower().replace("'", "").replace("-", "_")
-    return re.sub(r"\W+", "", lastname)
+    return _lastname_token(lastname)
 
 
 def clean_authors(authors: Iterable[Any] | None) -> list[str]:
@@ -366,8 +377,7 @@ def split_author_name(printed: Any) -> dict[str, str]:
             family, given = tokens[0], ""
         else:
             lastname = normalize_author_lastname(text)
-            last_tokens = [_ascii(t).lower().replace("'", "").replace("-", "_") for t in tokens]
-            last_tokens = [re.sub(r"\W+", "", t) for t in last_tokens]
+            last_tokens = [_lastname_token(t) for t in tokens]
             if last_tokens[0] == lastname and last_tokens[-1] != lastname:
                 family, given = tokens[0], " ".join(tokens[1:])
             else:
@@ -391,8 +401,7 @@ def family_key(family: Any) -> str:
     tokens = fold(family).split()
     if not tokens:
         return ""
-    lastname = _ascii(tokens[-1]).lower().replace("'", "").replace("-", "_")
-    return re.sub(r"\W+", "", lastname)
+    return _lastname_token(tokens[-1])
 
 
 def author_keys(authors: Iterable[Any] | Any) -> list[str]:
@@ -434,9 +443,7 @@ def _scrub(printed: str) -> tuple[str, str | None]:
     text = fold(printed)
     label = None
     match = _LABEL.match(text)
-    if match is not None and not (
-        match.group("n") and 1800 <= int(match.group("n")) <= 2199
-    ):
+    if match is not None and not (match.group("n") and is_plain_year(match.group("n"))):
         label = match.group("b") or match.group("n")
         text = text[match.end():]
     text = re.sub(r"(doi\.org/)\s+", r"\1", text, flags=re.IGNORECASE)

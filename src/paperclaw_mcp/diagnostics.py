@@ -1,3 +1,12 @@
+"""Structured validation diagnostics shared by the worker-submission validators.
+
+`Diagnostic` is one machine-readable finding (code, message and optional units, handle,
+expected, received, source_text, hint, field); `as_dict` drops empty fields.  `reject` raises
+`ProposalValidationError` carrying one or more diagnostics (a hard failure).
+`CONFIRMABLE_CODES` lists the content judgments a worker may stand by with confirm=true;
+every other code stays a hard check.  `Concerns` collects confirmable findings during one
+validation: waived codes become warnings, the rest are raised together by `settle`.
+"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -6,6 +15,8 @@ from typing import Any
 
 @dataclass(frozen=True)
 class Diagnostic:
+    """One validation finding: a code, a message and optional locators (units, handle, expected/received)."""
+
     code: str
     message: str
     units: tuple[str, ...] = ()
@@ -17,12 +28,15 @@ class Diagnostic:
     field: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
+        """The diagnostic as a plain dict, leaving out unset and empty fields."""
         values = asdict(self)
         values["units"] = list(self.units)
         return {key: value for key, value in values.items() if value not in (None, (), [])}
 
 
 class ProposalValidationError(ValueError):
+    """A submission failed validation; `diagnostics` holds the Diagnostic items (at least one)."""
+
     def __init__(self, *diagnostics: Diagnostic):
         if not diagnostics:
             raise ValueError("at least one diagnostic is required")
@@ -69,6 +83,7 @@ class Concerns:
         self.warnings: list[dict[str, Any]] = []
 
     def flag(self, code: str, message: str, **details: Any) -> None:
+        """Record a concern: a warning marked confirmed if its code is waived, otherwise pending."""
         diagnostic = Diagnostic(code, message, **details)
         if code in self.waived:
             self.warnings.append({**diagnostic.as_dict(), "confirmed": True})
@@ -76,6 +91,7 @@ class Concerns:
             self.pending.append(diagnostic)
 
     def settle(self) -> list[dict[str, Any]]:
+        """Raise ProposalValidationError with all pending concerns, or return the waived warnings."""
         if self.pending:
             raise ProposalValidationError(*self.pending)
         return self.warnings
