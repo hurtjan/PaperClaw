@@ -34,6 +34,8 @@ def _evidence_block(
     allowed_lines: set[int],
     field: str,
 ) -> dict[str, Any]:
+    """Validate one evidence block (consecutive allowed source units plus a quote found in their
+    text) and return it with the quote in its canonical source form."""
     if not isinstance(block, dict) or set(block) != {"source_units", "quote"}:
         reject(
             "invalid_summary_evidence",
@@ -137,6 +139,8 @@ def _summary_record(
     allowed_lines: set[int],
     expected_section_id: str | None,
 ) -> dict[str, Any]:
+    """Validate one summary record (summary text, grounded evidence, limitations, and the
+    assigned section_id for a section summary) and return it normalized."""
     expected_keys = {"summary", "evidence", "limitations"}
     if expected_section_id is not None:
         expected_keys.add("section_id")

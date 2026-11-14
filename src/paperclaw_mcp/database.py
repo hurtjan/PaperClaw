@@ -318,6 +318,8 @@ def _migrate_isolation_waiver(connection: duckdb.DuckDBPyConnection) -> None:
 
 
 def _migrate(connection: duckdb.DuckDBPyConnection) -> None:
+    """Bring an older task database up to the current schema by adding missing columns, and adopt
+    unfinished tasks that belong to no run into a `run_legacy_<revision>` run."""
     task_columns = {row[1] for row in connection.execute("PRAGMA table_info('tasks')").fetchall()}
     columns = {
         "input_artifact": "VARCHAR",

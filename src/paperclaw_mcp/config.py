@@ -59,6 +59,8 @@ def read_local_yaml_value(path: Path, key: str) -> str | None:
 
 @dataclass(frozen=True)
 class Settings:
+    """Immutable project settings: the root directory, its derived paths, and limits read from the environment."""
+
     root: Path
     debug: bool = False
     task_lease_seconds: int = 300
@@ -190,6 +192,7 @@ class Settings:
         return self.data / "debug" / "trace.jsonl" if self.debug else None
 
     def run_debug_trace(self, run_id: str) -> Path:
+        """Per-run trace file `<data>/debug/<run_id>.jsonl`; a run_id that is not a bare name raises ValueError."""
         if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
             raise ValueError("run_id must be a bare identifier")
         return self.data / "debug" / f"{run_id}.jsonl"

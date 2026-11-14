@@ -12,6 +12,8 @@ from .sessions import log_read
 
 
 def outline(svc, ns, stdin):
+    """Command `outline`: a publication's sections up to `ns.level`. Table (section_id, level, heading, lines,
+    n_lines); an unknown publication raises CliError."""
     con = svc.connect()
     try:
         info = con.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'sections' AND column_name = 'level'").fetchone()[0]
@@ -91,6 +93,8 @@ def _abstract_parts(text: str, limit: int = 1500) -> list[str]:
 
 
 def read(svc, ns, stdin):
+    """Command `read`: lines for a locator (`<pub>:L12-L30`, `:S<section>`), or the abstract split into
+    parts (table part, text)."""
     loc = src_locator(ns.src)
     if loc["field"] == "abstract":
         pub = loc["publication_id"]
@@ -101,6 +105,7 @@ def read(svc, ns, stdin):
 
 
 def context(svc, ns, stdin):
+    """Command `context`: the lines around a line locator, `ns.n` lines on each side, with a note naming the centre."""
     loc = src_locator(ns.src)
     if loc["field"]:
         raise CliError("context needs a line locator: <pub>:L12 (for the abstract: read <pub>:abstract)")
@@ -112,6 +117,7 @@ def context(svc, ns, stdin):
 
 
 def section(svc, ns, stdin):
+    """Command `section`: the lines of one section, given as `<pub> <section_id>` or `<pub>:S<section_id>`."""
     if ns.section_id is None:
         loc = src_locator(ns.id)
         if loc["section_id"] is None:
@@ -121,6 +127,8 @@ def section(svc, ns, stdin):
 
 
 def text(svc, ns, stdin):
+    """Command `text`: stored full text by `--lines` or `--section` (not both). Table (line, text); a note gives the
+    continuation range when the output was truncated."""
     if ns.lines and ns.section:
         raise CliError("use --lines or --section, not both")
     result = svc.text(ns.id, lines=ns.lines, section_id=ns.section)

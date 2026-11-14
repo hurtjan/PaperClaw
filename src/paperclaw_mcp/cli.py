@@ -110,6 +110,8 @@ def _index_cli(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Entry point of the `paperclaw` command: dispatch `run` and `index`, else a registered query command.
+    Returns the exit code (0 ok, 1 user error, 2 bad chain); errors go to stderr, broken pipes exit quietly."""
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ["run"]:
         try:

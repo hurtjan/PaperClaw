@@ -119,6 +119,7 @@ class _Problems:
         self.warnings: list[dict[str, Any]] = []
 
     def add(self, code: str, message: str, element: Element) -> None:
+        """Record a problem at the element's first line: an error when strict, else a warning."""
         unit = unit_id(element.first)
         if self.strict:
             self.errors.append(
@@ -154,6 +155,8 @@ def _split_elements(
 def _affiliation_records(
     affils: list[Element], problems: _Problems
 ) -> list[dict[str, Any]]:
+    """Build the affiliation records (key, printed text, source units); drops empty, malformed and
+    duplicate-key markers, and assigns keys u1, u2, ... to unkeyed ones when there are several."""
     records: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     for element in affils:

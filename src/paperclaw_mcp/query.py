@@ -355,6 +355,7 @@ class QueryService:
         return self.store.search_columnar(query, limit=limit, exclude_states=self.hidden_states(exclude_states))
 
     def publication(self, publication_id: str) -> dict[str, Any] | None:
+        """The publication's record, with stored S2 rows under `external` and `s2_cites` when present; None if unknown."""
         item = self.store.publication(publication_id)
         if item is not None and (external := self._external(publication_id)):
             item["external"] = external
@@ -376,6 +377,8 @@ class QueryService:
         self, publication_id: str, limit: int = 200, include_contexts: bool = False,
         include_s2: bool = True, offset: int = 0,
     ) -> dict[str, Any]:
+        """Publications citing this one, paged by `limit`/`offset`, optionally with citation contexts and S2
+        citers; stored S2 rows are added under `external`."""
         result = self.store.cited_by(publication_id, limit=limit, include_contexts=include_contexts,
                                      include_s2=include_s2, offset=offset)
         if external := self._external(publication_id):
@@ -385,11 +388,14 @@ class QueryService:
     def rank(self, seeds: list[str] | None = None, limit: int = 50, reverse: bool = False,
              include_s2: bool = True, exclude_seeds: bool = True, states: list[str] | None = None,
              exclude_states: list[str] | None = None) -> dict[str, Any]:
+        """PageRank over the citation graph (`reverse` ranks by what a paper cites), optionally personalized
+        on `seeds`; hidden states are always excluded."""
         return self.store.rank(seeds=seeds, limit=limit, reverse=reverse, include_s2=include_s2,
                                exclude_seeds=exclude_seeds, states=states, exclude_states=self.hidden_states(exclude_states))
 
     def related(self, seeds: list[str], method: str = "cocited", limit: int = 50, include_s2: bool = True,
                 exclude_states: list[str] | None = None) -> dict[str, Any]:
+        """Publications related to the seeds by `method` (default "cocited"); hidden states are always excluded."""
         return self.store.related(seeds, method=method, limit=limit, include_s2=include_s2,
                                   exclude_states=self.hidden_states(exclude_states))
 

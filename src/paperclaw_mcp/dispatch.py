@@ -123,6 +123,8 @@ class _Worker:
 
 
 class Dispatcher:
+    """Launches, watches and reaps the headless worker processes of server-dispatched runs."""
+
     def __init__(self, service: Any) -> None:
         self.service = service
         self.settings = service.settings
@@ -144,6 +146,7 @@ class Dispatcher:
 
     # ---- public ---------------------------------------------------------
     def add_run(self, run_id: str) -> None:
+        """Put a run under this dispatcher and start the launch loop and maintenance threads if needed."""
         with self._lock:
             self.runs.add(run_id)
             if self._thread is None or not self._thread.is_alive():
@@ -166,6 +169,7 @@ class Dispatcher:
         return self._thread is not None and self._thread.is_alive()
 
     def stop(self) -> None:
+        """Shut down: stop the threads, kill every remaining worker and record those outcomes as interrupted."""
         self._stop.set()
         thread, maint = self._thread, self._maint_thread  # the loop thread outlives a running maintenance pass
         for t in (thread, maint):
@@ -194,6 +198,7 @@ class Dispatcher:
                 pass
 
     def kill_run(self, run_id: str) -> None:
+        """Kill every running worker of the run."""
         with self._lock:
             workers = [w for w in self._workers.values() if w.run_id == run_id]
             for worker in workers:
@@ -323,6 +328,8 @@ class Dispatcher:
         return path
 
     def _start(self, item: dict[str, Any]) -> None:
+        """Launch one headless worker process for a ready task (restricted to the task MCP tools)
+        and start the thread that reads its output."""
         run_id, task_id, agent = item["run_id"], item["task_id"], item["worker_agent"]
         if agent not in self._profiles:
             self._profiles[agent] = read_profile(agent, self.settings.root)
@@ -458,6 +465,8 @@ class Dispatcher:
             return True
 
     def _finish(self, worker: _Worker, code: int) -> None:
+        """Record the outcome of an exited worker (completed, failed or interrupted, with an autopilot
+        failure code), back off relaunches of unclaimed tasks and abort a task never claimed."""
         task_id = worker.task_id
         if not self._claim_end(worker):
             return
@@ -541,6 +550,7 @@ class ServerModeMixin(AutopilotMixin):
         )
 
     def set_run_mode(self, run_id: str, mode: str) -> None:
+        """Persist how the run is dispatched ("server" or "host")."""
         with self._database() as database:  # type: ignore[attr-defined]
             self._mode_table(database)
             database.execute(
@@ -549,6 +559,7 @@ class ServerModeMixin(AutopilotMixin):
             )
 
     def run_mode(self, run_id: str) -> str | None:
+        """The persisted dispatch mode of the run, or None if none was recorded."""
         with self._database() as database:  # type: ignore[attr-defined]
             self._mode_table(database)
             row = database.execute("SELECT mode FROM run_dispatch WHERE run_id = ?", [run_id]).fetchone()
@@ -565,6 +576,7 @@ class ServerModeMixin(AutopilotMixin):
         return False
 
     def register_server_run(self, run_id: str) -> None:
+        """Mark the run as server-dispatched, persist that, and hand it to the dispatcher (created on demand)."""
         self.server_runs.add(run_id)
         self.set_run_mode(run_id, "server")
         self._digest_state.pop(run_id, None)
@@ -649,6 +661,7 @@ class ServerModeMixin(AutopilotMixin):
         return (row[0], row[1]) if row else ("unknown", 0)
 
     def submission_count(self, task_id: str) -> int:
+        """How many submissions the task has received so far."""
         with self._database() as database:  # type: ignore[attr-defined]
             return database.execute(
                 "SELECT count(*) FROM task_submissions WHERE task_id = ?", [task_id]
@@ -728,6 +741,9 @@ class ServerModeMixin(AutopilotMixin):
     def _render_reply(
         self, run_id: str, st: dict[str, Any], view: dict[str, Any], blockers_fp: str, actionable: bool
     ) -> str:
+        """Render the digest text: a progress header, step moves since the last reply with a handle
+        legend, failures, decisions, blockers and notes (actionable replies only), then `next:`.
+        Non-actionable heartbeats are kept within HEARTBEAT_MAX."""
         handles, names, steps = view["handles"], view["names"], view["steps"]
         announced: set[str] = st["announced"]
         last: dict[str, Any] = st["steps"]

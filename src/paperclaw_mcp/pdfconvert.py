@@ -20,6 +20,7 @@ import sys
 
 
 def convert(content: bytes) -> dict[str, object]:
+    """Convert PDF bytes with docling; returns `{"text": markdown, "page_count": int, "status": docling status name}`."""
     # Same docling options as the in-process converter had: no OCR, table structure on.
     from docling.datamodel.base_models import DocumentStream, InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
@@ -42,6 +43,8 @@ def convert(content: bytes) -> dict[str, object]:
 
 
 def main(argv: list[str]) -> int:
+    """Child-process entry point: convert the PDF in argv[1] and write the JSON payload to argv[2].
+    Returns 0, 1 on a conversion error (message on stderr) or 2 on bad usage."""
     if len(argv) != 3:
         sys.stderr.write("usage: python pdfconvert.py IN_PDF OUT_JSON\n")
         return 2

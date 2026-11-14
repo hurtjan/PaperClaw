@@ -83,6 +83,8 @@ def column_index(header: list, ref) -> int | None:
 
 @dataclass
 class Rows:
+    """A table flowing through a chain: a header (column names) and a list of row lists."""
+
     header: list
     rows: list = field(default_factory=list)
 
@@ -196,6 +198,8 @@ class Expr:
 
     # validation, once, at parse time
     def _check(self, n):
+        """Validate the expression tree against the allowed subset (literals, r.<col>, r[i], comparisons,
+        and/or/not, + - * /, num/len/lower/upper); raises ChainError with a hint otherwise. Sets `uses_row`."""
         if isinstance(n, ast.Constant):
             if isinstance(n.value, bool) or not isinstance(n.value, (str, int, float)):
                 raise ChainError(f"literal {n.value!r} not allowed; use str, int or float")
@@ -273,6 +277,7 @@ class Expr:
         return row[i]
 
     def _ev(self, n, idx, row):
+        """Evaluate a validated node for one row; missing cells raise _Skip, unreadable arithmetic gives None."""
         if isinstance(n, ast.Constant):
             return n.value
         if isinstance(n, (ast.Tuple, ast.List)):
@@ -499,6 +504,8 @@ def tail(t: Rows, n: int = 10) -> Rows:
 
 @step("grep")
 def grep(t: Rows, pattern: str, i: bool = False, v: bool = False, col=None) -> Rows:
+    """Chain step: keep rows whose tab-joined cells (or only column `col`) match the regex; `i` ignores
+    case, `v` inverts. Matching shares a per-run time budget, and an overrun raises ChainError."""
     if not isinstance(pattern, str):
         raise ChainError("grep pattern must be a string")
     try:
@@ -544,6 +551,7 @@ def count(t: Rows) -> Rows:
 
 @step("cols")
 def cols(t: Rows, *names) -> Rows:
+    """Chain step: keep only the named (or 1-based numbered) columns, in the order given."""
     if not names:
         raise ChainError("cols() needs column names or 1-based numbers")
     idx = [t.col(x) for x in names]
@@ -553,6 +561,7 @@ def cols(t: Rows, *names) -> Rows:
 
 @step("width")
 def width(t: Rows, n: int) -> Rows:
+    """Chain step: cut every text cell longer than n characters, ending it with "..." (n >= 1)."""
     n = _int(n, "n")
     if n < 1:
         raise ChainError("width(n) needs n >= 1")
@@ -567,6 +576,8 @@ def width(t: Rows, n: int) -> Rows:
 
 @step("where", expr=True)
 def where(t: Rows, expr: Expr) -> Rows:
+    """Chain step: keep rows for which the expression is truthy; rows lacking a field or with
+    incomparable values are dropped."""
     idx = _idx(t)
     out = []
     for n, row in enumerate(t.rows):
@@ -597,6 +608,8 @@ def _rank(v):
 
 @step("sort", expr=True)
 def sort(t: Rows, key: Expr) -> Rows:
+    """Chain step: sort ascending by a column name ("-name" for descending) or by an expression; rows
+    whose key is missing or unreadable go last in original order."""
     idx = _idx(t)
     desc = False
     name = key.const_str
@@ -624,6 +637,7 @@ def _hashable(v):
 
 @step("unique")
 def unique(t: Rows, col) -> Rows:
+    """Chain step: keep the first row for each distinct value of the column."""
     ci = t.col(col)
     seen, out = set(), []
     for n, row in enumerate(t.rows):
@@ -639,6 +653,7 @@ def unique(t: Rows, col) -> Rows:
 
 @step("count_by")
 def count_by(t: Rows, col) -> Rows:
+    """Chain step: one row per distinct value of the column with its row count, columns (column, "n")."""
     ci = t.col(col)
     counts: dict = {}
     for n, row in enumerate(t.rows):

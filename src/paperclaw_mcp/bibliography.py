@@ -94,6 +94,7 @@ def _validate_entry_shapes(
     bibliography_type: str,
     concerns: Concerns,
 ) -> None:
+    """Flag entries whose start does not fit the declared bibliography type (label, author, year)."""
     invalid: list[Element] = []
     for entry in entries:
         if bibliography_type == "numeric" and not _numeric_label(entry.text):
@@ -327,6 +328,9 @@ def accept_bibliography_index(
     require_coverage: bool = True,
     waived: frozenset[str] = frozenset(),
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
+    """Accept the bibliography-index submission (only `<pc-bib>` entry markers allowed).
+
+    Returns (addressed text, records with the indexed references and warnings, metrics)."""
     concerns = coverage_concerns(waived, require_coverage, "unmarked_bibliography_text")
     _, after = apply_stage(
         addressed_structure,
@@ -436,6 +440,10 @@ def accept_bibliography_enrichment(
     content: str,
     revision_id: str,
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
+    """Accept the bibliography-enrichment submission (only metadata field markers allowed) and
+    merge the marked fields into the indexed references.
+
+    Returns (addressed text, records, metrics)."""
     known_handles = {
         reference["handle"] for reference in indexed_records["references"]
     }

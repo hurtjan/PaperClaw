@@ -20,6 +20,8 @@ from .service_common import (
 
 
 class LegacyRerunMixin:
+    """IngestService part that re-runs legacy publications through the pipeline as target revisions."""
+
     # ---- step 5b: legacy re-run ------------------------------------------------
 
     def _legacy_targets(self, publication_ids: list[str] | None) -> tuple[list[str], list[str], list[str]]:
@@ -142,6 +144,9 @@ class LegacyRerunMixin:
         autopilot: bool = True,
         dispatch: str = "server",
     ) -> dict[str, Any]:
+        """Tool: start one run that re-processes legacy publications (all candidates, or the given
+        ids, up to limit) as target revisions. Returns run_id, revision_ids and the skipped ones
+        with reasons; run_id is None when nothing was chosen."""
         if dispatch not in {"host", "server"}:
             raise ValidationError('dispatch must be "server" or "host"')
         policy = self._ap_policy_arg({"hold_probable_links": False} if autopilot else None, dispatch)

@@ -34,6 +34,8 @@ def addressed_view(text: str) -> str:
 
 
 def addressed_units(text: str) -> list[str]:
+    """Strip the `[L#]` addresses from addressed text and return the lines; rejects text whose
+    addresses are not sequential from L1."""
     result: list[str] = []
     for expected, line in enumerate(text.removesuffix("\n").split("\n"), 1):
         match = _ADDRESS.fullmatch(line)

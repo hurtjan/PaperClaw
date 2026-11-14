@@ -24,6 +24,8 @@ from .service_common import (
 
 
 class RunFlowMixin:
+    """IngestService part with the coordinator tools that start, report on and drive a run."""
+
     def ingest(
         self,
         debug: bool = True,
@@ -31,6 +33,9 @@ class RunFlowMixin:
         dispatch: str = "host",
         autopilot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Tool: start a run over the inbox. Imports the files, plans matching, and returns the
+        snapshot with the coordinator instructions; a server run is registered with the dispatcher
+        (and autopilot reply added), a host run is left for the host to dispatch."""
         if dispatch not in {"host", "server"}:
             raise ValidationError('dispatch must be "server" or "host"')
         policy = self._ap_policy_arg(autopilot, dispatch)
@@ -137,6 +142,8 @@ class RunFlowMixin:
         wait_seconds: float = 0,
         full_review: bool = False,
     ) -> dict[str, Any]:
+        """Tool: read-only status of one run (the digest text for a server run), or the list of
+        unfinished runs when run_id is None."""
         if run_id is not None and self._is_server_run(run_id):
             return self.server_status(run_id)  # text; a pure peek
         result = self._ingest_status(run_id, verbose, wait_seconds)
@@ -150,6 +157,8 @@ class RunFlowMixin:
     def _ingest_status(
         self, run_id: str | None, verbose: bool, wait_seconds: float
     ) -> dict[str, Any]:
+        """Snapshot of one run (optionally waiting up to wait_seconds for a change), or of every
+        unfinished run with the next action when run_id is None."""
         if run_id is not None:
             self._revive_converter(run_id)
         if run_id is not None and wait_seconds > 0:
@@ -213,6 +222,9 @@ class RunFlowMixin:
         dispatch: str | None = None,
         instructions: bool = False,
     ) -> dict[str, Any]:
+        """Tool: pick up an existing run: optionally reopen a revision, recover stale claims, re-plan,
+        re-offer open tasks and restart imports; returns the snapshot. Keeps the run's persisted
+        dispatch mode unless dispatch is given."""
         if dispatch not in {None, "host", "server"}:
             raise ValidationError('dispatch must be "server" or "host"')
         if dispatch is None:  # keep the run's persisted mode
@@ -343,6 +355,9 @@ class RunFlowMixin:
         wait_seconds: float = 0,
         full_review: bool = False,
     ) -> dict[str, Any]:
+        """Tool: advance a run. A server run returns its digest; for a host run, record the
+        host's worker outcomes, recover and plan, settle, optionally wait for a change, and
+        return the new snapshot."""
         if self._is_server_run(run_id):
             return self.server_digest(run_id, wait_seconds)
         self._revive_converter(run_id)
@@ -374,6 +389,7 @@ class RunFlowMixin:
     def record_run_event(
         self, run_id: str, event: str, payload: dict
     ) -> dict[str, Any]:
+        """Tool: write a host-reported event to the run's debug trace (only when tracing is on)."""
         if not event or len(event) > 120 or not isinstance(payload, dict):
             raise ValidationError(
                 "event must be a nonempty name of at most 120 characters and payload must be an object"

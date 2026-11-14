@@ -28,6 +28,8 @@ from .service_common import (
 
 
 class SnapshotMixin:
+    """IngestService part that builds a run's status snapshot, next action and review views."""
+
     def _snapshot(
         self,
         database: Any,
@@ -116,6 +118,9 @@ class SnapshotMixin:
         offer: bool = False,
         peek: bool = False,
     ) -> dict[str, Any]:
+        """The complete status of a run: loads its rows, derives counts, ready tasks, blockers and
+        state, persists the run state (and offers ready tasks when `offer`), and renders the dict
+        including the next action. `peek` skips storing the derived run state."""
         run = self._require_run(database, run_id)
         waiver = bool(run[6])
         now = _utcnow()
@@ -341,6 +346,8 @@ class SnapshotMixin:
         imports: dict[str, int],
         failed_files: list[tuple[str, str]],
     ) -> list[dict[str, Any]]:
+        """The conditions that stop a run from progressing on its own: incomplete scan, recorded run
+        block, expired claims, matching deferred by a locked corpus, tasks out of attempts, failed imports."""
         blockers: list[dict[str, Any]] = []
         if not run[2]:
             blockers.append({"code": "scan_incomplete", "error_type": run[4]})

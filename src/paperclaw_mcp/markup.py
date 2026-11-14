@@ -69,6 +69,9 @@ _ALLOWED_ATTRIBUTES = {
 
 @dataclass(frozen=True)
 class Element:
+    """One parsed marker pair: name, attributes, line span, character offsets of the open and
+    close markers, the visible source text inside, and the name of the enclosing element."""
+
     name: str
     attributes: dict[str, str]
     first: int
@@ -82,6 +85,8 @@ class Element:
 
 
 def marker_attributes(match: re.Match[str]) -> dict[str, str]:
+    """Parse and validate the attributes of an opening marker match; rejects malformed, unknown or
+    conflicting attributes and invalid values."""
     raw = match.group("attrs") or ""
     attributes: dict[str, str] = {}
     offset = 0
@@ -134,6 +139,7 @@ def marker_attributes(match: re.Match[str]) -> dict[str, str]:
 
 
 def invalid_markers(text: str) -> list[str]:
+    """Marker-like strings in the text that are not well-formed supported markers."""
     return [
         match.group(0)
         for match in _POTENTIAL_MARKER.finditer(text)
@@ -146,6 +152,7 @@ def strip_markers(text: str) -> str:
 
 
 def marker_name(marker: str) -> str:
+    """The element name of one opening or closing marker string ("" if it is not a marker)."""
     match = TOKEN.fullmatch(marker)
     if match is None:
         return ""
@@ -185,6 +192,8 @@ def reject_disallowed_markers(
 
 
 def ensure_preserved(before: list[str], after: list[str]) -> None:
+    """Reject a submission that changes the visible source text of any line or drops or changes
+    markers already present in `before`."""
     for index, (old, new) in enumerate(zip(before, after, strict=True), 1):
         if strip_markers(old) != strip_markers(new):
             reject(
@@ -220,6 +229,8 @@ def _source_span(
 
 
 def parse_elements(lines: list[str]) -> list[Element]:
+    """Parse the markers in the lines into Elements, sorted by position; raises with all
+    diagnostics for malformed, mismatched or unclosed markers."""
     diagnostics: list[Diagnostic] = []
     for index, line in enumerate(lines):
         for marker in invalid_markers(line):
@@ -306,6 +317,8 @@ def parse_elements(lines: list[str]) -> list[Element]:
 
 
 def heading_role(heading: str) -> str:
+    """Classify a heading by its text (number and `#` prefix ignored): references, bibliography,
+    a standard section such as abstract or methods, or "other"."""
     normalized = re.sub(r"^\s*#+\s*", "", heading)
     normalized = re.sub(
         r"^\s*\d+(?:\.\d+)*[.)]?\s*", "", normalized

@@ -59,6 +59,8 @@ def _bad(message: str) -> Exception:
 
 
 class RerunMixin:
+    """Behaviour of IngestService for re-running one stage of an unfinalized revision as a clone."""
+
     # ---- superseded helpers used by service.py --------------------------------
     @staticmethod
     def _is_superseded(database: Any, revision_id: str) -> bool:

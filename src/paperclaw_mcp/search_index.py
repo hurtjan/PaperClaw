@@ -250,6 +250,8 @@ def ranked_papers(idx: Index, terms: list[str], limit: int, exclude_states: list
 
 
 def passages(idx: Index, query: str, in_ids: list[str] | None, top: int, by_pub: bool, count: bool) -> dict[str, Any]:
+    """BM25 search over the text lines, optionally within `in_ids`. Returns `{"columns", "rows"}`: matching lines,
+    the best line per publication with a hit count (`by_pub`), or per-publication matching-line counts (`count`)."""
     base = (f"SELECT *, fts_main_lines.match_bm25(line_key, ?) AS score FROM lines"
             f"{' WHERE publication_id IN (SELECT unnest(?))' if in_ids else ''}")
     params: list[Any] = [query] + ([in_ids] if in_ids else [])
@@ -269,6 +271,8 @@ def passages(idx: Index, query: str, in_ids: list[str] | None, top: int, by_pub:
 
 
 def passage_result(fetched: list[tuple], by_pub: bool) -> dict[str, Any]:
+    """Shape fetched line rows (publication_id, line_no, section_id, heading, text, score[, hits]) into columns and
+    rows with a `<pub>:L<n>` src and a shortened snippet."""
     cols = ["id", "src", "section", "heading", "snippet", "score"] + (["hits"] if by_pub else [])
     rows = []
     for pid, n, sec, heading, text, score, *rest in fetched:

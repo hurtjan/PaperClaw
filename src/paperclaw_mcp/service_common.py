@@ -247,6 +247,8 @@ def _require_fixture(waiver: bool, digest: str, name: str) -> None:
 
 @dataclass(frozen=True)
 class ExtractedPdf:
+    """Text extracted from a PDF with the page count and the extractor name and version."""
+
     text: str
     page_count: int
     extractor: str

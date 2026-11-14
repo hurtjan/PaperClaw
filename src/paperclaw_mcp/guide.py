@@ -39,6 +39,7 @@ def _synopsis(cmd) -> str:
 
 
 def commands_table() -> str:
+    """Markdown table of all registered commands: name, synopsis, help and output columns."""
     rows = ["| command | args | what | output columns |", "|---|---|---|---|"]
     for c in REGISTRY.values():
         rows.append(f"| `{c.name}` | `{_synopsis(c)}` | {c.help} | {', '.join(c.columns)} |")
@@ -50,6 +51,7 @@ def topics() -> list[str]:
 
 
 def guide_text(topic: str | None = None) -> str:
+    """The guide's brief, or the named topic section with the command table filled in; an unknown topic lists the topics."""
     brief, secs = _split(_source())
     if not topic:
         return brief

@@ -57,8 +57,8 @@ The step numbers are the ones the coordinator digest prints (`dispatch.STEPS`).
 | Step | What happens | Main code |
 |---|---|---|
 | 1 import | file is read stably, converted to text (PDF in a child process, LaTeX offline), normalized, stored as `normalized.txt`; a revision and its first tasks are created | `service_imports.py`, `pdfconvert.py`, `latex.py`, `service_planning.py` |
-| side: front matter | authors and affiliations | `front_matter.py` |
-| 2 structure | section hierarchy over the text lines | `structure.py` |
+| 2 structure | section hierarchy over the text lines; can declare the file not a paper | `structure.py` |
+| side: front matter | authors and affiliations; see below | `front_matter.py` |
 | 3 bibliography | reference list located and split, then each entry enriched with fields | `bibliography.py` |
 | 4 citations | in-text citation occurrences tied to references | `citations.py` |
 | 5 enrichment | citation contexts (purpose, stance, claim) and section/document summaries | `citation_contexts.py`, `context_cut.py`, `summaries.py` |
@@ -69,6 +69,24 @@ The step numbers are the ones the coordinator digest prints (`dispatch.STEPS`).
 Each stage module is pure: it takes text and a submission and returns an accepted result or
 diagnostics. `stage.py`, `patch.py`, `markup.py`, `units.py` and `diagnostics.py` are the shared
 parts. The service decides when a stage runs and stores the outcome.
+
+**Front matter has no step number** because it is beside the chain, not in it. Its task is
+created when structure is accepted, runs in parallel with steps 3 to 6, and nothing waits for
+it. If it fails or is declined, the revision still completes, with the warning
+`front_matter_not_completed`, and finalize falls back to the author names from structure. If it
+succeeds, finalize fills `publication_authors` and `publication_affiliations` from its records.
+The step numbers are part of the digest format, so they are not renumbered.
+
+### When the paper is already there
+
+| Case | Caught at | What happens |
+|---|---|---|
+| the same file again | import | skipped silently; its SHA-256 is already in `sources` |
+| another file of a publication in the corpus, or of one that exists only as a stub (`s2_stub`, legacy stub) | matching, then finalize | the paper is matched against the corpus like one of its own references (the self match); autopilot holds the revision; finalize refuses with "is a duplicate of" until `on_duplicate` is `skip` (publish nothing) or `separate` (new publication plus a `same_work` relation) |
+| duplicates nobody noticed | identity review run | pairs are judged by workers; applying the batch writes `same_work` / `not_same_work` relations |
+
+A stub is never turned into the real publication, and nothing is merged. References that
+already point at a stub are not re-pointed when the real paper arrives.
 
 ## Module map
 
@@ -139,6 +157,20 @@ modules and `matching`/`identifiers` import no database code. `ingest_store` imp
 
 The ingestion database is working state. The corpus is the product; an autopilot run backs it
 up before it is allowed to finalize on its own.
+
+The ingestion database is disposable once its revisions are finalized: everything that
+describes a paper is in the corpus by then. Deleting it earlier loses the revisions that are not
+finalized yet (finalize needs their status, match decisions and artifacts). Deleting it at any
+time loses what exists nowhere else:
+
+- the source hashes, so a file that was already ingested would be imported again;
+- attempts, rejected submissions, prompt and input hashes, run history, escalations;
+- match candidates that were not chosen and declined decisions (the latter remain in the
+  `matches.json` artifact);
+- review comments, finalize outcomes such as `skipped_duplicate`, and identity-review decisions
+  that were not applied.
+
+The corpus records where a row came from only as the revision id.
 
 ### Locks
 

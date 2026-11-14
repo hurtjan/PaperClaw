@@ -44,6 +44,8 @@ from .service_common import (
 
 
 class SubmitMixin:
+    """IngestService part for worker submissions: validate, accept or reject, aggregate shards."""
+
     @staticmethod
     def _apply_summary_patch(database: Any, task_id: str, content: str) -> str:
         """Merge {"patch": ...} into the task's last stored submission."""
@@ -147,6 +149,9 @@ class SubmitMixin:
         waived: frozenset[str] = frozenset(),
         scope: list[dict[str, int]] | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, int]]:
+        """Run the stage acceptor for a marked-text task against the revision's stored artifacts.
+        Returns (addressed text, records, metrics). `permissive` relaxes coverage checks, for
+        partial candidates and aggregation."""
         if kind == "structure":
             return accept_structure(
                 self.store.read_text(revision_id, "normalized.txt"),
@@ -265,6 +270,10 @@ class SubmitMixin:
         tuple[str, dict[str, Any], dict[str, int]] | None,
         list[dict[str, Any]],
     ]:
+        """Validate a fragment submission: out-of-scope fragments are rejected, each fragment is
+        checked on top of those accepted so far (a resubmission replaces earlier fragments on the
+        same lines), then the whole is checked strictly. Returns (accumulated content, validated
+        result or None, diagnostics); structure is validated as a whole."""
         if kind == "structure":
             try:
                 result = self._validate_task(
@@ -477,6 +486,9 @@ class SubmitMixin:
         database: Any,
         revision_id: str,
     ) -> tuple[bool, dict[str, int] | None]:
+        """Once every citations shard is accepted, validate their joined content as one result, write
+        `normalized.citations.txt` and `citations.json`, and create the enrichment tasks.
+        Returns (done, metrics); (False, None) while shards are still open."""
         rows = ingest_store.citation_task_contents(database, revision_id)
         successful = {"accepted", "accepted_with_warnings"}
         if any(row[2] not in successful for row in rows):
@@ -521,6 +533,9 @@ class SubmitMixin:
         database: Any,
         revision_id: str,
     ) -> tuple[bool, dict[str, int] | None]:
+        """Once every enrichment task is accepted, merge the citation-context and summary records
+        and write `citation_contexts.json` and `summaries.json`. Returns (done, metrics);
+        (False, None) while tasks are still open."""
         rows = ingest_store.enrichment_task_rows(database, revision_id)
         successful = {"accepted", "accepted_with_warnings"}
         if not rows or any(row[2] not in successful for row in rows):
@@ -783,6 +798,8 @@ class SubmitMixin:
         decline: dict[str, Any] | None = None,
         failure_reason: str | None = None,
     ) -> dict[str, Any]:
+        """Tool: submit a worker's answer. Renews the claim, runs the submission, and adds the
+        remaining lease seconds (`lease_left`) to the reply."""
         left = self._renew_claim(task_id, claim_token)
         result = self._submit_task(
             task_id, content, claim_token, confirm, decline, failure_reason
@@ -800,6 +817,10 @@ class SubmitMixin:
         decline: dict[str, Any] | None = None,
         failure_reason: str | None = None,
     ) -> dict[str, Any]:
+        """Handle one submission under a claim: decline, identity review, or validation of the
+        content, then reject (retry or degrade after the last attempt) or accept and run the
+        stage's acceptor. Returns the reply with outcome, diagnostics or warnings and `next`;
+        a stale claim returns the stale-claim reply."""
         with self._database() as database:
             row = ingest_store.submit_row(database, task_id)
             if row is None or not self._valid_claim(*row[4:7], claim_token):

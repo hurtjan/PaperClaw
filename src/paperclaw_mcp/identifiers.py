@@ -206,6 +206,7 @@ def title_prefix(value: Any) -> str:
 
 
 def year_value(value: Any) -> int | None:
+    """The value as an int when it is exactly four digits, else None."""
     text = _text(value)
     if len(text) != 4 or not text.isdigit():
         return None

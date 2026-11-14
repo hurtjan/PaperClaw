@@ -50,6 +50,8 @@ from .service_common import (
 
 
 class ImportMixin:
+    """IngestService part for turning inbox files into revisions: queue, extraction, normalization."""
+
     @staticmethod
     def _normalize(raw: str, *, unescape_entities: bool = False) -> str:
         """Return the clean text workers see; callers keep ``raw.txt`` untouched.
@@ -410,6 +412,8 @@ class ImportMixin:
         normalized: str,
         sidecar: str | None = None,
     ) -> None:
+        """Store the source, raw and normalized text (write-once artifacts), create the source and
+        revision rows and the first (structure) task, and mark the import imported."""
         source_id, ingest_id, revision_id = (
             self._identifier("src"),
             self._identifier("ing"),

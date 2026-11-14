@@ -296,6 +296,8 @@ def _wait(args: argparse.Namespace, events_path: Path, status_path: Path) -> tup
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Wait for new events of a run (until an event, completion, staleness or timeout) and print them
+    within a size budget, with the status line, the final report if done, and the cursor and command for the next wait. Returns 0."""
     args = _parser().parse_args(argv)
     root = Path(args.root).resolve()
     run_dir = root / "data" / "runs" / args.run

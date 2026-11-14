@@ -116,6 +116,8 @@ def _citation_record(
     reference_ids: dict[str, str],
     sections: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    """Validate one `<pc-cite>` marker and build its occurrence record (reference ids, resolution
+    status, visible spans, enclosing section)."""
     if citation.parent in {"bibliography", "bib"}:
         reject(
             "citation_inside_bibliography",
@@ -183,6 +185,9 @@ def accept_citations(
     waived: frozenset[str] = frozenset(),
     scope: list[dict[str, int]] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
+    """Accept the citations submission (only `<pc-cite>` markers allowed).
+
+    Returns (addressed text, records with the occurrences and their contexts, metrics)."""
     # Partial candidates and the server fallback cannot judge coverage, so the
     # concern is downgraded to a recorded warning there. ``scope`` limits the
     # coverage check to this task's shard of the document.

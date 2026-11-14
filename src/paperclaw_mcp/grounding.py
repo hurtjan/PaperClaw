@@ -20,6 +20,8 @@ def _norm(text: str) -> str:
 
 
 def cite(svc, ns, stdin):
+    """Command `cite`: for each locator (`<pub>:L12[-L30]` or `<pub>:abstract`) build a `{src:...}` tag with
+    a quote of up to 120 characters taken from the text. Table (src, tag); failures give an empty tag and a note."""
     out, notes = [], []
     for src in ns.src:
         try:
@@ -165,6 +167,8 @@ def _tag_problem(svc, docs: dict, m: re.Match) -> str:
 
 
 def check(svc, ns, stdin):
+    """Command `check`: verify every `{src:...}` tag in the answer text given as input against the corpus
+    (locator in range, quote present) and flag malformed tags and untagged paragraphs. Table (tag, ok, problem)."""
     text = getattr(ns, "stdin_text", None) or ""
     if not text.strip():
         raise CliError("check needs the answer text as input: run(..., input=<text>) or `paperclaw run --input FILE check`")

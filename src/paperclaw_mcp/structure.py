@@ -217,6 +217,9 @@ def _section_records(
     revision_id: str,
     bibliography_lines: set[int],
 ) -> list[dict[str, Any]]:
+    """Section records from the heading markers: an ordinal-0 front_matter section for lines before
+    the first heading, then one per heading with role, level, parent and source units. Lines in
+    bibliography regions belong only to bibliography-role sections."""
     sections: list[dict[str, Any]] = []
     ordered_headings = sorted(headings, key=lambda item: item.first)
     levels = _heading_levels(ordered_headings)
@@ -277,6 +280,10 @@ def accept_structure(
     waived: frozenset[str] = frozenset(),
     allow_empty: bool = False,
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
+    """Accept the structure submission (title, author, year, heading and bibliography markers).
+
+    Returns (addressed text, records with metadata, sections, bibliography regions and warnings,
+    metrics). `derive_bibliography` lets the server mark a missing reference region itself."""
     concerns = Concerns(waived)
     _, after = apply_stage(
         addressed,

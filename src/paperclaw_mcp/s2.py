@@ -79,6 +79,8 @@ class S2Client:
         self, method: str, path: str, params: dict[str, Any] | None = None,
         body: Any = None, *, missing_ok: bool = False,
     ) -> Any:
+        """One paced JSON request to the S2 API; returns the decoded body, or None for a 404 when `missing_ok`.
+        Retries 429/5xx and network errors with backoff, drops a rejected API key (403), else raises S2Error."""
         url = self.base_url + path + ("?" + urllib.parse.urlencode(params) if params else "")
         data = json.dumps(body).encode() if body is not None else None
         attempt = 0
@@ -125,11 +127,13 @@ class S2Client:
         return out
 
     def search_match(self, title: str, fields: str) -> dict[str, Any] | None:
+        """Best S2 paper for a title (`/paper/search/match`), or None when there is no match."""
         result = self.request("GET", "/paper/search/match", {"query": title, "fields": fields}, missing_ok=True)
         data = (result or {}).get("data") if isinstance(result, dict) else None
         return data[0] if data else None
 
     def citations(self, s2_id: str, offset: int = 0, limit: int = CITING_PAGE) -> dict[str, Any]:
+        """One page of the papers citing an S2 paper: S2's `{"data": [...], "next": offset}` (`{"data": []}` if unknown)."""
         result = self.request(
             "GET", f"/paper/{urllib.parse.quote(s2_id, safe='')}/citations",
             {"fields": CITING_FIELDS, "offset": offset, "limit": limit}, missing_ok=True,
@@ -161,12 +165,17 @@ def _names(paper: dict[str, Any]) -> list[str]:
 
 
 class S2Service:
+    """Semantic Scholar jobs on the corpus, run only on explicit request: resolve ids, pull citers, counts,
+    refresh and open-access preprint downloads; results are stored in the corpus's S2 tables."""
+
     def __init__(self, settings: Settings, client: S2Client | None = None, store: CorpusStore | None = None) -> None:
         self.settings = settings
         self.client = client or S2Client(settings.s2_api_key, min_interval=settings.s2_min_interval)
         self.store = store or CorpusStore(settings.corpus_database)
 
     def run(self, mode: str, ids: list[str] | None = None, force: bool = False, limit: int | None = None, all_: bool = False) -> dict[str, Any]:
+        """Run one S2 mode (resolve, enrich_refs, forward, counts, preprints, rematch, refresh) on the given ids or all.
+        Returns the stats dict; an S2 error is reported under `error` with earlier progress kept."""
         mode = mode.replace("-", "_")
         if mode not in MODES:
             raise ValueError(f"unknown mode {mode!r}; expected one of {', '.join(MODES)}")
@@ -258,6 +267,8 @@ class S2Service:
     # -- forward citations ----------------------------------------------------
 
     def _forward(self, ids_filter: list[str] | None, force: bool, limit: int | None, stats: dict[str, Any]) -> None:
+        """Pull the S2 citers of resolved publications (all pages) unless the stored citers already match S2's count,
+        store them, link them to publications and identify them (stubs for unknown ones). Fills `stats`."""
         if ids_filter:
             stats["resolve"] = {}
             self._resolve("publication", ids_filter, False, None, stats["resolve"])
@@ -346,6 +357,8 @@ class S2Service:
     # -- preprints ------------------------------------------------------------
 
     def _preprints(self, ids_filter: list[str] | None, force: bool, limit: int | None, all_: bool, stats: dict[str, Any]) -> None:
+        """Download open-access PDFs of S2 papers into the inbox as `s2_<id>.pdf`, skipping ones already in the
+        inbox or ingested. With ids, `stats["ids"]` holds one status each; otherwise counts are kept in `stats`."""
         inbox = self.settings.inbox
         staging = self.settings.data / "s2_tmp"
         inbox.mkdir(parents=True, exist_ok=True)

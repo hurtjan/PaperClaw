@@ -38,6 +38,7 @@ def apply_stage(
 def document_header(
     revision_id: str, stage: str, status: str = "complete"
 ) -> dict[str, str]:
+    """The `document` header (revision_id, stage, status) at the top of every stage's records."""
     return {"revision_id": revision_id, "stage": stage, "status": status}
 
 

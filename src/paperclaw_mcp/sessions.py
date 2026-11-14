@@ -49,12 +49,14 @@ def _append(sdir: Path | None, name: str, header: tuple[str, ...], values: list[
 
 
 def log_read(ns, pub: str, table: rows.Table, cmd: str) -> None:
+    """Record the line range shown by a read command in the session's `reads.tsv`; nothing when no lines were shown."""
     nums = [int(r[0][1:]) for r in table.rows if isinstance(r[0], str) and re.fullmatch(r"L\d+", r[0])]
     if nums:
         _append(_sdir(ns), "reads.tsv", _READS, [_now(), pub, min(nums), max(nums), cmd])
 
 
 def log_search(ns, cmd: str, query: str, table: rows.Table) -> None:
+    """Record a search (command, query, hit count, first five result ids) in the session's `searches.tsv`."""
     key = next((c for c in ("id", "publication_id") if c in table.columns), None)
     k = table.columns.index(key) if key else 0
     ids = [str(r[k]) for r in table.rows[:5]] if table.rows else []
@@ -129,6 +131,8 @@ def start(svc, ns, stdin):
 
 
 def unread(svc, ns, stdin):
+    """Command `unread`: the line ranges of a publication this session has not read yet.
+    Table (publication_id, unread, n_unread, n_lines)."""
     known_pub(svc, ns.id)
     n = n_lines(svc, ns.id)
     gaps, nxt = [], 1
@@ -144,6 +148,8 @@ def unread(svc, ns, stdin):
 
 
 def progress(svc, ns, stdin):
+    """Command `progress`: how much of each publication (given ids, else all read in the session) was read,
+    latest first. Table (publication_id, n_lines, n_read, pct, last_read)."""
     sdir = _session_dir_for(ns)
     log = _load(sdir, "reads.tsv")
     last: dict[str, str] = {}
@@ -161,6 +167,7 @@ def progress(svc, ns, stdin):
 
 
 def searches(svc, ns, stdin):
+    """Command `searches`: the last `ns.last` searches of the session, newest first. Table (ts, cmd, query, n_hits, top_ids)."""
     log = _load(_session_dir_for(ns), "searches.tsv")[::-1][:max(ns.last, 0)]
     return rows.Table(["ts", "cmd", "query", "n_hits", "top_ids"],
                       [[r.get("ts"), r.get("cmd"), r.get("query"), r.get("n_hits"), r.get("top_ids")] for r in log])

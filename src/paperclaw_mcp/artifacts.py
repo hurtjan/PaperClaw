@@ -14,16 +14,21 @@ from pathlib import Path
 
 
 class ArtifactStore:
+    """Write-once files of accepted stage outputs, laid out as `<root>/<revision_id>/<name>`."""
+
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
 
     def revision_path(self, revision_id: str, name: str) -> Path:
+        """Path of one artifact file; both parts must be bare names (no separators), else ValueError."""
         if Path(revision_id).name != revision_id or Path(name).name != name:
             raise ValueError("artifact path components must be bare names")
         return self.root / revision_id / name
 
     def write_once_bytes(self, revision_id: str, name: str, content: bytes) -> Path:
+        """Write the file atomically; an existing file with identical bytes is accepted, different bytes
+        raise ValueError. Returns the path."""
         path = self.revision_path(revision_id, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():

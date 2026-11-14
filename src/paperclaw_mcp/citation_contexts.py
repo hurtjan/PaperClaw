@@ -20,6 +20,9 @@ def _judgment_record(
     submitted: dict[str, Any],
     occurrence: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
+    """Validate one submitted judgment record and merge it into its occurrence.
+
+    Returns (completed record, uncertain) where uncertain is true for low confidence or a note."""
     occurrence_id = occurrence["occurrence_id"]
     keys = set(submitted)
     if not _REQUIRED_KEYS <= keys or not keys <= _REQUIRED_KEYS | {"uncertainty"}:

@@ -82,6 +82,7 @@ _KIND_OPTIONS = {
 
 
 def options_for(scope: str, kind: str) -> list[str]:
+    """The resolve actions offered to the caller for a hold: run-level options, or per-kind ones."""
     if scope != "revision":
         return RUN_OPTIONS
     return _KIND_OPTIONS.get(kind, HOLD_OPTIONS)
@@ -155,6 +156,8 @@ def normalize_policy(raw: dict[str, Any] | None, allow_auto_finalize: bool = Fal
 
 
 class AutopilotMixin:
+    """Autopilot behaviour of IngestService: policy, hold rules, status/report files, resolve tools."""
+
     # ---- state ----------------------------------------------------------------
     def _ap_init(self) -> None:
         self._ap_cache: dict[str, dict[str, Any] | None] = {}
@@ -175,6 +178,7 @@ class AutopilotMixin:
         return policy
 
     def ap_store_policy(self, database: Any, run_id: str, policy: dict[str, Any]) -> None:
+        """Insert or replace the run's policy row in the open database and refresh the cache."""
         database.execute(
             "INSERT INTO run_policy(run_id, policy) VALUES (?, CAST(? AS JSON)) "
             "ON CONFLICT (run_id) DO UPDATE SET policy = excluded.policy",
@@ -442,6 +446,7 @@ class AutopilotMixin:
 
     # ---- tick ---------------------------------------------------------------------
     def ap_tick(self, run_id: str) -> None:
+        """One dispatcher pass for an autopilot run: apply the hold rules, then rewrite status.json."""
         policy = self.ap_policy(run_id)
         if policy is None:
             return
@@ -452,6 +457,8 @@ class AutopilotMixin:
             self.ap_write_status(run_id)
 
     def _ap_rules(self, run_id: str, policy: dict[str, Any]) -> None:
+        """Evaluate the policy rules over the run (attempt ladder, review outcomes, stuck revisions,
+        systemic failures, dispatcher stall), record holds or a pause, fire wakes and detect done."""
         now = _now()
         dispatcher = self.dispatcher  # type: ignore[attr-defined]
         running_ids = set(dispatcher.running(run_id)) if dispatcher else set()
@@ -768,6 +775,8 @@ class AutopilotMixin:
 
     # ---- report -------------------------------------------------------------------
     def _ap_report(self, run_id, policy, esc, revs, comments, tasks, labels) -> tuple[str, str]:
+        """Build the end-of-run report: (short digest text, full report.md markdown with a
+        per-revision table)."""
         papers = [r for r in revs if r[1] not in {"maintenance", "superseded"}]
         with self._database() as database:  # type: ignore[attr-defined]
             failures, corrections = self._ap_classified(database, run_id)
@@ -883,6 +892,8 @@ class AutopilotMixin:
 
     # ---- status -------------------------------------------------------------------
     def ap_status(self, run_id: str) -> dict[str, Any]:
+        """The run's status dict (state, counts, running/ready/held, workers, backup, wake cursor);
+        written to status.json and returned by run_status."""
         policy = self.ap_policy(run_id) or {}
         dispatcher = self.dispatcher  # type: ignore[attr-defined]
         running_ids = set(dispatcher.running(run_id)) if dispatcher else set()
@@ -974,6 +985,7 @@ class AutopilotMixin:
             return seq
 
     def ap_write_status(self, run_id: str) -> None:
+        """Atomically rewrite data/runs/<run_id>/status.json; failures are logged, never raised."""
         try:
             status = self.ap_status(run_id)
             path = self._ap_dir(run_id) / "status.json"
@@ -994,6 +1006,8 @@ class AutopilotMixin:
         return policy
 
     def run_status(self, run_id: str | None = None) -> dict[str, Any]:
+        """Tool: compact status of one autopilot run, or of every run without an open done event
+        when run_id is None."""
         if run_id is None:
             with self._database() as database:  # type: ignore[attr-defined]
                 ids = [r[0] for r in database.execute(
@@ -1012,6 +1026,7 @@ class AutopilotMixin:
         return out
 
     def run_holds(self, run_id: str) -> dict[str, Any]:
+        """Tool: the run's open holds with their allowed options, plus the revisions skipped so far."""
         self._ap_require(run_id)
         with self._database() as database:  # type: ignore[attr-defined]
             rows = self._ap_rows(database, run_id)
@@ -1036,6 +1051,8 @@ class AutopilotMixin:
     def run_resolve(
         self, escalation_id: str, action: str, note: str | None = None, policy: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        """Tool: answer a hold with an action (retry, skip_revision, resume_run, set_policy, ...);
+        a run_id in place of an escalation id applies the run-level actions."""
         if action not in ACTIONS:
             raise _bad(f"action must be one of {sorted(ACTIONS)} (finalizing stays finalize_revision / run_authorize_finalize)")
         if escalation_id.startswith("run_") and self.ap_policy(escalation_id) is not None:
@@ -1069,6 +1086,8 @@ class AutopilotMixin:
             return {**result, "escalation_id": run_id}
 
     def _ap_apply(self, row, run_id, current, action, note, policy) -> dict[str, Any]:
+        """Carry out one resolve action on an escalation row: reset tasks, skip, change policy,
+        pause or stop; marks the row resolved and returns the reply."""
         now = _now()
         rev = row["revision_id"]
         reopened = False
@@ -1277,6 +1296,8 @@ class AutopilotMixin:
         return path, note
 
     def _ap_make_backup(self, run_id: str) -> tuple[str | None, str | None]:
+        """Back up the corpus before auto-finalize: checkpoint, copy under the corpus lock,
+        compress with zstd and verify the round trip. Returns (backup path, note); the path is None on failure."""
         corpus = Path(self.settings.corpus_database)  # type: ignore[attr-defined]
         if not corpus.exists():
             return None, "no corpus yet: nothing to back up"

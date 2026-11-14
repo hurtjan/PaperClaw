@@ -395,6 +395,9 @@ def _view_sections(assignment: dict[str, Any]) -> dict[str, Any]:
 
 
 def _view_contexts(assignment: dict[str, Any], ids: dict[str, Any]) -> dict[str, Any]:
+    """Compact worker view of a citation_contexts assignment: an occurrence table (short ids, line
+    runs, cited text, resolved and unresolved refs, context indexes), a deduplicated context table
+    and a reference table; empty optional columns are dropped."""
     references = {r["reference_id"]: r for r in assignment.get("references", [])}
     handle_of = {rid: r.get("handle") for rid, r in references.items()}
     ctx_rows: list[list[str]] = []

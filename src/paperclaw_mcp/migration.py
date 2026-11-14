@@ -219,6 +219,8 @@ def backfill_reference_links(corpus_db: Path, *, apply: bool = False) -> dict[st
 
 
 def _backfill(con: Any, *, apply: bool) -> dict[str, Any]:
+    """Legacy backfill on an open connection: identifiers, key rows for publications and references, and
+    accepted links of legacy references. Writes only when `apply`; returns the counts either way."""
     tables = _table_names(con)
     v2 = "reference_links" in tables
     report: dict[str, Any] = {"apply": apply, "schema_version": schema_version(con)}
@@ -306,6 +308,8 @@ def backfill_author_layer(corpus_db: Path, *, apply: bool = False) -> dict[str, 
 
 
 def _backfill_authors(con: Any, *, apply: bool) -> dict[str, Any]:
+    """Author-layer backfill on an open connection: fix first-author keys, fill alternate keys and
+    missing `publication_authors` rows. Writes only when `apply`; returns the counts either way."""
     tables = _table_names(con)
     report: dict[str, Any] = {"apply": apply, "schema_version": schema_version(con)}
     publications = [
@@ -877,6 +881,8 @@ def _carry_archive_text(con: Any, *, apply: bool, mapping: dict, **_: Any) -> di
 
 
 def _carry_archive_sections(con: Any, *, apply: bool, mapping: dict, **_: Any) -> dict[str, Any]:
+    """Carry-over part: copy legacy archive sections (with summaries and cleaned texts) to the mapped
+    publications, skipping those that already have other sections. Returns `{"changed": ..., "info": ...}`."""
     rows = [r for r in con.execute(
         "SELECT uid, paper_id, section_index, heading, summary, annotated_text FROM legacy_sections "
         "WHERE paper_id IN (SELECT paper_id FROM legacy_papers_archive) ORDER BY paper_id, section_index, uid").fetchall()
@@ -1102,6 +1108,8 @@ def _stub_twins(con: Any) -> list[dict[str, Any]]:
 
 
 def _carryover(con: Any, *, parts: tuple[str, ...], skip: set[str], apply: bool) -> dict[str, Any]:
+    """Run the chosen carry-over parts on an open connection (schema v9 or newer, else ValueError) and
+    return a report with one result per part and the archive mapping."""
     version = schema_version(con)
     if version < 9:
         raise ValueError(f"corpus is schema v{version}; the legacy carry-over needs v9 (run the explicit upgrade first)")
@@ -1184,6 +1192,7 @@ def backfill_legacy_carryover(
 
 
 def main() -> None:
+    """Command line: copy a legacy database into a new corpus (`--source`, `--target`); a dry run unless `--apply`; prints the report as JSON."""
     parser = argparse.ArgumentParser(description="Copy a legacy PaperClaw DuckDB database into a new isolated corpus DB")
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--target", type=Path, required=True)

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 
 class ValidationError(ValueError):
+    """A request to the service is invalid (bad argument, unknown id, disallowed state)."""
+
     pass
 
 

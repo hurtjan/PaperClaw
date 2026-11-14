@@ -16,6 +16,8 @@ from .service_common import (
 
 
 class MatchingMixin:
+    """IngestService part for matching: planning offers against the corpus, tasks and decisions."""
+
     def _plan_matching(
         self,
         database: Any,

@@ -28,6 +28,8 @@ def default_service() -> QueryService:
 
 @dataclass
 class Arg:
+    """One argparse argument of a command: its flag/positional names and the keyword options for add_argument."""
+
     names: tuple[str, ...]
     kw: dict[str, Any] = field(default_factory=dict)
 
@@ -37,6 +39,8 @@ class Arg:
 
 @dataclass
 class Command:
+    """Definition of one read command: name, help, arguments, handler returning a Table, and documented columns."""
+
     name: str
     help: str
     args: list[Arg]

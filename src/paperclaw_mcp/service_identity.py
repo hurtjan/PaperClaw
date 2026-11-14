@@ -25,6 +25,8 @@ from .service_common import (
 
 
 class IdentityReviewMixin:
+    """IngestService part for forward-reference matching targets and identity-review runs and tasks."""
+
     # ------------------------------------------------------------------
     # Forward reference matching (link-only)
     # ------------------------------------------------------------------
@@ -298,6 +300,9 @@ class IdentityReviewMixin:
         content: str,
         failure_reason: str | None,
     ) -> dict[str, Any]:
+        """Validate an identity-review submission and store one decision per offered pair; on
+        rejection ask for a retry, after the last attempt keep valid decisions (others unsure)
+        and accept with warnings."""
         from . import identity_review as ir
 
         attempt = attempts + 1

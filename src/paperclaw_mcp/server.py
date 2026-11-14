@@ -63,6 +63,8 @@ def _query_guide(topic: str | None = None) -> str:
 
 
 def coordinator_server() -> FastMCP:
+    """Build the paperclaw-coordinator MCP server: the run, status, review, finalize, autopilot,
+    identity-review, legacy re-run and S2/arXiv tools, each wrapping an IngestService call."""
     service = _service()
 
     def _dispatch_mode(requested: str | None) -> str:
@@ -224,6 +226,8 @@ def coordinator_server() -> FastMCP:
 
 
 def task_server() -> FastMCP:
+    """Build the paperclaw-task MCP server used by workers: get_task, read_task_lines, submit_task
+    and renew_task_lease."""
     service = _service()
     server = FastMCP("paperclaw-task")
 
@@ -269,6 +273,7 @@ def task_server() -> FastMCP:
 
 
 def query_server() -> FastMCP:
+    """Build the read-only paperclaw-query MCP server with the guide, run and start tools."""
     service = _query_service()
     server = FastMCP("paperclaw-query", instructions=_QUERY_INSTRUCTIONS)
 

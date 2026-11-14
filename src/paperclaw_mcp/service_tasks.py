@@ -41,6 +41,8 @@ from .service_common import (
 
 
 class TaskServingMixin:
+    """IngestService part that serves tasks to workers: claims, payloads, line paging, lease renewal."""
+
     @staticmethod
     def _stale_claim(task_id: str) -> dict[str, Any]:
         return {
@@ -454,6 +456,8 @@ class TaskServingMixin:
     @_traced
     @_capped
     def get_task(self, task_id: str) -> dict[str, Any]:
+        """Tool: claim a ready task (or re-return the open claim after a rejected attempt) and return
+        its instructions, claim token and first read; `task_unavailable` if it is not claimable."""
         with self._database() as database:
             task = self._task_row(
                 database, task_id, "revision_id", "stage", "state", "attempts",
@@ -599,6 +603,8 @@ class TaskServingMixin:
     @_traced
     @_capped
     def renew_task_lease(self, task_id: str, claim_token: str) -> dict[str, Any]:
+        """Tool: extend a live claim's lease, never past the per-attempt time cap; a stale token or
+        a reached cap returns an error reply."""
         with self._database() as database:
             row = ingest_store.claim_row(database, task_id)
             if row is None or not self._valid_claim(*row[:3], claim_token):

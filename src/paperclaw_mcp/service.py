@@ -54,6 +54,8 @@ from .worker_replies import _worker_diagnostics  # noqa: F401
 
 
 class IngestService(RunFlowMixin, ImportMixin, TaskPlanningMixin, SnapshotMixin, FinalizeMixin, TaskServingMixin, SubmitMixin, MatchingMixin, IdentityReviewMixin, LegacyRerunMixin, ServerModeMixin, RerunMixin):
+    """The ingestion service: state, setup and tracing here, behaviour in the mixin classes."""
+
     def __init__(
         self, settings: Settings, background_imports: bool = False
     ) -> None:
@@ -131,6 +133,7 @@ class IngestService(RunFlowMixin, ImportMixin, TaskPlanningMixin, SnapshotMixin,
         targets: list[tuple[str | None, Any]],
         operation: Callable[[], Any],
     ) -> Any:
+        """Run a tool operation and write its request, result or error to each trace file in targets."""
         request_id = IngestService._identifier("req")
         for run_id, path in targets:
             append_trace(

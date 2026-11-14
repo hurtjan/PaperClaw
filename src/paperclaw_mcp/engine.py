@@ -78,6 +78,8 @@ def _awk_code(prog: str) -> str:
 
 
 def check_awk(prog: str) -> None:
+    """Reject awk programs that run commands or read the environment (system, getline, ENVIRON, @) or
+    redirect/pipe print output; raises Deny."""
     if _AWK_BAN.search(prog):
         raise Deny("awk: system(), getline, ENVIRON and @ are not allowed")
     code = _awk_code(prog)
@@ -93,6 +95,7 @@ def check_awk(prog: str) -> None:
 
 
 def check_sed(args: list[str]) -> None:
+    """Reject sed invocations that write or execute: -i, -f, and the w, W, e commands or s///w, s///e flags; raises Deny."""
     scripts, skip = [], False
     for k, a in enumerate(args):
         if skip:
@@ -335,6 +338,7 @@ class Run:
 
     # -- commands
     def parser(self, cmd) -> argparse.ArgumentParser:
+        """Cached argparse parser of a command that raises EngineError instead of exiting."""
         if cmd.name not in self._parsers:
             p = _Parser(prog=cmd.name, add_help=False)
             add_arguments(p, cmd, common=False)
@@ -342,6 +346,8 @@ class Run:
         return self._parsers[cmd.name]
 
     def command(self, cmd, argv: list[str], stdin: str | None) -> BuiltinResult:
+        """Run a registered read command inside a script. A `-` argument is filled from the ids (or `cite`
+        locators) of the piped table, one call per id unless the command takes an id list; results are merged."""
         p = self.parser(cmd)
         if cmd.name == "sql" and not any(a == "--max-rows" or a.startswith("--max-rows=") for a in argv):
             argv = [*argv, "--max-rows", "500"]   # inside run the final cap and `out N` handle overflow
@@ -380,6 +386,8 @@ class Run:
 
     # -- stages
     def stage(self, name: str, argv: list[str], stdin: str | None) -> BuiltinResult:
+        """Run a table stage (head, tail, sort, ids, unique, where, cols, count_by, py, body, ...) on piped
+        stdin; header-less text falls back to plain line semantics. Raises EngineError without input."""
         if name == "body":
             lines = (stdin or "").split("\n")
             hl = "\t".join(self.header or [])
@@ -490,6 +498,7 @@ class Run:
         raise EngineError(f"unknown stage {name}")
 
     def out(self, argv: list[str]) -> BuiltinResult:
+        """Built-in `out N`: print the overflow file `out<N>.tsv` of this session and restore its table header."""
         if len(argv) != 1 or not argv[0].isdigit():
             raise EngineError("usage: out N  (N from the footer '# n lines, showing k -> out N')")
         path = self.dir / f"out{int(argv[0])}.tsv"
@@ -503,6 +512,8 @@ class Run:
 
     # -- dispatch
     def dispatch(self, name: str, argv: list[str], stdin: str | None) -> BuiltinResult:
+        """Entry for every built-in the script calls (`paperclaw X` is the same as `X`): route to `out`, a
+        stage or a command; user errors become a stderr line and exit code 2."""
         try:
             if name == "paperclaw":
                 if not argv:
@@ -582,6 +593,7 @@ def cap_output(text: str, run: Run, read: bool = False) -> str:
 
 
 def build_bash(run: Run) -> Bash:
+    """Sandboxed bash interpreter whose only commands are the registered built-ins, `paperclaw`, `out` and the stages."""
     names = set(REGISTRY) | {"paperclaw", "out", *STAGES}
     builtins = {n: (lambda ctx, n=n: run.dispatch(n, list(ctx.argv), ctx.stdin)) for n in names}
     return Bash(custom_builtins=builtins, env={"HOME": "/home/agent", "LC_ALL": "C.UTF-8"}, cwd="/home/agent", **LIMITS)

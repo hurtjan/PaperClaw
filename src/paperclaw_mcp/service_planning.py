@@ -27,6 +27,8 @@ from .service_common import (
 
 
 class TaskPlanningMixin:
+    """IngestService part that creates the tasks of a revision: shards, assignments and prompts."""
+
     @staticmethod
     def _stage_kind(stage: str) -> str:
         return stage.split(":", 1)[0]
@@ -221,6 +223,9 @@ class TaskPlanningMixin:
         revision_id: str,
         bibliography_task_id: str,
     ) -> list[str]:
+        """Create the `citations:NNNN` tasks after bibliography: the text outside the reference
+        regions cut into line ranges that fit one worker's budget, preferring section starts as
+        boundaries. Returns the task ids."""
         structure = json.loads(
             self.store.read_text(revision_id, "structure.records.json")
         )
@@ -351,6 +356,9 @@ class TaskPlanningMixin:
         dependency_task_id: str,
         citations: dict[str, Any],
     ) -> list[str]:
+        """Create the enrichment tasks once citations are aggregated: one `citation_contexts` task
+        per citation shard that has occurrences, `summaries:paper`, and `summaries:sections:NNNN`
+        batches sized to the worker budget. Returns the task ids."""
         created: list[str] = []
         citation_rows = ingest_store.citation_task_scopes(database, revision_id)
         all_ranges: list[dict[str, int]] = []
@@ -453,6 +461,8 @@ class TaskPlanningMixin:
         stage: str,
         ranges: list[dict[str, int]],
     ) -> dict[str, Any]:
+        """The assignment payload of a citation_contexts or summaries task: the occurrences and
+        their references, or the sections (paper or sections kind), that fall in the task's ranges."""
         kind = self._stage_kind(stage)
         structure = json.loads(
             self.store.read_text(revision_id, "structure.records.json")

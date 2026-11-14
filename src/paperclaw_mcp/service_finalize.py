@@ -26,6 +26,8 @@ from .service_common import (
 
 
 class FinalizeMixin:
+    """IngestService part for task attempts and settling, stale-claim recovery, finalize and removal."""
+
     def remove_publication(
         self, publication_id: str, reason: str, dry_run: bool = True,
         repoint_to: str | None = None, backup: bool = True,
@@ -192,6 +194,8 @@ class FinalizeMixin:
         maximum: int,
         decline: Any,
     ) -> dict[str, Any]:
+        """Handle a worker's decline (not_a_paper or cannot_complete): a second not_a_paper excludes
+        the revision, otherwise the attempt ends; returns the reply telling the worker to stop."""
         if (
             not isinstance(decline, dict)
             or set(decline) - {"code", "reason"}
