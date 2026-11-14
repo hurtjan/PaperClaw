@@ -8,7 +8,7 @@ from importlib.resources import files
 from inspect import signature
 from pathlib import Path
 import hashlib
-import difflib
+import html
 import json
 import logging
 import os
@@ -40,7 +40,6 @@ from .debug import append_trace
 from .dispatch import ServerModeMixin
 from .rerun import RerunMixin
 from .diagnostics import CONFIRMABLE_CODES, ProposalValidationError
-from .markup import strip_markers
 from .patch import (
     addressed_units,
     addressed_view,
@@ -56,6 +55,21 @@ from .synthetic import (
     load_synthetic_root_marker,
     synthetic_inbox_violation,
 )
+from .task_rules import (
+    _READY_PREDICATE,
+    _STANDARD_TIER_KINDS,
+    ValidationError,
+    _worker_agent_for,
+)
+from .worker_replies import (
+    _assignment_ids,
+    _compact,
+    _compact_diagnostics,
+    _expand_occurrence_ids,
+    _merge_ranges,
+    _view_assignment,
+    _worker_diagnostics,
+)
 
 
 _LOG = logging.getLogger(__name__)
@@ -64,10 +78,6 @@ _LOG = logging.getLogger(__name__)
 LOCK_MARKERS = ("Could not set lock", "Conflicting lock")
 LOCK_RETRY_GATE_SECONDS = 30  # min age of the newest deferral before the next attempt
 LOCK_RETRY_LIMIT = 20  # consecutive lock failures before auto_finalize_failed
-
-
-class ValidationError(ValueError):
-    pass
 
 
 _STAGE_ARTIFACTS = {
@@ -86,19 +96,7 @@ _STAGE_ARTIFACTS = {
     "front_matter": ("normalized.txt", "normalized.front_matter.txt"),
 }
 _STRUCTURED_KINDS = {"citation_contexts", "summaries"}
-_STANDARD_TIER_KINDS = {"citation_contexts", "summaries", "matching", "identity_review"}
 _IDENTITY_SHARD = 20
-
-
-def _worker_agent_for(kind: str, attempts: int, maximum: int) -> str:
-    """Worker profile for a task: the last retries escalate to the strong tier."""
-    if attempts >= 1 and attempts >= maximum - 1:
-        return "paperclaw-worker-strong"
-    return (
-        "paperclaw-worker-standard"
-        if kind in _STANDARD_TIER_KINDS
-        else "paperclaw-worker-mini"
-    )
 _TRUNCATION_MARKER = "...[truncated {} chars]"
 _PROTECTED_KEYS = frozenset({"claim_token", "instructions", "rules", "format"})
 _PAGED_ASSIGNMENT_RULE = (
@@ -142,11 +140,6 @@ _IMPORT_CLAIM_TIMEOUT_SECONDS = 30 * 60
 _CONVERTER_RETRY_LIMIT = 30
 _LEASE_ATTENTION_SECONDS = 120
 _MATCHING_RETRY_SECONDS = 60
-_READY_PREDICATE = (
-    "t.state IN ('pending', 'retry_required') AND t.attempts < t.max_attempts "
-    "AND (t.dependency_task_id IS NULL "
-    "OR parent.state IN ('accepted', 'accepted_with_warnings'))"
-)
 _DECLINE_CODES = ("not_a_paper", "cannot_complete")
 # Issue code of a front_matter task closed without author records (see _settle_front_matter).
 _FRONT_MATTER_NOT_COMPLETED = "front_matter_not_completed"
@@ -172,6 +165,14 @@ _ISOLATION_WAIVER_SENTENCE = (
     "use only get_task, read_task_lines, submit_task and renew_task_lease, "
     "and only this task."
 )
+
+
+@lru_cache(maxsize=None)
+def _prompt_file(name: str) -> str:
+    """A prompts/<name>.md package file; cached so task creation under the run-DB lock reads no files."""
+    return files("paperclaw_mcp").joinpath("prompts", f"{name}.md").read_text(encoding="utf-8")
+
+
 @lru_cache(maxsize=1)
 def _coordinator_text() -> str:
     return (
@@ -216,100 +217,6 @@ def _cookbook(waiver: bool) -> dict[str, str]:
     }
 
 
-_VISIBLE_TEXT_CODES = frozenset({"source_evidence_mismatch"})
-_CONFIRM_WHEN = {
-    "invalid_title_count": "the paper really prints no title, or several, there",
-    "invalid_year_count": "the entry really prints no year, or several",
-    "invalid_year": "the marked text is the printed year as written",
-    "missing_bibliography_boundary": "the paper prints no reference list",
-    "empty_bibliography_region": "the marked region really has no entries",
-    "incomplete_bibliography_entry": "these entries really have no printed label or author as the declared style requires (the style is wrong or the list is irregular)",
-    "ambiguous_same_line_bibliography_entries": "the entries really share one source line and cannot be split",
-    "unmarked_bibliography_text": "the unmarked lines are not reference entries (notes, headings, page furniture)",
-    "citation_context_coverage_mismatch": "the missing or extra occurrences really should not be answered",
-    "summary_section_coverage_mismatch": "the missing or extra sections really should not be answered",
-    "missing_paper_summary": "the paper has no summarizable content",
-    "missing_front_matter_authors": "the paper prints no authors",
-    "citation_dropped": "the named text is not an in-text citation (for example an equation or figure number)",
-}
-_DIAGNOSTIC_FIXES = {
-    "artifact_already_exists": "Do not replace an existing canonical artifact.",
-    "bibliography_entry_outside_region": "Mark entries only inside <pc-bibliography>.",
-    "bibliography_entry_outside_scope": "Keep each entry inside one marked bibliography range.",
-    "ambiguous_same_line_bibliography_entries": "Use one source unit per title or unknown-style bibliography entry.",
-    "incomplete_bibliography_entry": "Wrap one complete bibliography entry in its declared style.",
-    "citation_inside_bibliography": "Remove citation markers from the bibliography region.",
-    "conflicting_citation_references": "Use either ref or refs, not both.",
-    "empty_bibliography_region": "Include the reference list's entries inside the marked region, or remove the empty region.",
-    "missing_paper_summary": "Return a source-grounded paper summary.",
-    "empty_citation_span": "Include printed citation text inside <pc-cite>.",
-    "empty_fragment": "Include visible source text with the markup.",
-    "empty_fragment_response": "Submit the required addressed markup fragments.",
-    "field_outside_bibliography": "Move metadata fields directly inside their <pc-bib> entry.",
-    "fragment_outside_task_scope": "Use only source ranges assigned to this task.",
-    "invalid_bibliography_type": "Use numeric, alphanumeric, author_year, author, title, mixed, or unknown.",
-    "invalid_citation_reference": "Use syntactically valid canonical bib_* IDs.",
-    "invalid_citation_resolution": "Use only ambiguous, missing_reference, or unresolved as the resolution reason.",
-    "conflicting_citation_resolution": "Use bibliography handles or an unresolved resolution reason, never both.",
-    "invalid_pc_attribute": "Remove unsupported marker attributes.",
-    "invalid_title_count": "Mark exactly one printed title.",
-    "invalid_unit_range": "Use a source line range assigned to this task.",
-    "invalid_year": "Mark the exact printed four-digit year.",
-    "invalid_year_count": "Mark at most one printed year.",
-    "malformed_fragment_header": "Use an addressed header such as @@ [L4] @@.",
-    "malformed_pc_marker": "Use supported paired pc-* markers and quoted attributes.",
-    "marker_not_allowed_in_bibliography_enrichment": "Add only optional bibliography metadata fields inside the existing <pc-bib> entry. Never repeat markers already present in the source.",
-    "marker_not_allowed_in_bibliography_index": "Only <pc-bib> markers may be added. Never repeat markers already present in the source (for example </pc-bibliography> or <pc-heading>); end each entry with </pc-bib> right after its last printed character.",
-    "marker_not_allowed_in_citations": "Only <pc-cite> markers may be added. Never repeat markers already present in the source; end each citation with </pc-cite> right after its last printed character.",
-    "marker_not_allowed_in_structure": "Add only structure and bibliography-boundary markers. Never repeat markers already present in the source.",
-    "mismatched_pc_marker": "Correct the opening and closing pc-* marker pair.",
-    "missing_bibliography_boundary": "Mark every printed reference list with <pc-bibliography>, whatever its heading says (References, Further reading, Literature, Notes, ...), from its heading through its final entry. Mark each separate list as its own region.",
-    "overlapping_fragments": "Submit non-overlapping markup fragments.",
-    "source_anchor_ambiguous": "Narrow the addressed range or include enough visible text to match once (matches_at lists every match).",
-    "source_anchor_missing": "Copy the exact contiguous source text, including Markdown punctuation and URLs; compare expected_around with submitted_around at diverges_at.",
-    "citation_dropped": "Mark the named citation with <pc-cite> (resubmit that line), or confirm only if it is not a citation.",
-    "source_text_rewritten": "Restore the exact printed source text and add tags only.",
-    "unclosed_pc_marker": "Add the matching closing pc-* marker.",
-    "unknown_bibliography_id": "Preserve the canonical bibliography ID supplied by the indexing phase.",
-    "unit_count_changed": "Preserve every physical source line boundary.",
-    "unmarked_bibliography_text": "Wrap this nonblank bibliography text in a complete <pc-bib> entry.",
-    "upstream_marker_changed": "Preserve every marker accepted by the earlier stage.",
-    "citation_context_coverage_mismatch": "Return one record for every assigned occurrence_id and no extra records.",
-    "invalid_context_record": "Give each record exactly occurrence_id, purpose, stance, claim, confidence and optionally uncertainty.",
-    "invalid_context_purpose": "Set purpose to one allowed value from the task prompt.",
-    "invalid_context_stance": "Set stance to supporting, neutral or contrasting.",
-    "invalid_context_confidence": "Set confidence to high, medium or low.",
-    "invalid_context_claim": "Give a non-empty one-sentence claim.",
-    "context_claim_too_long": "Shorten claim to one sentence of at most 300 characters.",
-    "invalid_context_uncertainty": "Use a non-empty string or null for uncertainty.",
-    "invalid_json_response": "Return one complete JSON object matching the task response schema.",
-    "source_evidence_mismatch": "Copy visible source text exactly: remove all pc-* tags (keep their inner text) and any [L#] prefix. Each submitted text or quote must be one exact substring of the expected_text of its source_units; fix every listed line and block.",
-    "source_evidence_outside_task_scope": "Use only source units in the task's allowed ranges.",
-    "summary_section_coverage_mismatch": "Return one record for every assigned section_id and no extra records.",
-    "malformed_match_decision": "Use exactly '@@<handle>@@ [match] @@<target id>@@ [exact|probable]' or '@@<handle>@@ [no]', one per line.",
-    "invalid_match_confidence": "The optional fourth field is [exact] or [probable], only on [match] lines.",
-    "unknown_reference": "Answer only the handles assigned to this task.",
-    "duplicate_match_decision": "Submit exactly one decision line per assigned handle.",
-    "unknown_candidate": "Choose a target ID from the candidates offered for that handle, or answer [no].",
-    "marker_not_allowed_in_front_matter": "Add only author, affiliation, orcid and email markers. Never repeat markers already present in the source.",
-    "invalid_front_matter_nesting": "Do not nest front-matter markers; only orcid and email may sit inside an author.",
-    "empty_front_matter_marker": "Wrap printed source text inside the marker.",
-    "affiliation_key_required": "Give every <pc-affil> its printed key attribute when there are several affiliations.",
-    "duplicate_affiliation_key": "Each affiliation key may be used by one <pc-affil> only.",
-    "invalid_affiliation_key": "Use the printed label only (digits, letters, *, a dagger ...), outside the marker text.",
-    "unknown_affiliation_key": "Mark a <pc-affil key=...> for every key an author refers to, or fix the key.",
-    "orphan_front_matter_marker": "Put <pc-orcid> and <pc-email> inside, or directly after, their author.",
-    "invalid_orcid": "Mark the printed ORCID iD (0000-0000-0000-0000).",
-    "missing_front_matter_authors": "Mark every printed author name with <pc-author>.",
-    "missing_match_decision": "Submit one decision line for every assigned handle; resubmit the complete set.",
-    "missing_identity_decision": "Submit one decision line for every offered pair handle; resubmit the complete set.",
-    "malformed_identity_decision": "A line is @@pNN@@ [same] [exact|probable], @@pNN@@ [different] [reason] or @@pNN@@ [unsure].",
-    "unknown_pair": "Use only the pair handles this task offered.",
-    "invalid_identity_detail": "[same] takes exact|probable; [different] takes a reason; [unsure] takes nothing.",
-    "duplicate_identity_decision": "Submit exactly one line per pair handle.",
-}
-
-
 # offered_at of a running task whose claim was kept after a rejected submission:
 # that attempt is already counted, so releasing the claim must not count again.
 _ATTEMPT_COUNTED = datetime(1970, 1, 1)
@@ -323,490 +230,11 @@ def _timestamp(value: datetime | None) -> str | None:
     return value.replace(tzinfo=timezone.utc).isoformat() if value is not None else None
 
 
-_MAX_REPLY_DIAGNOSTICS = 12
-_MAX_DIAGNOSTIC_STRING = 300
+_ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
-def _compact_diagnostics(
-    items: list[dict[str, Any]], limit: int = _MAX_REPLY_DIAGNOSTICS
-) -> list[dict[str, Any]]:
-    """Group per-line diagnostics that share check, cause and instruction
-    (code + collapsed line runs + count + two examples), then bound the list."""
-
-    def short(value: Any) -> Any:
-        if isinstance(value, str) and len(value) > _MAX_DIAGNOSTIC_STRING:
-            return value[:_MAX_DIAGNOSTIC_STRING] + "..."
-        if isinstance(value, list):
-            return [short(v) for v in value[:8]]
-        if isinstance(value, dict):
-            return {
-                k: v if k == "instruction" else short(v)
-                for k, v in value.items()
-            }
-        return value
-
-    groups: dict[str, list[dict[str, Any]]] = {}
-    out: list[dict[str, Any]] = []
-    for item in items:
-        if isinstance(item, dict) and isinstance(item.get("line"), str):
-            key = json.dumps(
-                [item.get("check"), item.get("cause"), item.get("instruction")],
-                sort_keys=True,
-                default=str,
-            )
-            groups.setdefault(key, []).append(item)
-        else:
-            out.append(item)
-    for members in groups.values():
-        if len(members) == 1:
-            out.append(members[0])
-            continue
-        first = members[0]
-        entry: dict[str, Any] = {
-            k: first[k] for k in ("check", "cause") if k in first
-        }
-        entry["lines"] = _line_runs([m["line"] for m in members])
-        entry["count"] = len(members)
-        entry["examples"] = [
-            {
-                k: v
-                for k, v in m.items()
-                if k
-                in (
-                    "line",
-                    "source_line",
-                    "expected_text",
-                    "diverges_at",
-                    "expected_around",
-                    "submitted_around",
-                    "matches_at",
-                    "citation",
-                    "closest_source_text",
-                    "closest_at",
-                    "note",
-                    "nearest_nonempty",
-                )
-            }
-            for m in members[:2]
-        ]
-        if "instruction" in first:
-            entry["instruction"] = first["instruction"]
-        out.append(entry)
-    kept = [short(item) for item in out[:limit]]
-    if len(out) > limit:
-        kept.append(
-            {
-                "omitted_diagnostics": len(out) - limit,
-                "total_diagnostics": len(out),
-                "note": "Fix these first, then resubmit; more may appear.",
-            }
-        )
-    return kept
-
-
-_ANCHOR_WINDOW = 40
-_ANCHOR_CODES = frozenset({"source_anchor_missing", "source_anchor_ambiguous"})
-
-
-def _anchor_detail(diagnostic: dict[str, Any]) -> dict[str, Any]:
-    """Where a submitted fragment stops matching (or where it matches twice)."""
-    source = diagnostic.get("source_text")
-    received = diagnostic.get("received")
-    units = diagnostic.get("units") or []
-    if not isinstance(source, str) or not isinstance(received, str) or not received:
-        return {}
-    first_line = (
-        int(units[0][1:])
-        if units and isinstance(units[0], str) and units[0][1:].isdigit()
-        else 1
-    )
-    if diagnostic.get("code") == "source_anchor_ambiguous":
-        places = []
-        position = source.find(received)
-        while position >= 0 and len(places) < 20:
-            line = source.count("\n", 0, position)
-            column = position - (source.rfind("\n", 0, position) + 1)
-            places.append(f"L{first_line + line}:{column}")
-            position = source.find(received, position + 1)
-        return {"matches_at": places}
-    low, high = 0, len(received)
-    while low < high:  # longest prefix of the submission found in the source
-        mid = (low + high + 1) // 2
-        if received[:mid] in source:
-            low = mid
-        else:
-            high = mid - 1
-    at = source.find(received[:low]) + low if low else 0
-    line = source.count("\n", 0, at)
-    column = at - (source.rfind("\n", 0, at) + 1)
-    return {
-        "diverges_at": f"submitted char {low}, source L{first_line + line}:{column}",
-        "expected_around": source[max(0, at - _ANCHOR_WINDOW) : at + _ANCHOR_WINDOW],
-        "submitted_around": received[
-            max(0, low - _ANCHOR_WINDOW) : low + _ANCHOR_WINDOW
-        ],
-    }
-
-
-def _closest_detail(diagnostic: dict[str, Any]) -> dict[str, Any]:
-    """Closest source text to a submitted quote that matches nowhere exactly."""
-    source = diagnostic.get("source_text")
-    received = diagnostic.get("received")
-    units = diagnostic.get("units") or []
-    if not isinstance(source, str) or not isinstance(received, str):
-        return {}
-    if not source.strip() or not received:
-        return {}
-    first_line = (
-        int(units[0][1:])
-        if units and isinstance(units[0], str) and units[0][1:].isdigit()
-        else 1
-    )
-    match = difflib.SequenceMatcher(None, source, received, autojunk=False
-                                    ).find_longest_match(0, len(source), 0, len(received))
-    start = max(0, min(match.a - match.b, len(source) - 1))
-    closest = source[start : start + len(received)]
-    common = 0
-    while (
-        common < min(len(closest), len(received))
-        and closest[common] == received[common]
-    ):
-        common += 1
-    at = start + common
-    line = source.count("\n", 0, start)
-    column = start - (source.rfind("\n", 0, start) + 1)
-    return {
-        "closest_source_text": closest[:300],
-        "closest_at": f"L{first_line + line}:{column}",
-        "diverges_at": f"submitted char {common}",
-        "expected_around": source[max(0, at - _ANCHOR_WINDOW) : at + _ANCHOR_WINDOW],
-        "submitted_around": received[
-            max(0, common - _ANCHOR_WINDOW) : common + _ANCHOR_WINDOW
-        ],
-    }
-
-
-def _nearest_nonempty(source_lines: list[str], index: int) -> tuple[int, str] | None:
-    for distance in range(0, len(source_lines)):
-        for candidate in (index - distance, index + distance):
-            if 0 <= candidate < len(source_lines):
-                text = strip_markers(source_lines[candidate])
-                if text.strip():
-                    return candidate + 1, text
-    return None
-
-
-def _worker_diagnostics(
-    diagnostics: list[dict[str, Any]],
-    source_lines: list[str],
-    *,
-    can_retry: bool,
-    atomic_structure: bool = False,
-    structured: bool = False,
-    decision_lines: bool = False,
-) -> list[dict[str, Any]]:
-    items: dict[str | None, dict[str, Any]] = {}
-    fixes: dict[str | None, list[str]] = {}
-    details: dict[str | None, list[str]] = {}
-    for diagnostic in diagnostics:
-        code = diagnostic.get("code")
-        fix = _DIAGNOSTIC_FIXES.get(code, "Correct the submitted markup.")
-        marker = (
-            diagnostic.get("received")
-            if isinstance(code, str) and code.startswith("marker_not_allowed_")
-            else None
-        )
-        units = diagnostic.get("units") or [None]
-        anchor = _anchor_detail(diagnostic) if code in _ANCHOR_CODES else {}
-        if code in _VISIBLE_TEXT_CODES:
-            anchor = _closest_detail(diagnostic)
-        for position, unit in enumerate(units):
-            item = items.setdefault(unit, {})
-            if anchor and position == 0:
-                item.update(anchor)
-            if code == "citation_dropped" and diagnostic.get("received"):
-                item["citation"] = diagnostic["received"]
-            line_text = None
-            if unit is not None:
-                item["line"] = unit
-                if (
-                    isinstance(unit, str)
-                    and unit.startswith("L")
-                    and unit[1:].isdigit()
-                ):
-                    index = int(unit[1:]) - 1
-                    if code in _VISIBLE_TEXT_CODES and not (
-                        0 <= index < len(source_lines)
-                    ):
-                        item["note"] = f"{unit} is outside the source."
-                        near = _nearest_nonempty(
-                            source_lines, max(0, min(index, len(source_lines) - 1))
-                        )
-                        if near:
-                            item["nearest_nonempty"] = f"L{near[0]}: {near[1][:80]}"
-                    if 0 <= index < len(source_lines):
-                        line_text = source_lines[index]
-                        if code in _VISIBLE_TEXT_CODES:
-                            # Structured responses quote visible text, never tags.
-                            visible = strip_markers(line_text)
-                            if visible.strip():
-                                item["expected_text"] = visible
-                            else:
-                                item["note"] = f"{unit} is empty."
-                                near = _nearest_nonempty(source_lines, index)
-                                if near:
-                                    item["nearest_nonempty"] = (
-                                        f"L{near[0]}: {near[1][:80]}"
-                                    )
-                        elif code not in _ANCHOR_CODES:
-                            item["source_line"] = line_text
-            field = diagnostic.get("field")
-            if isinstance(field, str):
-                blocks = item.setdefault("blocks", [])
-                if field not in blocks:
-                    blocks.append(field)
-            line_details = details.setdefault(unit, [])
-            if isinstance(marker, str) and marker:
-                markers = item.setdefault("offending_markers", [])
-                if marker not in markers:
-                    markers.append(marker)
-                where = f" at {unit}" if unit is not None else ""
-                if line_text is not None and marker in line_text:
-                    detail = (
-                        f"`{marker}`{where} is already in the source; "
-                        "do not repeat it."
-                    )
-                else:
-                    detail = f"`{marker}`{where} is not allowed in this stage."
-                if detail not in line_details:
-                    line_details.append(detail)
-            line_fixes = fixes.setdefault(unit, [])
-            if isinstance(code, str):
-                checks = item.setdefault("check", [])
-                if code not in checks:
-                    checks.append(code)
-            message = diagnostic.get("message")
-            if isinstance(message, str) and message:
-                causes = item.setdefault("cause", [])
-                if message not in causes:
-                    causes.append(message)
-            if fix not in line_fixes:
-                line_fixes.append(fix)
-            if can_retry and code in CONFIRMABLE_CODES:
-                hint = (
-                    "Use confirm=true only if "
-                    + _CONFIRM_WHEN.get(
-                        code, "your submission is correct for this paper"
-                    )
-                    + ": resubmit it unchanged with "
-                    "confirm=true and the same claim_token. Otherwise change the markup as described."
-                )
-                if hint not in line_fixes:
-                    line_fixes.append(hint)
-
-    result = []
-    for unit, item in items.items():
-        if can_retry and atomic_structure:
-            suffix = (
-                "Submit the complete corrected structure markup on every retry; "
-                "no structure fragments are retained. Preserve exact contiguous "
-                "source text and include complete title and bibliography markers."
-            )
-        elif can_retry and decision_lines:
-            suffix = (
-                "Submit the complete set of decision lines again, one per "
-                "assigned handle; a rejected attempt accepts nothing new."
-            )
-        elif can_retry and structured:
-            suffix = (
-                'Send only {"patch":...} with the corrected blocks (summaries: '
-                '[{"section_id":..., fields to replace}], paper: {fields}); the '
-                "server merges it into your last submission and revalidates the "
-                "whole. A full corrected JSON object is also accepted."
-            )
-        elif can_retry:
-            suffix = "Correct only unresolved fragments; accepted fragments are retained."
-        else:
-            suffix = "The server preserved the safest valid result; do not retry."
-        item["instruction"] = " ".join([*details[unit], *fixes[unit], suffix])
-        result.append(item)
-    return result
-
-
-def _compact(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
-def _merge_ranges(scope: list[dict[str, int]]) -> list[dict[str, int]]:
-    """Sort allowed ranges and merge overlapping or touching ones."""
-    merged: list[dict[str, int]] = []
-    for item in sorted(scope, key=lambda r: (r["start"], r["end"])):
-        if merged and item["start"] <= merged[-1]["end"] + 1:
-            merged[-1]["end"] = max(merged[-1]["end"], item["end"])
-        else:
-            merged.append({"start": item["start"], "end": item["end"]})
-    return merged
-
-
-def _line_runs(units: list[str] | list[int]) -> str:
-    """["L3","L4","L5","L9"] -> "3-5,9"."""
-    numbers = sorted({int(str(u).lstrip("L")) for u in units})
-    runs: list[str] = []
-    index = 0
-    while index < len(numbers):
-        end = index
-        while end + 1 < len(numbers) and numbers[end + 1] == numbers[end] + 1:
-            end += 1
-        runs.append(
-            str(numbers[index])
-            if end == index
-            else f"{numbers[index]}-{numbers[end]}"
-        )
-        index = end + 1
-    return ",".join(runs)
-
-
-def _short_ids(ids: list[str]) -> tuple[str, dict[str, str]]:
-    """Common prefix (cut after an underscore) and full id -> short id."""
-    if not ids:
-        return "", {}
-    prefix = os.path.commonprefix(ids)
-    prefix = prefix[: prefix.rfind("_") + 1]
-    shorts = {full: full[len(prefix):] for full in ids}
-    if len(set(shorts.values())) != len(ids) or "" in shorts.values():
-        return "", {full: full for full in ids}
-    return prefix, shorts
-
-
-def _assignment_ids(assignment: dict[str, Any]) -> dict[str, Any]:
-    """Task-local short ids for the whole assignment (stable across pages)."""
-    if assignment.get("kind") != "citation_contexts":
-        return {}
-    occ_prefix, occ = _short_ids([o["occurrence_id"] for o in assignment["occurrences"]])
-    ref_prefix, ref = _short_ids([r["reference_id"] for r in assignment.get("references", [])])
-    return {"occ_prefix": occ_prefix, "occ": occ, "ref_prefix": ref_prefix, "ref": ref}
-
-
-def _view_assignment(
-    assignment: dict[str, Any], version: int, ids: dict[str, Any]
-) -> dict[str, Any]:
-    """Wire form of an assignment (v1: unchanged internal shape)."""
-    if version < 2:
-        return assignment
-    if assignment["kind"] != "citation_contexts":
-        rows = []
-        for section in assignment["sections"]:
-            rows.append(
-                [
-                    section["section_id"],
-                    section.get("heading") or "",
-                    section.get("role") or "",
-                    _line_runs(section.get("source_units") or []),
-                ]
-            )
-        return {
-            "kind": assignment["kind"],
-            "secs": {"cols": ["section_id", "heading", "role", "lines"], "rows": rows},
-        }
-    references = {r["reference_id"]: r for r in assignment.get("references", [])}
-    handle_of = {rid: r.get("handle") for rid, r in references.items()}
-    ctx_rows: list[list[str]] = []
-    ctx_index: dict[tuple[str, str], int] = {}
-
-    def ctx(block: Any) -> int | None:
-        if not isinstance(block, dict) or not block.get("text"):
-            return None
-        key = (_line_runs(block.get("source_units") or []), block["text"])
-        if key not in ctx_index:
-            ctx_index[key] = len(ctx_rows)
-            ctx_rows.append(list(key))
-        return ctx_index[key]
-
-    rows = []
-    unresolved_any = reason_any = False
-    for occurrence in assignment["occurrences"]:
-        context = occurrence.get("context") or {}
-        resolved = occurrence.get("reference_ids") or []
-        resolved_handles = {handle_of.get(r) for r in resolved}
-        unresolved = [
-            h for h in occurrence.get("handles") or [] if h not in resolved_handles
-        ]
-        status = occurrence.get("status") or "resolved"
-        reason = status.removeprefix("unresolved").lstrip("_")
-        unresolved_any = unresolved_any or bool(unresolved)
-        reason_any = reason_any or bool(reason)
-        rows.append(
-            [
-                ids["occ"].get(occurrence["occurrence_id"], occurrence["occurrence_id"]),
-                _line_runs(occurrence.get("source_units") or []),
-                occurrence.get("visible_text") or "",
-                ",".join(ids["ref"].get(r, r) for r in resolved),
-                " ".join(unresolved),
-                reason,
-                ctx(context.get("current")),
-                ctx(context.get("before")),
-                ctx(context.get("after")),
-            ]
-        )
-    columns = ["id", "line", "cited", "refs", "unres", "why", "cur", "bef", "aft"]
-    keep = [
-        i
-        for i, name in enumerate(columns)
-        if not (name == "unres" and not unresolved_any)
-        and not (name == "why" and not reason_any)
-    ]
-    view: dict[str, Any] = {
-        "kind": "citation_contexts",
-        "occ_prefix": ids["occ_prefix"],
-        "occ": {
-            "cols": [columns[i] for i in keep],
-            "rows": [[row[i] for i in keep] for row in rows],
-        },
-        "ctx": {"cols": ["lines", "text"], "rows": ctx_rows},
-    }
-    if references:
-        view["ref_prefix"] = ids["ref_prefix"]
-        view["refs"] = {
-            "cols": ["n", "handle", "printed"],
-            "rows": [
-                [
-                    ids["ref"].get(rid, rid),
-                    r.get("handle") or "",
-                    (r.get("printed_text") or "")[:200],
-                ]
-                for rid, r in references.items()
-            ],
-        }
-    return view
-
-
-def _expand_occurrence_ids(content: str, occurrences: list[dict[str, Any]]) -> str:
-    """Map short / prefixed ids in a submitted contexts object to full ids."""
-    try:
-        payload = json.loads(content)
-    except (TypeError, ValueError):
-        return content
-    if not isinstance(payload, dict) or not isinstance(payload.get("contexts"), list):
-        return content
-    fulls = [o["occurrence_id"] for o in occurrences]
-    prefix, shorts = _short_ids(fulls)
-    by_short = {short: full for full, short in shorts.items()}
-    changed = False
-    for item in payload["contexts"]:
-        if not isinstance(item, dict):
-            continue
-        value = item.get("occurrence_id")
-        if isinstance(value, int) and not isinstance(value, bool):
-            value = str(value)
-        if not isinstance(value, str) or value in shorts:
-            continue
-        key = value.strip()
-        for candidate in (key, key.removeprefix("occ_"), key.removeprefix(prefix)):
-            if candidate in by_short:
-                item["occurrence_id"] = by_short[candidate]
-                changed = True
-                break
-    return _compact(payload) if changed else content
+def _random_id(length: int) -> str:
+    return "".join(secrets.choice(_ID_ALPHABET) for _ in range(length))
 
 
 def _capped(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -850,6 +278,25 @@ _PDF_PAGE_COUNT_SNIPPET = (
 _PDF_CONVERT_SCRIPT = Path(__file__).with_name("pdfconvert.py")
 
 
+def _read_stable(path: Path) -> tuple[bytes, int]:
+    """Bytes and mtime_ns of an inbox file; raises when it changed while being read."""
+    before = path.stat()
+    content = path.read_bytes()
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValidationError(f"source changed while importing: {path.name}")
+    return content, after.st_mtime_ns
+
+
+def _require_fixture(waiver: bool, digest: str, name: str) -> None:
+    """A waived run may import nothing but the synthetic fixture."""
+    if waiver and digest != SYNTHETIC_FIXTURE_SHA256:
+        raise ValidationError(
+            "isolation_waiver run refuses to import a file that is not "
+            f"the synthetic fixture: {name}"
+        )
+
+
 @dataclass(frozen=True)
 class ExtractedPdf:
     text: str
@@ -891,7 +338,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 if queued:
                     self._ensure_converter()
             except Exception:
-                logging.getLogger(__name__).exception("import queue recovery failed")
+                _LOG.exception("import queue recovery failed")
 
     def _database(self):
         return locked_connection(self.settings.database)
@@ -908,17 +355,11 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @staticmethod
     def _identifier(prefix: str) -> str:
-        alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-        return prefix + "_" + "".join(secrets.choice(alphabet) for _ in range(12))
+        return prefix + "_" + _random_id(12)
 
     def _task_id(self, database: Any) -> str:
         while True:
-            task_id = "t_" + "".join(
-                secrets.choice(
-                    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                )
-                for _ in range(6)
-            )
+            task_id = "t_" + _random_id(6)
             if (
                 database.execute(
                     "SELECT 1 FROM tasks WHERE task_id = ?", [task_id]
@@ -926,7 +367,6 @@ class IngestService(ServerModeMixin, RerunMixin):
                 is None
             ):
                 return task_id
-
 
     def _trace_targets(self, arguments: dict[str, Any]) -> list[tuple[str | None, Any]]:
         with self._database() as database:
@@ -1004,9 +444,6 @@ class IngestService(ServerModeMixin, RerunMixin):
         (U+00A0, U+202F, U+2007) become plain spaces for every source, because
         models cannot type them.
         """
-        import html
-        import re
-
         # addressed_view numbers lines by "\n" alone, so a line break decoded
         # from an entity (e.g. "&#10;") must become a space, not a new line.
         line_breaks = "\n\r\x0b\x0c\x1c\x1d\x1e\x85  "
@@ -1232,11 +669,64 @@ class IngestService(ServerModeMixin, RerunMixin):
             if kind == "bibliography"
             else kind
         )
-        return (
-            files("paperclaw_mcp")
-            .joinpath("prompts", f"{name}.md")
-            .read_text(encoding="utf-8")
+        return _prompt_file(name)
+
+    def _insert_task(
+        self,
+        database: Any,
+        run_id: str,
+        revision_id: str,
+        stage: str,
+        *,
+        task_id: str | None = None,
+        dependency_task_id: str | None = None,
+        ranges: list[dict[str, int]] | None = None,
+        state: str = "pending",
+        phase: str = "main",
+        prompt_phase: str | None = None,
+        **columns: Any,
+    ) -> str:
+        """Insert a task row and link it to the run; returns the task id.
+
+        The artifacts follow from the stage kind (_STAGE_ARTIFACTS), the prompt
+        hash from the stage prompt (`prompt_phase` when it differs from `phase`).
+        `ranges` is the scope (a task without one has no scope columns); an
+        accepted `state` also sets accepted_at. `columns` are further task columns.
+        """
+        kind = self._stage_kind(stage)
+        input_artifact, output_artifact = _STAGE_ARTIFACTS[kind]
+        row: dict[str, Any] = {
+            "task_id": task_id or self._task_id(database),
+            "revision_id": revision_id,
+            "stage": stage,
+            "state": state,
+            "dependency_task_id": dependency_task_id,
+            "max_attempts": _MAX_ATTEMPTS,
+            "phase": phase,
+            "input_artifact": input_artifact,
+            "output_artifact": output_artifact,
+            "prompt_sha256": sha256(self._prompt(stage, prompt_phase or phase).encode()),
+        }
+        if ranges is not None:
+            row["scope_ranges"] = json.dumps(ranges)
+            if ranges:
+                row["scope_start"] = min(item["start"] for item in ranges)
+                row["scope_end"] = max(item["end"] for item in ranges)
+        row.update(columns)
+        names = list(row)
+        marks = ["CAST(? AS JSON)" if n in ("scope_ranges", "issues") else "?" for n in names]
+        if state.startswith("accepted"):
+            names.append("accepted_at")
+            marks.append("current_timestamp")
+        database.execute(
+            f"INSERT INTO tasks({', '.join(names)}) VALUES ({', '.join(marks)})",
+            list(row.values()),
         )
+        database.execute(
+            "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
+            [run_id, row["task_id"]],
+        )
+        return row["task_id"]
 
     def _create_bibliography_task(
         self,
@@ -1250,8 +740,8 @@ class IngestService(ServerModeMixin, RerunMixin):
         )
         ranges = [
             {
-                "start": int(region["content_start"][1:]),
-                "end": int(region["content_end"][1:]),
+                "start": self._unit_line(region["content_start"]),
+                "end": self._unit_line(region["content_end"]),
             }
             for region in records["bibliographies"]
         ]
@@ -1261,31 +751,16 @@ class IngestService(ServerModeMixin, RerunMixin):
                 database, run_id, revision_id, structure_task_id, task_id
             )
             return task_id
-        database.execute(
-            """INSERT INTO tasks(
-                   task_id, revision_id, stage, state, dependency_task_id,
-                   max_attempts, phase, scope_start, scope_end, scope_ranges,
-                   input_artifact, output_artifact, prompt_sha256
-               ) VALUES (
-                   ?, ?, 'bibliography', 'pending', ?, ?, 'index', ?, ?, CAST(? AS JSON),
-                   'normalized.structure.txt', 'normalized.bibliography.txt', ?
-               )""",
-            [
-                task_id,
-                revision_id,
-                structure_task_id,
-                _MAX_ATTEMPTS,
-                min(item["start"] for item in ranges),
-                max(item["end"] for item in ranges),
-                json.dumps(ranges),
-                sha256(self._prompt("bibliography", "index").encode()),
-            ],
+        return self._insert_task(
+            database,
+            run_id,
+            revision_id,
+            "bibliography",
+            task_id=task_id,
+            dependency_task_id=structure_task_id,
+            phase="index",
+            ranges=ranges,
         )
-        database.execute(
-            "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-            [run_id, task_id],
-        )
-        return task_id
 
     def _create_front_matter_task(
         self,
@@ -1302,32 +777,14 @@ class IngestService(ServerModeMixin, RerunMixin):
         spans = front_matter_scope(structure_text, structure_records)
         if not spans:
             return None
-        task_id = self._task_id(database)
-        database.execute(
-            """INSERT INTO tasks(
-                   task_id, revision_id, stage, state, dependency_task_id,
-                   max_attempts, phase, scope_start, scope_end, scope_ranges,
-                   input_artifact, output_artifact, prompt_sha256
-               ) VALUES (
-                   ?, ?, 'front_matter', 'pending', ?, ?, 'main', ?, ?, CAST(? AS JSON),
-                   'normalized.txt', 'normalized.front_matter.txt', ?
-               )""",
-            [
-                task_id,
-                revision_id,
-                structure_task_id,
-                _MAX_ATTEMPTS,
-                min(start for start, _ in spans),
-                max(end for _, end in spans),
-                json.dumps([{"start": start, "end": end} for start, end in spans]),
-                sha256(self._prompt("front_matter").encode()),
-            ],
+        return self._insert_task(
+            database,
+            run_id,
+            revision_id,
+            "front_matter",
+            dependency_task_id=structure_task_id,
+            ranges=[{"start": start, "end": end} for start, end in spans],
         )
-        database.execute(
-            "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-            [run_id, task_id],
-        )
-        return task_id
 
     def _skip_bibliography(
         self,
@@ -1347,30 +804,19 @@ class IngestService(ServerModeMixin, RerunMixin):
                 "resolution": "stage_skipped",
             }
         ]
-        database.execute(
-            """INSERT INTO tasks(
-                   task_id, revision_id, stage, state, dependency_task_id,
-                   max_attempts, phase, scope_ranges, input_artifact,
-                   output_artifact, prompt_sha256, warning_count, issues,
-                   accepted_at
-               ) VALUES (
-                   ?, ?, 'bibliography', 'accepted_with_warnings', ?, ?,
-                   'enrich', CAST('[]' AS JSON), 'normalized.structure.txt',
-                   'normalized.bibliography.txt', ?, 1, CAST(? AS JSON),
-                   current_timestamp
-               )""",
-            [
-                task_id,
-                revision_id,
-                structure_task_id,
-                _MAX_ATTEMPTS,
-                sha256(self._prompt("bibliography", "index").encode()),
-                json.dumps(issues),
-            ],
-        )
-        database.execute(
-            "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-            [run_id, task_id],
+        self._insert_task(
+            database,
+            run_id,
+            revision_id,
+            "bibliography",
+            task_id=task_id,
+            dependency_task_id=structure_task_id,
+            ranges=[],
+            state="accepted_with_warnings",
+            phase="enrich",
+            prompt_phase="index",
+            warning_count=1,
+            issues=json.dumps(issues),
         )
         self.store.write_once_text(
             revision_id,
@@ -1414,22 +860,15 @@ class IngestService(ServerModeMixin, RerunMixin):
         structure = json.loads(
             self.store.read_text(revision_id, "structure.records.json")
         )
-        line_count = len(
-            addressed_units(
-                self.store.read_text(revision_id, "normalized.bibliography.txt")
-            )
-        )
-        excluded: set[int] = set()
-        for region in structure["bibliographies"]:
-            first = int(
-                (region.get("start_unit") or region["heading_unit"])[1:]
-            )
-            last = int(region["content_end"][1:])
-            excluded.update(range(first, last + 1))
-
         units = addressed_units(
             self.store.read_text(revision_id, "normalized.bibliography.txt")
         )
+        excluded: set[int] = set()
+        for region in structure["bibliographies"]:
+            first = self._unit_line(region.get("start_unit") or region["heading_unit"])
+            last = self._unit_line(region["content_end"])
+            excluded.update(range(first, last + 1))
+
         table = json.loads(self.store.read_text(revision_id, "bibliography.records.json"))
         fixed = len(self._prompt("citations")) + sum(
             len(ref["printed_text"]) + 12 for ref in table["references"]
@@ -1444,42 +883,21 @@ class IngestService(ServerModeMixin, RerunMixin):
         }
         ranges = self._plan_shards(
             [len(unit) + 6 for unit in units],
-            [line not in excluded for line in range(1, line_count + 1)],
+            [line not in excluded for line in range(1, len(units) + 1)],
             budget,
             starts,
         )
-
-        task_ids: list[str] = []
-        for ordinal, (first, last) in enumerate(ranges, 1):
-            task_id = self._task_id(database)
-            stage = f"citations:{ordinal:04d}"
-            database.execute(
-                """INSERT INTO tasks(
-                       task_id, revision_id, stage, state, dependency_task_id,
-                       max_attempts, phase, scope_start, scope_end, scope_ranges,
-                       input_artifact, output_artifact, prompt_sha256
-                   ) VALUES (
-                       ?, ?, ?, 'pending', ?, ?, 'main', ?, ?, CAST(? AS JSON),
-                       'normalized.bibliography.txt', 'normalized.citations.txt', ?
-                   )""",
-                [
-                    task_id,
-                    revision_id,
-                    stage,
-                    bibliography_task_id,
-                    _MAX_ATTEMPTS,
-                    first,
-                    last,
-                    json.dumps([{"start": first, "end": last}]),
-                    sha256(self._prompt("citations").encode()),
-                ],
+        return [
+            self._insert_task(
+                database,
+                run_id,
+                revision_id,
+                f"citations:{ordinal:04d}",
+                dependency_task_id=bibliography_task_id,
+                ranges=[{"start": first, "end": last}],
             )
-            database.execute(
-                "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-                [run_id, task_id],
-            )
-            task_ids.append(task_id)
-        return task_ids
+            for ordinal, (first, last) in enumerate(ranges, 1)
+        ]
 
     def _shard_budget_chars(self, kind: str, fixed_chars: int) -> int:
         """Source chars one worker may be given: context tokens minus fixed
@@ -1550,41 +968,16 @@ class IngestService(ServerModeMixin, RerunMixin):
         stage: str,
         dependency_task_id: str,
         ranges: list[dict[str, int]],
-        output_artifact: str,
     ) -> str:
-        task_id = self._task_id(database)
-        kind = self._stage_kind(stage)
-        database.execute(
-            """INSERT INTO tasks(
-                   task_id, revision_id, stage, state, dependency_task_id,
-                   max_attempts, phase, scope_start, scope_end, scope_ranges,
-                   input_artifact, output_artifact, prompt_sha256
-               ) VALUES (
-                   ?, ?, ?, 'pending', ?, ?, 'main', ?, ?, CAST(? AS JSON),
-                   'normalized.citations.txt', ?, ?
-               )""",
-            [
-                task_id,
-                revision_id,
-                stage,
-                dependency_task_id,
-                _MAX_ATTEMPTS,
-                min(item["start"] for item in ranges),
-                max(item["end"] for item in ranges),
-                json.dumps(ranges),
-                output_artifact,
-                sha256(self._prompt(kind).encode()),
-            ],
+        return self._insert_task(
+            database,
+            run_id,
+            revision_id,
+            stage,
+            dependency_task_id=dependency_task_id,
+            ranges=ranges,
+            format_version=self.task_format,
         )
-        database.execute(
-            "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-            [run_id, task_id],
-        )
-        database.execute(
-            "UPDATE tasks SET format_version = ? WHERE task_id = ?",
-            [self.task_format, task_id],
-        )
-        return task_id
 
     def _create_enrichment_tasks(
         self,
@@ -1623,7 +1016,6 @@ class IngestService(ServerModeMixin, RerunMixin):
                     stage=f"citation_contexts:{context_ordinal:04d}",
                     dependency_task_id=citation_task_id,
                     ranges=ranges,
-                    output_artifact="citation_contexts.json",
                 )
             )
 
@@ -1643,7 +1035,6 @@ class IngestService(ServerModeMixin, RerunMixin):
                 stage="summaries:paper",
                 dependency_task_id=dependency_task_id,
                 ranges=all_ranges,
-                output_artifact="summaries.json",
             )
         )
 
@@ -1694,7 +1085,6 @@ class IngestService(ServerModeMixin, RerunMixin):
                     stage=f"summaries:sections:{ordinal:04d}",
                     dependency_task_id=dependency_task_id,
                     ranges=ranges,
-                    output_artifact="summaries.json",
                 )
             )
         return created
@@ -1788,24 +1178,13 @@ class IngestService(ServerModeMixin, RerunMixin):
                 or not source.is_file()
             ):
                 continue
-            before = source.stat()
-            content = source.read_bytes()
-            after = source.stat()
-            if (before.st_size, before.st_mtime_ns) != (
-                after.st_size,
-                after.st_mtime_ns,
-            ):
-                raise ValidationError(f"source changed while importing: {source.name}")
+            content, mtime_ns = _read_stable(source)
             digest = sha256(content)
-            if waiver and digest != SYNTHETIC_FIXTURE_SHA256:
-                raise ValidationError(
-                    "isolation_waiver run refuses to import a file that is not "
-                    f"the synthetic fixture: {source.name}"
-                )
+            _require_fixture(waiver, digest, source.name)
             if digest in seen:
                 continue
             seen.add(digest)
-            entries.append((source.name, digest, len(content), after.st_mtime_ns))
+            entries.append((source.name, digest, len(content), mtime_ns))
         with self._database() as database:
             # A resume retries earlier failures by re-reading the inbox.
             database.execute(
@@ -1879,20 +1258,10 @@ class IngestService(ServerModeMixin, RerunMixin):
             path = self.settings.inbox / name
             if path.is_symlink() or not path.is_file():
                 raise ValidationError(f"source disappeared while importing: {name}")
-            before = path.stat()
-            content = path.read_bytes()
-            after = path.stat()
-            if (
-                (before.st_size, before.st_mtime_ns)
-                != (after.st_size, after.st_mtime_ns)
-                or sha256(content) != digest
-            ):
+            content, _ = _read_stable(path)
+            if sha256(content) != digest:
                 raise ValidationError(f"source changed while importing: {name}")
-            if waiver and digest != SYNTHETIC_FIXTURE_SHA256:
-                raise ValidationError(
-                    "isolation_waiver run refuses to import a file that is not "
-                    f"the synthetic fixture: {name}"
-                )
+            _require_fixture(waiver, digest, name)
             suffix = path.suffix.lower()
             if suffix == ".pdf":
                 extracted = self._extract_pdf(content)
@@ -1901,6 +1270,11 @@ class IngestService(ServerModeMixin, RerunMixin):
             else:
                 extracted = self._extract_text(content)
             sidecar = self._read_sidecar(path, digest)
+            normalized = addressed_view(
+                self._normalize(
+                    extracted.text, unescape_entities=extracted.extractor == "Docling"
+                )
+            )
             with self._database() as database:
                 if (
                     database.execute(
@@ -1915,7 +1289,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                     self._finish_scan(database, run_id)
                     return None
                 self._write_import(
-                    database, import_id, run_id, name, suffix, digest, content, extracted, sidecar
+                    database, import_id, run_id, name, suffix, digest, content, extracted, normalized, sidecar
                 )
                 self._finish_scan(database, run_id)
             return None
@@ -1928,7 +1302,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                     )
                     self._finish_scan(database, run_id)
             except Exception:
-                logging.getLogger(__name__).exception("could not record import failure")
+                _LOG.exception("could not record import failure")
             return exc
         finally:
             self._import_changed.set()
@@ -1943,17 +1317,13 @@ class IngestService(ServerModeMixin, RerunMixin):
         digest: str,
         content: bytes,
         extracted: ExtractedPdf,
+        normalized: str,
         sidecar: str | None = None,
     ) -> None:
         source_id, ingest_id, revision_id = (
             self._identifier("src"),
             self._identifier("ing"),
             self._identifier("rev"),
-        )
-        normalized = addressed_view(
-            self._normalize(
-                extracted.text, unescape_entities=extracted.extractor == "Docling"
-            )
         )
         self.store.write_once_bytes(revision_id, f"source{suffix}", content)
         self.store.write_once_text(revision_id, "raw.txt", extracted.text)
@@ -1977,27 +1347,12 @@ class IngestService(ServerModeMixin, RerunMixin):
                 "processing",
             ],
         )
-        structure_task = self._task_id(database)
-        database.execute(
-            """INSERT INTO tasks(
-                   task_id, revision_id, stage, state, max_attempts,
-                   phase, input_artifact, output_artifact,
-                   input_sha256, prompt_sha256
-               ) VALUES (
-                   ?, ?, 'structure', 'pending', ?, 'main',
-                   'normalized.txt', 'normalized.structure.txt', ?, ?
-               )""",
-            [
-                structure_task,
-                revision_id,
-                _MAX_ATTEMPTS,
-                sha256(normalized.encode()),
-                sha256(self._prompt("structure").encode()),
-            ],
-        )
-        database.execute(
-            "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-            [run_id, structure_task],
+        self._insert_task(
+            database,
+            run_id,
+            revision_id,
+            "structure",
+            input_sha256=sha256(normalized.encode()),
         )
         database.execute(
             "UPDATE run_imports SET state = 'imported', revision_id = ?, updated_at = current_timestamp WHERE import_id = ?",
@@ -2035,7 +1390,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                     row = self._claim_import(None)
                     failed = False
                 except Exception:
-                    logging.getLogger(__name__).exception("import claim failed")
+                    _LOG.exception("import claim failed")
                     row, failed = None, True
                 if row is None and (not failed or failures >= _CONVERTER_RETRY_LIMIT):
                     self._converter_thread = None

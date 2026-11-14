@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .task_rules import _READY_PREDICATE, ValidationError, _worker_agent_for
+
 DEFAULT_POLICY: dict[str, Any] = {
     "max_workers": 50,  # integer >= 1, no upper cap; set_policy changes it live (next tick)
     "hold_after_content": 2,  # content failures of one task before its revision holds
@@ -100,8 +102,6 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def _bad(message: str) -> Exception:
-    from .service import ValidationError
-
     return ValidationError(message)
 
 
@@ -369,8 +369,6 @@ class AutopilotMixin:
         """ready_tasks hook. rows: (run_id, task_id, revision_id, stage, phase, waiver, attempts, max).
         Drops tasks of held revisions and of paused runs, applies the per-run worker cap, and
         returns the ladder's profile per task (content failure so far -> strong)."""
-        from .service import _worker_agent_for
-
         overrides: dict[str, str] = {}
         kept: list[tuple] = []
         info: dict[str, Any] = {}
@@ -402,8 +400,6 @@ class AutopilotMixin:
 
     def ap_ready_count(self, run_id: str) -> int:
         """Launchable ready tasks of an autopilot run (none while paused; held revisions excluded)."""
-        from .service import _READY_PREDICATE
-
         with self._database() as database:  # type: ignore[attr-defined]
             esc = self._ap_rows(database, run_id)
             if self._ap_pause_row(esc) is not None:
