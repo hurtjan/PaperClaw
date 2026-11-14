@@ -5906,6 +5906,26 @@ class IngestService(ServerModeMixin, RerunMixin):
                 ],
             )
 
+        self._create_matching_tasks(
+            database, run_id, revision_id, bibliography_task_id, review
+        )
+        database.execute(
+            "UPDATE revisions SET status = 'enriching' WHERE revision_id = ? AND status = 'matching_pending'",
+            [revision_id],
+        )
+        if not review:
+            self._aggregate_matching(database, revision_id)
+        return "planned"
+
+    def _create_matching_tasks(
+        self,
+        database: Any,
+        run_id: str,
+        revision_id: str,
+        bibliography_task_id: str,
+        review: list[tuple[str, str, str, dict[str, Any]]],
+    ) -> None:
+        """Shard the review-band items into ``matching:NNNN`` tasks."""
         first_stage = 0
         for ordinal in range(0, len(review), matching.MAX_SHARD_REFERENCES):
             first_stage += 1
@@ -5955,13 +5975,6 @@ class IngestService(ServerModeMixin, RerunMixin):
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     [revision_id, stage, direction, item_id, handle, position],
                 )
-        database.execute(
-            "UPDATE revisions SET status = 'enriching' WHERE revision_id = ? AND status = 'matching_pending'",
-            [revision_id],
-        )
-        if not review:
-            self._aggregate_matching(database, revision_id)
-        return "planned"
 
     def _plan_pending_matching(
         self, database: Any, run_id: str, *, only_run: bool, force: bool = True
@@ -6026,8 +6039,8 @@ class IngestService(ServerModeMixin, RerunMixin):
                 {
                     "target_id": row[0],
                     "score": row[1],
-                    "signals": json.loads(row[2]) if isinstance(row[2], str) else row[2],
-                    "target": json.loads(row[3]) if isinstance(row[3], str) else row[3],
+                    "signals": IngestService._json_column(row[2]),
+                    "target": IngestService._json_column(row[3]),
                     "rank": row[4],
                 }
                 for row in database.execute(
@@ -6042,29 +6055,28 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     def _validate_matching(
         self,
-        database: Any,
         revision_id: str,
-        stage: str,
         content: str,
-        *,
-        require_coverage: bool = True,
+        shard: tuple[list[tuple[str, str, str]], dict[str, list[dict[str, Any]]]],
     ) -> tuple[str, dict[str, Any], dict[str, int]]:
-        assigned, offers = self._shard_items(database, revision_id, stage)
+        assigned, offers = shard
         return matching.accept_match_decisions(
             [{"handle": handle, "reference_id": item_id} for _, item_id, handle in assigned],
             content,
             revision_id,
             assigned=[handle for _, _, handle in assigned],
             offers=offers,
-            require_coverage=require_coverage,
         )
 
     def _degrade_matching(
-        self, database: Any, revision_id: str, stage: str, content: str
+        self,
+        revision_id: str,
+        content: str,
+        shard: tuple[list[tuple[str, str, str]], dict[str, list[dict[str, Any]]]],
     ) -> tuple[str, dict[str, Any], dict[str, int]]:
         """Out of attempts: keep every valid worker line; the server decides the
         rest from the stored top score (>= 6.0 match, else no link)."""
-        assigned, offers = self._shard_items(database, revision_id, stage)
+        assigned, offers = shard
         decisions, _ = matching.validate_decisions(
             matching.split_decision_lines(content),
             assigned=[handle for _, _, handle in assigned],
@@ -6114,11 +6126,9 @@ class IngestService(ServerModeMixin, RerunMixin):
             )
         matched = sum(item["decision"] == "match" for item in records)
         result = {
-            "document": {
-                "revision_id": revision_id,
-                "stage": "matching",
-                "status": "complete_with_degraded",
-            },
+            "document": self._document(
+                revision_id, "matching", "complete_with_degraded"
+            ),
             "decisions": records,
         }
         metrics = {
@@ -6263,7 +6273,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 "origin": origin,
                 "confidence": confidence,
                 "score": score,
-                "signals": json.loads(signals) if isinstance(signals, str) else signals,
+                "signals": self._json_column(signals),
             }
             for direction, item_id, decision, target_id, origin, confidence, score, signals in rows
         ]
@@ -6283,19 +6293,17 @@ class IngestService(ServerModeMixin, RerunMixin):
             "self_match": self_item["target_id"] if self_item["decision"] == "match" else None,
         }
         output = {
-            "document": {
-                "revision_id": revision_id,
-                "stage": "matching",
-                "status": "complete_with_degraded" if summary["degraded"] or self_item["origin"] == "degraded" else "complete",
-            },
+            "document": self._document(
+                revision_id,
+                "matching",
+                "complete_with_degraded"
+                if summary["degraded"] or self_item["origin"] == "degraded"
+                else "complete",
+            ),
             "summary": summary,
             "decisions": decisions,
         }
-        self.store.write_once_text(
-            revision_id,
-            "matches.json",
-            json.dumps(output, indent=2, sort_keys=True) + "\n",
-        )
+        self._write_json_once(revision_id, "matches.json", output)
         self._complete_revision(database, revision_id)
         return True, {
             "match_decisions": len(decisions),
@@ -6303,7 +6311,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             "unmatched": summary["unmatched"],
         }
 
-    def _complete_revision(self, database: Any, revision_id: str) -> bool:
+    def _complete_revision(self, database: Any, revision_id: str) -> None:
         """Write the manifest and mark the revision ready, but only once the
         context, summary and match artifacts all exist."""
         names = (
@@ -6313,9 +6321,9 @@ class IngestService(ServerModeMixin, RerunMixin):
             "matches.json",
         )
         if self._is_superseded(database, revision_id):
-            return False
+            return
         if not all(self.store.revision_path(revision_id, name).is_file() for name in names):
-            return False
+            return
         front_matter = database.execute(
             "SELECT state, issues FROM tasks WHERE revision_id = ? AND stage = 'front_matter'",
             [revision_id],
@@ -6335,7 +6343,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             for state, issues in front_matter
         )
         if has_front_matter and not front_matter_artifact and not front_matter_settled:
-            return False
+            return
         citation_records, context_output, summary_output, match_output = (
             json.loads(self.store.read_text(revision_id, name)) for name in names
         )
@@ -6397,7 +6405,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 for issue in json.loads(value)
             ],
         }
-        text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        text = self._json_text(manifest)
         path = self.store.revision_path(revision_id, "manifest.json")
         if path.is_file() and "matches" not in json.loads(
             path.read_text(encoding="utf-8")
@@ -6413,7 +6421,6 @@ class IngestService(ServerModeMixin, RerunMixin):
             "UPDATE revisions SET status = ? WHERE revision_id = ?",
             [status, revision_id],
         )
-        return True
 
     @staticmethod
     def _match_review(database: Any, revision_id: str) -> dict[str, Any] | None:
@@ -6463,6 +6470,14 @@ class IngestService(ServerModeMixin, RerunMixin):
         successful = {"accepted", "accepted_with_warnings"}
         if any(row[2] not in successful for row in rows):
             return False, None
+        run_row = database.execute(
+            """SELECT rt.run_id
+               FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
+               WHERE t.revision_id = ? LIMIT 1""",
+            [revision_id],
+        ).fetchone()
+        if run_row is None:
+            raise ValidationError("revision is not attached to an ingest run")
         content = "\n".join(row[1] for row in rows if row[1])
         marked, records, metrics = self._validate_task(
             revision_id,
@@ -6476,19 +6491,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             "normalized.citations.txt",
             marked,
         )
-        self.store.write_once_text(
-            revision_id,
-            "citations.json",
-            json.dumps(records, indent=2, sort_keys=True) + "\n",
-        )
-        run_row = database.execute(
-            """SELECT rt.run_id
-               FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-               WHERE t.revision_id = ? LIMIT 1""",
-            [revision_id],
-        ).fetchone()
-        if run_row is None:
-            raise ValidationError("revision is not attached to an ingest run")
+        self._write_json_once(revision_id, "citations.json", records)
         if rows:
             dependency_task_id = rows[-1][0]
         else:
@@ -6573,15 +6576,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             item["occurrence_id"]: ordinal
             for ordinal, item in enumerate(citation_records["occurrences"])
         }
-        seen_contexts: set[str] = set()
-        contexts = [
-            item
-            for item in contexts
-            if item["occurrence_id"] in occurrence_order
-            and item["occurrence_id"] not in seen_contexts
-            and not seen_contexts.add(item["occurrence_id"])
-        ]
-        contexts.sort(key=lambda item: occurrence_order[item["occurrence_id"]])
+        contexts = self._first_in_order(contexts, "occurrence_id", occurrence_order)
 
         structure = json.loads(
             self.store.read_text(revision_id, "structure.records.json")
@@ -6592,43 +6587,31 @@ class IngestService(ServerModeMixin, RerunMixin):
             if section.get("role") not in {"references", "bibliography", "front_matter"}
             and section.get("source_units")
         }
-        seen_sections: set[str] = set()
-        sections = [
-            item
-            for item in sections
-            if item["section_id"] in section_order
-            and item["section_id"] not in seen_sections
-            and not seen_sections.add(item["section_id"])
-        ]
-        sections.sort(key=lambda item: section_order[item["section_id"]])
+        sections = self._first_in_order(sections, "section_id", section_order)
 
         uncertain_contexts = sum(
             item["confidence"] == "low" or item["uncertainty"] is not None
             for item in contexts
         )
         context_output = {
-            "document": {
-                "revision_id": revision_id,
-                "stage": "citation_contexts",
-                "status": (
-                    "complete_with_uncertainty"
-                    if uncertain_contexts
-                    else "complete"
-                ),
-            },
+            "document": self._document(
+                revision_id,
+                "citation_contexts",
+                "complete_with_uncertainty" if uncertain_contexts else "complete",
+            ),
             "contexts": contexts,
         }
         summary_output = {
-            "document": {
-                "revision_id": revision_id,
-                "stage": "summaries",
-                "status": "complete",
-            },
+            "document": self._document(
+                revision_id,
+                "summaries",
+                "incomplete"
+                if paper is None or len(sections) < len(section_order)
+                else "complete",
+            ),
             "paper": paper,
             "sections": sections,
         }
-        if paper is None or len(sections) < len(section_order):
-            summary_output["document"]["status"] = "incomplete"
 
         metrics = {
             "bibliography_entries": len(citation_records["references"]),
@@ -6644,18 +6627,21 @@ class IngestService(ServerModeMixin, RerunMixin):
             "citation_contexts": len(contexts),
             "section_summaries": len(sections),
         }
-        self.store.write_once_text(
-            revision_id,
-            "citation_contexts.json",
-            json.dumps(context_output, indent=2, sort_keys=True) + "\n",
-        )
-        self.store.write_once_text(
-            revision_id,
-            "summaries.json",
-            json.dumps(summary_output, indent=2, sort_keys=True) + "\n",
-        )
+        self._write_json_once(revision_id, "citation_contexts.json", context_output)
+        self._write_json_once(revision_id, "summaries.json", summary_output)
         self._complete_revision(database, revision_id)
         return True, metrics
+
+    @staticmethod
+    def _first_in_order(
+        items: list[dict[str, Any]], key: str, order: dict[str, int]
+    ) -> list[dict[str, Any]]:
+        """Keep the first item per known ``key`` value, sorted by ``order``."""
+        first: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if item[key] in order:
+                first.setdefault(item[key], item)
+        return sorted(first.values(), key=lambda item: order[item[key]])
 
     def _reported_concerns(self, database: Any, task_id: str) -> frozenset[str]:
         codes: set[str] = set()
@@ -6729,11 +6715,11 @@ class IngestService(ServerModeMixin, RerunMixin):
         content: str,
         working: str,
         ranges: list[dict[str, int]],
-        database: Any = None,
+        shard: Any,
     ) -> tuple[tuple[str, dict[str, Any], dict[str, int]] | None, str]:
         """Return the best acceptable result once a task is out of attempts."""
         if kind == "matching":
-            result = self._degrade_matching(database, revision_id, stage, content)
+            result = self._degrade_matching(revision_id, content, shard)
             return result, content
         if kind in {"citation_contexts", "summaries"}:
             empty = (
@@ -6898,47 +6884,24 @@ class IngestService(ServerModeMixin, RerunMixin):
                 if confirm
                 else frozenset()
             )
-            if lines_task:
-                working = content
-                try:
-                    validated = self._validate_matching(
-                        database, revision_id, stage, content
-                    )
-                    diagnostics = []
-                except ProposalValidationError as exc:
-                    validated = None
-                    diagnostics = [
-                        item.as_dict() for item in exc.diagnostics
-                    ]
-            elif structured:
-                working = content
-                try:
-                    structured_records, structured_metrics = (
-                        self._validate_structured_task(
-                            revision_id,
-                            stage,
-                            content,
-                            decoded_ranges,
-                            waived,
-                        )
-                    )
-                    validated = (content, structured_records, structured_metrics)
-                    diagnostics = []
-                except ProposalValidationError as exc:
-                    validated = None
-                    diagnostics = [
-                        item.as_dict() for item in exc.diagnostics
-                    ]
-            else:
-                working, validated, diagnostics = self._validate_fragments(
-                    revision_id,
-                    kind,
-                    phase,
-                    accepted_content or "",
-                    content,
-                    decoded_ranges,
-                    waived,
-                )
+            # Everything validation needs is loaded here; from the next call on
+            # (up to the writes) it works on plain values, not the connection.
+            shard = (
+                self._shard_items(database, revision_id, stage)
+                if lines_task
+                else None
+            )
+            working, validated, diagnostics = self._validate_submission(
+                revision_id,
+                kind,
+                stage,
+                phase,
+                accepted_content or "",
+                content,
+                decoded_ranges,
+                waived,
+                shard,
+            )
 
             if failure_reason is not None:
                 # Server-side settling of a failed task: take the degraded path.
@@ -6989,105 +6952,30 @@ class IngestService(ServerModeMixin, RerunMixin):
                         content,
                         working,
                         decoded_ranges,
-                        database,
+                        shard,
                     )
                     degraded = validated is not None
                 if validated is None:
-                    state = (
-                        "aborted"
-                        if attempt >= maximum
-                        else "retry_required"
-                    )
-                    source_lines = addressed_units(
-                        self.store.read_text(revision_id, input_artifact)
-                    )
-                    worker_diagnostics = _worker_diagnostics(
-                        diagnostics,
-                        source_lines,
-                        can_retry=state == "retry_required",
-                        atomic_structure=kind == "structure",
-                        structured=structured,
-                        decision_lines=lines_task,
-                    )
-                    confirmable = bool(diagnostics) and all(
-                        item.get("code") in CONFIRMABLE_CODES
-                        for item in diagnostics
-                    )
-                    # A retry keeps the claim (state stays running, same
-                    # token and lease); only an abort releases it.
-                    keep_claim = state == "retry_required"
-                    database.execute(
-                        """UPDATE tasks
-                           SET attempts = ?, state = ?, accepted_content = ?,
-                               last_error_key = ?, same_error_count = ?,
-                               claim_token = CASE WHEN ? THEN claim_token END,
-                               claimed_at = CASE WHEN ? THEN claimed_at END,
-                               lease_expires_at = CASE WHEN ? THEN lease_expires_at END,
-                               offered_at = ?
-                           WHERE task_id = ?""",
-                        [
-                            attempt,
-                            "running" if keep_claim else state,
-                            working,
-                            error_key,
-                            repeats,
-                            keep_claim,
-                            keep_claim,
-                            keep_claim,
-                            _ATTEMPT_COUNTED if keep_claim else None,
-                            task_id,
-                        ],
-                    )
-                    self._record_submission(
+                    return self._reject(
                         database,
-                        task_id,
-                        attempt,
-                        content,
-                        state,
-                        diagnostics,
+                        task_id=task_id,
+                        revision_id=revision_id,
+                        kind=kind,
+                        input_artifact=input_artifact,
+                        attempt=attempt,
+                        maximum=maximum,
+                        content=content,
+                        working=working,
+                        diagnostics=diagnostics,
+                        error_key=error_key,
+                        repeats=repeats,
                     )
-                    if kind == "front_matter" and state == "aborted":
-                        # Out of attempts: close the authors task without records.
-                        state = self._settle_front_matter(database, task_id)
-                    return {
-                        "outcome": state,
-                        "attempt": attempt,
-                        "remaining_attempts": maximum - attempt,
-                        "accepted_fragment_count": (
-                            0
-                            if structured or lines_task
-                            else len(split_fragments(working))
-                        ),
-                        "diagnostics": _compact_diagnostics(worker_diagnostics),
-                        "confirmable": confirmable and state == "retry_required",
-                        "next": {
-                            "action": (
-                                "resubmit_fragments"
-                                if state == "retry_required"
-                                else "report_aborted"
-                            ),
-                            "instruction": (
-                                (
-                                    'Resubmit only {"patch":...} with the corrected '
-                                    "blocks"
-                                    if structured
-                                    else "Resubmit only the listed fragments"
-                                )
-                                + " with the "
-                                "same claim_token; do not call get_task and "
-                                "do not re-read lines you already have."
-                                if state == "retry_required"
-                                else None
-                            ),
-                            "next_call": None,
-                            "claim_token_invalidated": state != "retry_required",
-                        },
-                    }
 
             assert validated is not None
             marked, records, metrics = validated
+            prior = json.loads(prior_issues) if prior_issues else []
             issues = self._issues(
-                json.loads(prior_issues) if prior_issues else [],
+                prior,
                 stage=kind,
                 phase=phase,
                 diagnostics=diagnostics if (fallback or degraded) else [],
@@ -7095,238 +6983,44 @@ class IngestService(ServerModeMixin, RerunMixin):
                 warnings=records.get("warnings") or [],
                 confirmed_by_worker=confirm and not (fallback or degraded),
             )
-            warning_count += len(issues) - (
-                len(json.loads(prior_issues)) if prior_issues else 0
-            )
-            accepted_state = (
-                "accepted_with_warnings"
-                if warning_count
-                else "accepted"
-            )
-            run_id = self._run_id_for_task(database, task_id)
-
-            if kind == "structure":
-                self.store.write_once_text(
-                    revision_id,
-                    "normalized.structure.txt",
-                    marked,
-                )
-                self.store.write_once_text(
-                    revision_id,
-                    "structure.records.json",
-                    json.dumps(records, indent=2, sort_keys=True) + "\n",
-                )
-                database.execute(
-                    """UPDATE tasks
-                       SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                           accepted_content = ?, warning_count = ?,
-                           claim_token = NULL, claimed_at = NULL,
-                           lease_expires_at = NULL
-                       WHERE task_id = ?""",
-                    [
-                        attempt,
-                        accepted_state,
-                        working,
-                        warning_count,
-                        task_id,
-                    ],
-                )
-                self._create_bibliography_task(
-                    database,
-                    run_id,
-                    revision_id,
-                    task_id,
-                )
-                # Parallel to bibliography; the revision cannot complete before
-                # its citation, summary and match workers run, so creating it
-                # here is early enough. Listed after the other ready tasks.
-                self._create_front_matter_task(
-                    database, run_id, revision_id, task_id, marked, records
-                )
-                outcome = accepted_state
-                artifact = "normalized.structure.txt"
-                next_action = "report_accepted"
-            elif kind == "bibliography" and phase == "index":
-                self.store.write_once_text(
-                    revision_id,
-                    "normalized.bibliography.indexed.txt",
-                    marked,
-                )
-                self.store.write_once_text(
-                    revision_id,
-                    "bibliography.indexed.records.json",
-                    json.dumps(records, indent=2, sort_keys=True) + "\n",
-                )
-                database.execute(
-                    """UPDATE tasks
-                       SET attempts = 0, state = 'pending', phase = 'enrich',
-                           input_artifact = 'normalized.bibliography.indexed.txt',
-                           accepted_content = '', last_error_key = NULL,
-                           same_error_count = 0, warning_count = ?,
-                           prompt_sha256 = ?, claim_token = NULL,
-                           claimed_at = NULL, lease_expires_at = NULL
-                       WHERE task_id = ?""",
-                    [
-                        warning_count,
-                        sha256(
-                            self._prompt("bibliography", "enrich").encode()
+            warning_count += len(issues) - len(prior)
+            # Prepared before the writes: nothing below parses or builds JSON
+            # for the response.
+            issues_json = json.dumps(issues)
+            warnings = (
+                _compact_diagnostics(
+                    _worker_diagnostics(
+                        diagnostics,
+                        addressed_units(
+                            self.store.read_text(revision_id, input_artifact)
                         ),
-                        task_id,
-                    ],
+                        can_retry=False,
+                    )
                 )
-                outcome = "continue"
-                artifact = "normalized.bibliography.indexed.txt"
-                next_action = "acquire_next_phase"
-            elif kind == "bibliography":
-                self.store.write_once_text(
-                    revision_id,
-                    "normalized.bibliography.txt",
-                    marked,
-                )
-                self.store.write_once_text(
-                    revision_id,
-                    "bibliography.records.json",
-                    json.dumps(records, indent=2, sort_keys=True) + "\n",
-                )
-                database.execute(
-                    """UPDATE tasks
-                       SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                           accepted_content = ?, warning_count = ?,
-                           claim_token = NULL, claimed_at = NULL,
-                           lease_expires_at = NULL
-                       WHERE task_id = ?""",
-                    [
-                        attempt,
-                        accepted_state,
-                        working,
-                        warning_count,
-                        task_id,
-                    ],
-                )
-                citation_tasks = self._create_citation_tasks(
-                    database,
-                    run_id,
-                    revision_id,
-                    task_id,
-                )
-                self._plan_matching(database, run_id, revision_id, task_id)
-                if not citation_tasks:
-                    self._aggregate_citations(database, revision_id)
-                outcome = accepted_state
-                artifact = "normalized.bibliography.txt"
-                next_action = "report_accepted"
-            elif kind == "front_matter":
-                self.store.write_once_text(
-                    revision_id, "normalized.front_matter.txt", marked
-                )
-                self.store.write_once_text(
-                    revision_id,
-                    "front_matter.records.json",
-                    json.dumps(records, indent=2, sort_keys=True) + "\n",
-                )
-                database.execute(
-                    """UPDATE tasks
-                       SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                           accepted_content = ?, warning_count = ?,
-                           claim_token = NULL, claimed_at = NULL,
-                           lease_expires_at = NULL
-                       WHERE task_id = ?""",
-                    [attempt, accepted_state, working, warning_count, task_id],
-                )
-                self._complete_revision(database, revision_id)
-                outcome = accepted_state
-                artifact = "front_matter.records.json"
-                next_action = "report_accepted"
-            elif kind == "citations":
-                database.execute(
-                    """UPDATE tasks
-                       SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                           accepted_content = ?, warning_count = ?,
-                           claim_token = NULL, claimed_at = NULL,
-                           lease_expires_at = NULL
-                       WHERE task_id = ?""",
-                    [
-                        attempt,
-                        accepted_state,
-                        working,
-                        warning_count,
-                        task_id,
-                    ],
-                )
-                aggregated, aggregate_metrics = self._aggregate_citations(
-                    database,
-                    revision_id,
-                )
-                if aggregate_metrics is not None:
-                    metrics = aggregate_metrics
-                outcome = accepted_state
-                artifact = (
-                    "normalized.citations.txt" if aggregated else None
-                )
-                next_action = "report_accepted"
-            elif lines_task:
-                self._record_match_decisions(
-                    database, revision_id, records["decisions"]
-                )
-                database.execute(
-                    """UPDATE tasks
-                       SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                           accepted_content = ?, warning_count = ?,
-                           claim_token = NULL, claimed_at = NULL,
-                           lease_expires_at = NULL
-                       WHERE task_id = ?""",
-                    [
-                        attempt,
-                        accepted_state,
-                        marked,
-                        warning_count,
-                        task_id,
-                    ],
-                )
-                aggregated, aggregate_metrics = self._aggregate_matching(
-                    database,
-                    revision_id,
-                )
-                if aggregate_metrics is not None:
-                    metrics = aggregate_metrics
-                outcome = accepted_state
-                artifact = "matches.json" if aggregated else None
-                next_action = "report_accepted"
-            else:
-                database.execute(
-                    """UPDATE tasks
-                       SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                           accepted_content = ?, warning_count = ?,
-                           claim_token = NULL, claimed_at = NULL,
-                           lease_expires_at = NULL
-                       WHERE task_id = ?""",
-                    [
-                        attempt,
-                        accepted_state,
-                        working,
-                        warning_count,
-                        task_id,
-                    ],
-                )
-                aggregated, aggregate_metrics = self._aggregate_enrichment(
-                    database,
-                    revision_id,
-                )
-                if aggregate_metrics is not None:
-                    metrics = aggregate_metrics
-                outcome = accepted_state
-                artifact = (
-                    "citation_contexts.json"
-                    if aggregated and kind == "citation_contexts"
-                    else "summaries.json"
-                    if aggregated
-                    else None
-                )
-                next_action = "report_accepted"
+                if fallback or degraded
+                else []
+            )
+            accepted = self._Accepted(
+                task_id=task_id,
+                revision_id=revision_id,
+                run_id=self._run_id_for_task(database, task_id),
+                kind=kind,
+                phase=phase,
+                attempt=attempt,
+                state="accepted_with_warnings" if warning_count else "accepted",
+                warning_count=warning_count,
+                working=working,
+                marked=marked,
+                records=records,
+                metrics=metrics,
+            )
+            outcome, artifact, metrics = self._acceptor(kind, phase)(
+                database, accepted
+            )
 
             database.execute(
                 "UPDATE tasks SET issues = CAST(? AS JSON) WHERE task_id = ?",
-                [json.dumps(issues), task_id],
+                [issues_json, task_id],
             )
             self._record_submission(
                 database,
@@ -7341,24 +7035,14 @@ class IngestService(ServerModeMixin, RerunMixin):
                 "phase": phase,
                 "artifact": artifact,
                 "metrics": metrics,
-                "accepted_fragment_count": (
-                    0
-                    if structured or lines_task
-                    else len(split_fragments(working))
-                ),
-                "warnings": _compact_diagnostics(
-                    _worker_diagnostics(
-                        diagnostics,
-                        addressed_units(
-                            self.store.read_text(revision_id, input_artifact)
-                        ),
-                        can_retry=False,
-                    )
-                )
-                if fallback or degraded
-                else [],
+                "accepted_fragment_count": self._fragment_count(kind, working),
+                "warnings": warnings,
                 "next": {
-                    "action": next_action,
+                    "action": (
+                        "acquire_next_phase"
+                        if outcome == "continue"
+                        else "report_accepted"
+                    ),
                     "next_call": (
                         {
                             "tool": "get_task",
@@ -7370,3 +7054,338 @@ class IngestService(ServerModeMixin, RerunMixin):
                     "claim_token_invalidated": True,
                 },
             }
+
+    def _validate_submission(
+        self,
+        revision_id: str,
+        kind: str,
+        stage: str,
+        phase: str,
+        accepted_content: str,
+        content: str,
+        ranges: list[dict[str, int]],
+        waived: frozenset[str],
+        shard: Any,
+    ) -> tuple[str, tuple[str, dict[str, Any], dict[str, int]] | None, list[dict[str, Any]]]:
+        """Validate one submission by task kind: ``(working, validated,
+        diagnostics)``, with ``validated`` None when it has diagnostics.
+        Needs no database connection (``shard`` is a matching task's loaded
+        assignments and offers)."""
+        if kind not in _STRUCTURED_KINDS and kind != "matching":
+            return self._validate_fragments(
+                revision_id, kind, phase, accepted_content, content, ranges, waived
+            )
+        try:
+            if kind == "matching":
+                validated = self._validate_matching(revision_id, content, shard)
+            else:
+                records, metrics = self._validate_structured_task(
+                    revision_id, stage, content, ranges, waived
+                )
+                validated = (content, records, metrics)
+        except ProposalValidationError as exc:
+            return content, None, [item.as_dict() for item in exc.diagnostics]
+        return content, validated, []
+
+    @staticmethod
+    def _fragment_count(kind: str, working: str) -> int:
+        if kind in _STRUCTURED_KINDS or kind == "matching":
+            return 0
+        return len(split_fragments(working))
+
+    def _reject(
+        self,
+        database: Any,
+        *,
+        task_id: str,
+        revision_id: str,
+        kind: str,
+        input_artifact: str,
+        attempt: int,
+        maximum: int,
+        content: str,
+        working: str,
+        diagnostics: list[dict[str, Any]],
+        error_key: str,
+        repeats: int,
+    ) -> dict[str, Any]:
+        """Record a rejected submission: retry (claim kept) or abort."""
+        structured = kind in _STRUCTURED_KINDS
+        state = "aborted" if attempt >= maximum else "retry_required"
+        source_lines = addressed_units(
+            self.store.read_text(revision_id, input_artifact)
+        )
+        worker_diagnostics = _worker_diagnostics(
+            diagnostics,
+            source_lines,
+            can_retry=state == "retry_required",
+            atomic_structure=kind == "structure",
+            structured=structured,
+            decision_lines=kind == "matching",
+        )
+        confirmable = bool(diagnostics) and all(
+            item.get("code") in CONFIRMABLE_CODES for item in diagnostics
+        )
+        compact = _compact_diagnostics(worker_diagnostics)
+        # A retry keeps the claim (state stays running, same
+        # token and lease); only an abort releases it.
+        keep_claim = state == "retry_required"
+        database.execute(
+            """UPDATE tasks
+               SET attempts = ?, state = ?, accepted_content = ?,
+                   last_error_key = ?, same_error_count = ?,
+                   claim_token = CASE WHEN ? THEN claim_token END,
+                   claimed_at = CASE WHEN ? THEN claimed_at END,
+                   lease_expires_at = CASE WHEN ? THEN lease_expires_at END,
+                   offered_at = ?
+               WHERE task_id = ?""",
+            [
+                attempt,
+                "running" if keep_claim else state,
+                working,
+                error_key,
+                repeats,
+                keep_claim,
+                keep_claim,
+                keep_claim,
+                _ATTEMPT_COUNTED if keep_claim else None,
+                task_id,
+            ],
+        )
+        self._record_submission(
+            database, task_id, attempt, content, state, diagnostics
+        )
+        if kind == "front_matter" and state == "aborted":
+            # Out of attempts: close the authors task without records.
+            state = self._settle_front_matter(database, task_id)
+        return {
+            "outcome": state,
+            "attempt": attempt,
+            "remaining_attempts": maximum - attempt,
+            "accepted_fragment_count": self._fragment_count(kind, working),
+            "diagnostics": compact,
+            "confirmable": confirmable and state == "retry_required",
+            "next": {
+                "action": (
+                    "resubmit_fragments"
+                    if state == "retry_required"
+                    else "report_aborted"
+                ),
+                "instruction": (
+                    (
+                        'Resubmit only {"patch":...} with the corrected '
+                        "blocks"
+                        if structured
+                        else "Resubmit only the listed fragments"
+                    )
+                    + " with the "
+                    "same claim_token; do not call get_task and "
+                    "do not re-read lines you already have."
+                    if state == "retry_required"
+                    else None
+                ),
+                "next_call": None,
+                "claim_token_invalidated": state != "retry_required",
+            },
+        }
+
+    @dataclass
+    class _Accepted:
+        """An accepted submission, as handed to its per-kind follow-up."""
+
+        task_id: str
+        revision_id: str
+        run_id: str
+        kind: str
+        phase: str
+        attempt: int
+        state: str
+        warning_count: int
+        working: str
+        marked: str
+        records: dict[str, Any]
+        metrics: dict[str, int]
+
+    def _acceptor(self, kind: str, phase: str) -> Callable[..., Any]:
+        """The follow-up for an accepted submission: store its artifacts, mark
+        the task accepted and trigger the next stage. Returns ``(outcome,
+        artifact, metrics)``."""
+        if kind == "bibliography" and phase == "index":
+            return self._accept_bibliography_index
+        return {
+            "structure": self._accept_structure,
+            "bibliography": self._accept_bibliography,
+            "front_matter": self._accept_front_matter,
+            "citations": self._accept_citations,
+            "matching": self._accept_matching,
+        }.get(kind, self._accept_enrichment)
+
+    @staticmethod
+    def _mark_accepted(database: Any, accepted: Any, accepted_content: str) -> None:
+        database.execute(
+            """UPDATE tasks
+               SET attempts = ?, state = ?, accepted_at = current_timestamp,
+                   accepted_content = ?, warning_count = ?,
+                   claim_token = NULL, claimed_at = NULL,
+                   lease_expires_at = NULL
+               WHERE task_id = ?""",
+            [
+                accepted.attempt,
+                accepted.state,
+                accepted_content,
+                accepted.warning_count,
+                accepted.task_id,
+            ],
+        )
+
+    def _accept_structure(
+        self, database: Any, accepted: Any
+    ) -> tuple[str, str | None, dict[str, int]]:
+        revision_id = accepted.revision_id
+        self.store.write_once_text(
+            revision_id, "normalized.structure.txt", accepted.marked
+        )
+        self._write_json_once(revision_id, "structure.records.json", accepted.records)
+        self._mark_accepted(database, accepted, accepted.working)
+        self._create_bibliography_task(
+            database, accepted.run_id, revision_id, accepted.task_id
+        )
+        # Parallel to bibliography; the revision cannot complete before
+        # its citation, summary and match workers run, so creating it
+        # here is early enough. Listed after the other ready tasks.
+        self._create_front_matter_task(
+            database,
+            accepted.run_id,
+            revision_id,
+            accepted.task_id,
+            accepted.marked,
+            accepted.records,
+        )
+        return accepted.state, "normalized.structure.txt", accepted.metrics
+
+    def _accept_bibliography_index(
+        self, database: Any, accepted: Any
+    ) -> tuple[str, str | None, dict[str, int]]:
+        self.store.write_once_text(
+            accepted.revision_id,
+            "normalized.bibliography.indexed.txt",
+            accepted.marked,
+        )
+        self._write_json_once(
+            accepted.revision_id,
+            "bibliography.indexed.records.json",
+            accepted.records,
+        )
+        database.execute(
+            """UPDATE tasks
+               SET attempts = 0, state = 'pending', phase = 'enrich',
+                   input_artifact = 'normalized.bibliography.indexed.txt',
+                   accepted_content = '', last_error_key = NULL,
+                   same_error_count = 0, warning_count = ?,
+                   prompt_sha256 = ?, claim_token = NULL,
+                   claimed_at = NULL, lease_expires_at = NULL
+               WHERE task_id = ?""",
+            [
+                accepted.warning_count,
+                sha256(self._prompt("bibliography", "enrich").encode()),
+                accepted.task_id,
+            ],
+        )
+        return "continue", "normalized.bibliography.indexed.txt", accepted.metrics
+
+    def _accept_bibliography(
+        self, database: Any, accepted: Any
+    ) -> tuple[str, str | None, dict[str, int]]:
+        revision_id = accepted.revision_id
+        self.store.write_once_text(
+            revision_id, "normalized.bibliography.txt", accepted.marked
+        )
+        self._write_json_once(
+            revision_id, "bibliography.records.json", accepted.records
+        )
+        self._mark_accepted(database, accepted, accepted.working)
+        citation_tasks = self._create_citation_tasks(
+            database, accepted.run_id, revision_id, accepted.task_id
+        )
+        self._plan_matching(database, accepted.run_id, revision_id, accepted.task_id)
+        if not citation_tasks:
+            self._aggregate_citations(database, revision_id)
+        return accepted.state, "normalized.bibliography.txt", accepted.metrics
+
+    def _accept_front_matter(
+        self, database: Any, accepted: Any
+    ) -> tuple[str, str | None, dict[str, int]]:
+        self.store.write_once_text(
+            accepted.revision_id, "normalized.front_matter.txt", accepted.marked
+        )
+        self._write_json_once(
+            accepted.revision_id, "front_matter.records.json", accepted.records
+        )
+        self._mark_accepted(database, accepted, accepted.working)
+        self._complete_revision(database, accepted.revision_id)
+        return accepted.state, "front_matter.records.json", accepted.metrics
+
+    @staticmethod
+    def _aggregated(
+        accepted: Any,
+        result: tuple[bool, dict[str, int] | None],
+        artifact: str,
+    ) -> tuple[str, str | None, dict[str, int]]:
+        """Outcome of a task that may have completed its stage's aggregate."""
+        aggregated, metrics = result
+        return (
+            accepted.state,
+            artifact if aggregated else None,
+            accepted.metrics if metrics is None else metrics,
+        )
+
+    def _accept_citations(
+        self, database: Any, accepted: Any
+    ) -> tuple[str, str | None, dict[str, int]]:
+        self._mark_accepted(database, accepted, accepted.working)
+        return self._aggregated(
+            accepted,
+            self._aggregate_citations(database, accepted.revision_id),
+            "normalized.citations.txt",
+        )
+
+    def _accept_matching(
+        self, database: Any, accepted: Any
+    ) -> tuple[str, str | None, dict[str, int]]:
+        self._record_match_decisions(
+            database, accepted.revision_id, accepted.records["decisions"]
+        )
+        self._mark_accepted(database, accepted, accepted.marked)
+        return self._aggregated(
+            accepted,
+            self._aggregate_matching(database, accepted.revision_id),
+            "matches.json",
+        )
+
+    def _accept_enrichment(
+        self, database: Any, accepted: Any
+    ) -> tuple[str, str | None, dict[str, int]]:
+        self._mark_accepted(database, accepted, accepted.working)
+        return self._aggregated(
+            accepted,
+            self._aggregate_enrichment(database, accepted.revision_id),
+            "citation_contexts.json"
+            if accepted.kind == "citation_contexts"
+            else "summaries.json",
+        )
+
+    @staticmethod
+    def _json_column(value: Any) -> Any:
+        """A DuckDB JSON column comes back as text; decode it."""
+        return json.loads(value) if isinstance(value, str) else value
+
+    @staticmethod
+    def _json_text(value: Any) -> str:
+        return json.dumps(value, indent=2, sort_keys=True) + "\n"
+
+    def _write_json_once(self, revision_id: str, name: str, value: Any) -> None:
+        self.store.write_once_text(revision_id, name, self._json_text(value))
+
+    @staticmethod
+    def _document(revision_id: str, stage: str, status: str) -> dict[str, str]:
+        return {"revision_id": revision_id, "stage": stage, "status": status}
