@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from . import ingest_store
 from .database import lock_stats_line
 from .task_rules import _READY_PREDICATE, ValidationError, _worker_agent_for
 
@@ -1176,9 +1177,9 @@ class AutopilotMixin:
         self, run_id: str, action: str, task_id: str | None = None, revision_id: str | None = None,
         kill: bool = False, then: str = "retry", note: str = "",
     ) -> dict[str, Any]:
-        """Session-initiated control without a hold: kill_task | hold_revision | release_revision."""
-        if action not in {"kill_task", "hold_revision", "release_revision"}:
-            raise _bad("action must be kill_task, hold_revision or release_revision")
+        """Session-initiated control without a hold: kill_task | hold_revision | release_revision | discard_revision."""
+        if action not in {"kill_task", "hold_revision", "release_revision", "discard_revision"}:
+            raise _bad("action must be kill_task, hold_revision, release_revision or discard_revision")
         if self.ap_policy(run_id) is None:
             raise _bad("run is not an autopilot run")
         dispatcher = self.dispatcher  # type: ignore[attr-defined]
@@ -1212,6 +1213,8 @@ class AutopilotMixin:
                 ).fetchone()
             if known is None:
                 raise _bad("unknown revision for this run")
+            if action == "discard_revision":
+                return self._ap_discard_revision(run_id, revision_id, note)
             if action == "hold_revision":
                 row = self._ap_manual_hold(run_id, revision_id, note or "held by the coordinator")
                 killed: list[str] = []
@@ -1238,6 +1241,47 @@ class AutopilotMixin:
             self._ap_emit(run_id, "resolved", "revision", f"released: {revision_id}", rows[0], [], "none")
         self.ap_write_status(run_id)
         return {"run_id": run_id, "action": action, "revision_id": revision_id, "ok": True}
+
+    def _ap_discard_revision(self, run_id: str, revision_id: str, note: str) -> dict[str, Any]:
+        """Retire an unfinished revision so its publication can be re-run from scratch later.
+
+        Status 'removed' (rows and artifacts kept), its pending/retry tasks aborted, a
+        'discarded' comment. legacy_rerun then no longer counts it as a re-run in flight.
+        Refused for a finalized revision (auto_finalize_done comment or a corpus row) and
+        while one of its tasks runs; idempotent for an already removed revision."""
+        dispatcher = self.dispatcher  # type: ignore[attr-defined]
+        if dispatcher is not None and any(w["revision_id"] == revision_id for w in dispatcher.snapshot(run_id)):
+            raise _bad("a worker of this revision is running: stop the run or kill_task first")
+        in_corpus = False
+        if self.settings.corpus_database.exists():  # type: ignore[attr-defined]
+            with self._corpus()._read_connection() as con:  # type: ignore[attr-defined]
+                if con.execute("SELECT 1 FROM information_schema.tables WHERE table_name = 'publication_revisions'").fetchone():
+                    in_corpus = con.execute(
+                        "SELECT 1 FROM publication_revisions WHERE revision_id = ?", [revision_id]).fetchone() is not None
+        with self._database() as database:  # type: ignore[attr-defined]
+            self._ensure_comments(database)  # type: ignore[attr-defined]
+            status = ingest_store.revision_status_row(database, revision_id)
+            target = ingest_store.target_publication_row(database, revision_id)
+            kinds = {r[2] for r in ingest_store.comment_rows_of_revisions(database, [revision_id])}
+            if status is None:
+                raise _bad("unknown revision")
+            if in_corpus or "auto_finalize_done" in kinds:
+                raise _bad("revision is finalized (in the corpus); use legacy_rerun_undo instead")
+            reply = {"run_id": run_id, "action": "discard_revision", "revision_id": revision_id,
+                     "publication_id": target[0] if target else None, "was": status[0], "ok": True}
+            if status[0] in {"removed", "not_a_paper"}:
+                return {**reply, "aborted_tasks": 0, "note": f"already {status[0]}"}
+            if ingest_store.running_task_count_of_revision(database, revision_id):
+                raise _bad("a task of this revision is running (claimed by a worker): stop the run or kill_task first")
+            aborted = ingest_store.abort_open_tasks_of_revision(database, revision_id)
+            ingest_store.set_revision_status(database, revision_id, "removed")
+            self._add_comment(  # type: ignore[attr-defined]
+                database, revision_id, "discarded",
+                f"discarded by the coordinator (was {status[0]}; {aborted} open tasks aborted): {note or 'no reason given'}")
+        self._ap_emit(run_id, "discarded", "revision", f"discarded: {revision_id}" + (f" ({note})" if note else ""),
+                      {"revision_id": revision_id}, [], "none")
+        self.ap_write_status(run_id)
+        return {**reply, "aborted_tasks": aborted}
 
     def _ap_manual_hold(self, run_id: str, revision_id: str, note: str) -> dict[str, Any]:
         with self._database() as database:  # type: ignore[attr-defined]

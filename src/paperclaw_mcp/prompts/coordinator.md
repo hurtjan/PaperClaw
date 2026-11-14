@@ -442,6 +442,10 @@ holds what it cannot settle; the waiter is the only thing you wait on.
      worker the server runs (one attempt is counted);
    - `run_control(run_id, "hold_revision", revision_id=..., kill=false)` keeps a
      revision from being offered; `"release_revision"` undoes it;
+   - `run_control(run_id, "discard_revision", revision_id=...)` retires an
+     UNFINISHED revision of a stopped run (status removed, open tasks aborted,
+     rows kept), so `legacy_rerun` can start that publication afresh; only when
+     the user asks;
    - `run_rerun_stage(run_id, revision_id, stage, strong=false)` re-runs a stage
      and supersedes the revision; it spends tokens and asks permission, so use it
      only on the user's request; after it on a run that already reported `done`,

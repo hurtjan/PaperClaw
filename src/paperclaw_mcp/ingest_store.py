@@ -308,6 +308,23 @@ def set_revision_status(database: Any, revision_id: str, status: str) -> None:
     )
 
 
+def running_task_count_of_revision(database: Any, revision_id: str) -> int:
+    """Tasks of the revision in state 'running' (claimed by a worker)."""
+    return database.execute(
+        "SELECT count(*) FROM tasks WHERE revision_id = ? AND state = 'running'", [revision_id]
+    ).fetchone()[0]
+
+
+def abort_open_tasks_of_revision(database: Any, revision_id: str) -> int:
+    """Abort the revision's pending and retry_required tasks (rows kept); returns how many."""
+    return database.execute(
+        """UPDATE tasks SET state = 'aborted', claim_token = NULL, claimed_at = NULL,
+               lease_expires_at = NULL, offered_at = NULL
+           WHERE revision_id = ? AND state IN ('pending', 'retry_required')""",
+        [revision_id],
+    ).fetchone()[0]
+
+
 def mark_matching_pending(database: Any, revision_id: str) -> None:
     database.execute(
         "UPDATE revisions SET status = 'matching_pending' WHERE revision_id = ?",

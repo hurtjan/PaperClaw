@@ -11,6 +11,7 @@ import duckdb
 import pytest
 
 from paperclaw_mcp import corpus as corpus_module
+from paperclaw_mcp.autopilot import normalize_policy
 from paperclaw_mcp.config import Settings
 from paperclaw_mcp.service import IngestService
 
@@ -73,6 +74,42 @@ def test_import_is_idempotent_and_selection_skips_in_flight(tmp_path: Path) -> N
 
     limited = IngestService(_corpus(tmp_path / "two")).legacy_rerun(limit=1, autopilot=False, dispatch="host")
     assert len(limited["revision_ids"]) == 1
+
+
+def test_discard_unfinished_revision_frees_the_publication(tmp_path: Path) -> None:
+    """run_control discard_revision: a stopped batch's unfinished revision stops blocking legacy_rerun."""
+    service = IngestService(_corpus(tmp_path))
+    reply = service.legacy_rerun(publication_ids=["legacy_pub_a", "legacy_pub_b"], autopilot=False, dispatch="host")
+    run_id, (first, second) = reply["run_id"], reply["revision_ids"]
+    with service._database() as db:  # an autopilot run without workers (as after stop_run)
+        service.ap_store_policy(db, run_id, normalize_policy({"max_workers": 1}))
+    service._ap_cache.pop(run_id, None)
+
+    with service._database() as db:  # a claimed task blocks the discard
+        db.execute("UPDATE tasks SET state = 'running' WHERE revision_id = ?", [first])
+    with pytest.raises(Exception, match="running"):
+        service.run_control(run_id, "discard_revision", revision_id=first)
+    with service._database() as db:
+        db.execute("UPDATE tasks SET state = 'pending' WHERE revision_id = ?", [first])
+
+    out = service.run_control(run_id, "discard_revision", revision_id=first, note="batch stopped")
+    assert out["ok"] and out["publication_id"] == "legacy_pub_a" and out["was"] == "processing" and out["aborted_tasks"] == 1
+    assert service.run_control(run_id, "discard_revision", revision_id=first)["note"] == "already removed"
+    with service._database() as db:  # rows kept, only states change
+        assert db.execute("SELECT status FROM revisions WHERE revision_id = ?", [first]).fetchone() == ("removed",)
+        assert db.execute("SELECT state FROM tasks WHERE revision_id = ?", [first]).fetchall() == [("aborted",)]
+        assert db.execute("SELECT kind FROM revision_comments WHERE revision_id = ?", [first]).fetchall() == [("discarded",)]
+
+    again = service.legacy_rerun(publication_ids=["legacy_pub_a", "legacy_pub_b"], autopilot=False, dispatch="host")
+    assert {s["publication_id"]: s["reason"] for s in again["skipped"]} == {"legacy_pub_b": "re-run already in flight"}
+    assert len(again["revision_ids"]) == 1 and again["revision_ids"][0] not in {first, second}
+
+    with service._corpus()._connection() as con:  # finalized (in the corpus): refused
+        con.execute(
+            "INSERT INTO publication_revisions(publication_id, revision_id, workflow_status, source_complete, artifact_sha256, provenance, finalized_at, status) "
+            "VALUES ('legacy_pub_b', ?, 'finalized', true, 'x', CAST('{}' AS JSON), current_timestamp, 'active')", [second])
+    with pytest.raises(Exception, match="finalized"):
+        service.run_control(run_id, "discard_revision", revision_id=second)
 
 
 def test_refused_below_schema_10(tmp_path: Path) -> None:
