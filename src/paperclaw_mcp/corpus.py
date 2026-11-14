@@ -1672,6 +1672,7 @@ class CorpusStore:
                     "INSERT INTO citation_occurrences VALUES (?, ?, ?, ?, CAST(? AS JSON), ?, ?, ?, ?, CAST(? AS JSON))",
                     [item["occurrence_id"], publication_id, revision_id, item["visible_text"], _json(item.get("source_units", [])), item.get("start"), item.get("end"), item.get("section_id"), item["status"], _json(provenance)],
                 )
+                linked_references: set[str] = set()  # PK (occurrence_id, reference_id): first handle wins
                 for handle in item.get("handles", []):
                     reference_id = reference_by_handle.get(handle)
                     if reference_id is None:
@@ -1679,6 +1680,9 @@ class CorpusStore:
                         if reference_id not in reference_ids:
                             reference_ids.add(reference_id)
                             con.execute(f"INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance{rev_col}) VALUES (?, ?, ?, NULL, CAST(? AS JSON), NULL, 'unresolved', CAST(? AS JSON){rev_val})", [reference_id, publication_id, handle, _json({}), _json(provenance), *([revision_id] if scoped else [])])
+                    if reference_id in linked_references:
+                        continue
+                    linked_references.add(reference_id)
                     con.execute(
                         "INSERT INTO occurrence_references VALUES (?, ?, ?, ?)",
                         [item["occurrence_id"], reference_id, handle, item["status"]],

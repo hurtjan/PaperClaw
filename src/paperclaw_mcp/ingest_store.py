@@ -762,6 +762,14 @@ def ready_tasks_not_offered_since(
     ).fetchall()
 
 
+def submission_counts(database: Any, task_ids: list[str]) -> dict[str, int]:
+    """Number of submissions per task, for the given tasks (tasks without one are absent)."""
+    return dict(database.execute(
+        f"SELECT task_id, count(*) FROM task_submissions WHERE task_id IN ({','.join('?' * len(task_ids))}) GROUP BY task_id",
+        task_ids,
+    ).fetchall())
+
+
 def count_ready_tasks(database: Any, run_id: str) -> int:
     return database.execute(
         f"""SELECT count(*) FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
