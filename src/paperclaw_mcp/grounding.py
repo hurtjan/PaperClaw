@@ -171,7 +171,7 @@ def check(svc, ns, stdin):
     (locator in range, quote present) and flag malformed tags and untagged paragraphs. Table (tag, ok, problem)."""
     text = getattr(ns, "stdin_text", None) or ""
     if not text.strip():
-        raise CliError("check needs the answer text as input: run(..., input=<text>) or `paperclaw run --input FILE check`")
+        raise CliError("check needs the answer text as input: run(..., input=<text>)")
     out, docs, notes, n_tags, n_ok, n_bad, seen = [], {}, [], 0, 0, 0, 0
     pos = text.find("{src:")
     while pos >= 0:

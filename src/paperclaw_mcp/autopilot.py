@@ -28,7 +28,7 @@ from .database import lock_stats_line
 from .task_rules import _READY_PREDICATE, ValidationError, _worker_agent_for
 
 DEFAULT_POLICY: dict[str, Any] = {
-    "max_workers": 50,  # integer >= 1, no upper cap; set_policy changes it live (next tick)
+    "max_workers": 30,  # integer >= 1, no upper cap; set_policy changes it live (next tick)
     "hold_after_content": 2,  # content failures of one task before its revision holds
     "hold_after_infra": 3,  # infra failures of one task before its revision holds
     "systemic_same_error": 3,  # same error code in this many tasks ...
@@ -962,7 +962,9 @@ class AutopilotMixin:
                 "age_s": int((now - oldest[7]).total_seconds())},
             "cost_usd": None,
             "corrections": {"total": len(corrections), "by_stage": corr_stage},
-            "workers": dispatcher.snapshot(run_id) if dispatcher else [],
+            # w.claimed is only set lazily by the stall watchdog; the task row is the truth
+            "workers": [{**w, "claimed": w["claimed"] or any(t[0] == w["task_id"] and t[3] == "running" for t in tasks)}
+                        for w in (dispatcher.snapshot(run_id) if dispatcher else [])],
             "unreported_holds": len(unfired) + len(self.__dict__.get("_ap_imp_pending", {}).get(run_id, {}).get("items", [])),
             "first_unreported_at": _iso(min(r["created_at"] for r in unfired)) if unfired else None,
             "wake_seq": max(

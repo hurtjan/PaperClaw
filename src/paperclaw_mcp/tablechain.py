@@ -1,4 +1,4 @@
-"""The one place a row chain is applied to a rows.Table: the script engine's `py`/`where`/`cols`/... stages and the CLI --py flag."""
+"""The one place a row chain is applied to a rows.Table: the script engine's `py`/`where`/`cols`/... stages."""
 from __future__ import annotations
 
 from . import chain_graph  # noqa: F401  (registers the graph steps: refs, cited_by, pub, related, rank)

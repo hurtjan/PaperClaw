@@ -355,7 +355,8 @@ class Dispatcher:
         proc = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, cwd=self._workdir, text=True,
-            env={**os.environ, "MAX_MCP_OUTPUT_TOKENS": "200000", "PAPERCLAW_SERVER_DISPATCHED": "1"},
+            env={**os.environ, "MAX_MCP_OUTPUT_TOKENS": "200000", "PAPERCLAW_SERVER_DISPATCHED": "1",
+                 "MCP_TIMEOUT": os.environ.get("MCP_TIMEOUT", "120000")},  # task-server startup
             start_new_session=True,
         )
         worker = _Worker(task_id, run_id, agent, proc, None)  # type: ignore[arg-type]

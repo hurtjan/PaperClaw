@@ -99,13 +99,21 @@ class FinalizeMixin:
             except Exception as exc:
                 _LOG.warning("closing holds of %s after finalize failed: %s", revision_id, exc)
                 hold_close["hold_close_error"] = f"{type(exc).__name__}: {exc}"
+        archived = self._archive_source(revision_id)
+        if result["state"] != "skipped_duplicate":
+            try:  # the corpus has everything now; a failed cleanup must not fail the finalize
+                with self._database() as database:
+                    ingest_store.slim_finalized_revision(database, revision_id)
+            except Exception as exc:
+                _LOG.warning("cleanup of %s after finalize failed: %s", revision_id, exc)
+                hold_close["cleanup_error"] = f"{type(exc).__name__}: {exc}"
         return {
             **result,
             **hold_close,
             "revision_id": revision_id,
             "ingestion_state": "completed",
             "publication_state": result["state"],
-            "source_archive": self._archive_source(revision_id),
+            "source_archive": archived,
         }
 
     def _provenance(self, revision_id: str) -> dict[str, Any]:

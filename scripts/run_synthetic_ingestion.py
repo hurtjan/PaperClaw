@@ -370,6 +370,15 @@ def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
             or not all(stage["workers"] for stage in provenance["stages"].values())
             or not all(item.get("model") for item in (provenance.get("models") or {}).values()) or not provenance.get("models")):
         raise RuntimeError(f"{fixture.stem} corpus provenance incomplete: {provenance}")
+    with duckdb.connect(str(settings.database), read_only=True) as con:
+        left = con.execute("""SELECT (SELECT count(*) FROM match_candidates WHERE revision_id = $r)
+                                   + (SELECT count(*) FROM match_decisions WHERE revision_id = $r AND direction <> 'self' AND coalesce(target_id, '') NOT LIKE 'rev:%')
+                                   + (SELECT count(*) FROM tasks WHERE revision_id = $r AND accepted_content <> '')
+                                   + (SELECT count(*) FROM task_submissions s JOIN tasks t USING (task_id) WHERE t.revision_id = $r AND s.content <> '')""", {"r": revision_id}).fetchone()[0]
+    if left:
+        raise RuntimeError(f"{fixture.stem} finalize left {left} bulky working rows in the ingestion database")
+    if service.ingest_status(run["run_id"])["state"] != "completed":
+        raise RuntimeError(f"{fixture.stem} run is no longer completed after finalize cleanup")
     settings.database.unlink()
     (settings.inbox / "again.pdf").write_bytes(b"synthetic-fixture")
     again = IngestService(settings).ingest()

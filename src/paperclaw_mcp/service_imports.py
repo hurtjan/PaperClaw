@@ -319,7 +319,7 @@ class ImportMixin:
                 continue
             seen.add(digest)
             entries.append((source.name, digest, len(content), mtime_ns))
-        published = self._corpus().source_hashes() if entries else set()
+        published = self._published_hashes() if entries else set()
         with self._database() as database:
             # A resume retries earlier failures by re-reading the inbox.
             ingest_store.delete_failed_imports(database, run_id)
@@ -335,6 +335,16 @@ class ImportMixin:
                     database, self._identifier("imp"), run_id, name, digest, size, mtime
                 )
             self._finish_scan(database, run_id)
+
+    def _published_hashes(self) -> set[str]:
+        """Source hashes already in the corpus. A corpus that cannot be read right now (a writer has
+        it) gives an empty set: the ingestion database still catches most repeats, and a paper
+        imported twice is caught as a self match before finalize."""
+        try:
+            return self._corpus().source_hashes()
+        except Exception as exc:  # duckdb lock/connection errors
+            _LOG.warning("corpus not readable for the import check: %s", exc)
+            return set()
 
     @staticmethod
     def _finish_scan(database: Any, run_id: str) -> None:
@@ -381,8 +391,9 @@ class ImportMixin:
                     extracted.text, unescape_entities=extracted.extractor == "Docling"
                 )
             )
+            published = digest in self._published_hashes()
             with self._database() as database:
-                if ingest_store.source_id_by_hash(database, digest) is not None:
+                if published or ingest_store.source_id_by_hash(database, digest) is not None:
                     ingest_store.mark_import_skipped(database, import_id)
                     self._finish_scan(database, run_id)
                     return None

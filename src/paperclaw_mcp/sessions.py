@@ -122,7 +122,7 @@ def start_session(label: str | None, caller_dir: Path | None = None) -> rows.Tab
                 shutil.rmtree(d, ignore_errors=True)
         except OSError:
             continue
-    notes.append(f"pass key={key} to run (CLI: run --key {key}) and to subagents")
+    notes.append(f"pass key={key} to run and to subagents")
     return rows.Table(["key", "label"], [[key, label or ""]], notes)
 
 

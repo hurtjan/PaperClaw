@@ -1,4 +1,4 @@
-"""Pure flattening of QueryService results into (columns, rows) tables, shared by the CLI and MCP tools."""
+"""Pure flattening of QueryService results into (columns, rows) tables, used by the query commands."""
 from __future__ import annotations
 
 import re
@@ -161,7 +161,7 @@ SUMMARY_COLUMNS = ["scope", "section_id", "heading", "level", "status", "summary
 
 
 def summaries_rows(result: dict[str, Any]) -> Table:
-    """Shared by the CLI and MCP: heading indented by (level - 1) * 2 spaces, evidence as unit ranges."""
+    """Heading indented by (level - 1) * 2 spaces, evidence as unit ranges."""
     rows = []
     if result.get("paper"):
         p = result["paper"]
@@ -197,7 +197,7 @@ def tsv_cell(value: Any) -> str:
 
 
 def render_tsv(table: Table) -> str:
-    """Header line plus one line per row, each newline-terminated (shared by the CLI and the script engine)."""
+    """Header line plus one line per row, each newline-terminated (used by the script engine)."""
     return "\n".join(["\t".join(table.columns), *("\t".join(tsv_cell(v) for v in row) for row in table.rows)]) + "\n"
 
 

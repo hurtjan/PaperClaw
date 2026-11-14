@@ -341,7 +341,7 @@ class Run:
         """Cached argparse parser of a command that raises EngineError instead of exiting."""
         if cmd.name not in self._parsers:
             p = _Parser(prog=cmd.name, add_help=False)
-            add_arguments(p, cmd, common=False)
+            add_arguments(p, cmd)
             self._parsers[cmd.name] = p
         return self._parsers[cmd.name]
 

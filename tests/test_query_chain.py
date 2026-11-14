@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-from paperclaw_mcp import server
 from paperclaw_mcp.engine import execute
 
 
@@ -70,16 +69,7 @@ def test_each_tool_with_chain():
     assert run("pub x | py '[:5]'")[1].split("\t")[0] == "x"
 
 
-def test_internal_page_enlarged(monkeypatch, capsys):
-    # the page enlargement lives in chain_table, which only the CLI --py flag reaches (the engine has no --py)
-    from paperclaw_mcp import cli
 
-    Fake.calls = []
-    monkeypatch.setattr(cli, "_service", lambda: Fake())
-    for argv in (["search", "q", "--py", "[:1]"], ["sql", "select 1", "--py", "[:1]"],
-                 ["cited-by", "x", "--py", "[:1]"], ["rank", "--py", "[:1]"]):
-        assert cli.main(argv) == 0
-    assert dict(Fake.calls) == {"search": 100, "sql": 500, "cited_by": 1000, "rank": 300}
 
 
 def test_chain_error_returns_error_dict():
@@ -173,17 +163,6 @@ def test_graph_total_budget(monkeypatch):
 
 
 def test_internal_errors_are_generic(monkeypatch, capsys):
-    from paperclaw_mcp import cli
-
-    class Boom(Fake):
-        def search(self, query, limit=20, exclude_states=None):
-            raise RuntimeError("/secret/path.duckdb locked")
-
-    monkeypatch.setattr(cli, "_service", lambda: Boom())
-    assert cli.main(["search", "x", "--py", "count()"]) == 2
-    err = capsys.readouterr().err
-    assert "internal error in chain step search" in err and "secret" not in err
-
     class Boom2(Fake):
         def publication(self, pid):
             raise KeyError("/secret")
@@ -193,16 +172,7 @@ def test_internal_errors_are_generic(monkeypatch, capsys):
     assert not ok and "internal error in chain step pub" in out and "secret" not in out
 
 
-def test_cli_internal_error_exit_2(monkeypatch, capsys):
-    from paperclaw_mcp import cli
 
-    class Boom(Fake):
-        def search(self, query, limit=20, exclude_states=None):
-            raise RuntimeError("/secret")
-
-    monkeypatch.setattr(cli, "_service", lambda: Boom())
-    assert cli.main(["search", "x", "--py", "count()"]) == 2
-    assert "secret" not in capsys.readouterr().err
 
 
 def test_state_is_per_call():

@@ -135,11 +135,11 @@ already point at a stub are not re-pointed when the real paper arrives.
 | Module | Role |
 |---|---|
 | `query.py` | `QueryService`: read-only facade over the corpus |
-| `commands.py`, `reading.py`, `grounding.py`, `sessions.py`, `cmdbase.py` | the read commands, each defined once for MCP and CLI |
+| `commands.py`, `reading.py`, `grounding.py`, `sessions.py`, `cmdbase.py` | the read commands, each defined once |
 | `engine.py`, `chain.py`, `chain_graph.py`, `tablechain.py`, `rows.py` | the small script language of `run`: pipelines, row chains, citation-graph steps |
 | `search_index.py` | rebuildable full-text index in its own file |
 | `visibility.py` | the one rule for which publications a result may show |
-| `guide.py`, `cli.py` | the query guide and the `paperclaw` command |
+| `guide.py`, `cli.py` | the query guide; `paperclaw index`, which builds the search index |
 
 Dependency direction: `server` → `service*` → stage modules, `ingest_store`, `corpus`. Stage
 modules and `matching`/`identifiers` import no database code. `ingest_store` imports only
@@ -152,7 +152,7 @@ modules and `matching`/`identifiers` import no database code. `ingest_store` imp
 | File | `data/paperclaw.duckdb` | `data/corpus.duckdb` |
 | Holds | runs, revisions, tasks, submissions, match and identity decisions, run policy, comments | publications, sections, references, citations, contexts, summaries, links, texts |
 | Written by | every coordinator and task call | finalize, removal, identity apply, S2 writes |
-| Read by | the same calls | the query server, the CLI, matching planning |
+| Read by | the same calls | the query server, the search index build, matching planning |
 | SQL lives in | `ingest_store.py` | `corpus.py` |
 
 The ingestion database is working state. The corpus is the product; an autopilot run backs it
@@ -214,5 +214,5 @@ the artifact names in `service_common._STAGE_ARTIFACTS`, the step number in `dis
 and the projection in `corpus.py`. Add one synthetic end-to-end test before unit tests.
 
 **A query command.** Define it once in `commands.py` (or `reading.py` / `grounding.py`); the MCP
-`run` tool, the script engine and the CLI pick it up from the registry. Document it in
+`run` tool and the script engine pick it up from the registry. Document it in
 `prompts/query.md`.

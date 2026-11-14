@@ -1,6 +1,6 @@
 """Command registry: every read command is defined once (argparse spec, handler -> Table, column docs).
 
-The CLI parser (cli.py), the script engine (engine.py: built-ins, guard allowlist) and the guide's command table are
+The script engine (engine.py: built-ins, guard allowlist) and the guide's command table are
 generated from REGISTRY. This module holds the registry plumbing and the query/graph handlers; the session, grounding
 and reading handlers live in sessions.py, grounding.py and reading.py."""
 from __future__ import annotations
@@ -16,7 +16,6 @@ from .cmdbase import CliError
 from .config import Settings, env_value
 from .query import AGENT_VIEWS, QueryService
 from .sessions import log_search
-from .tablechain import apply_table_chain
 
 STUBS = ["s2_stub", "legacy_stub"]
 
@@ -48,37 +47,21 @@ class Command:
     columns: dict[str, str]
     ids_from_stdin: bool = False      # `-` among the positionals = the ids of the piped table
     id_list: bool = False             # positional takes many ids (one call) instead of one id (one call per id)
-    chain: bool = False               # the CLI offers --py (a row chain over the handler's table)
-    page: tuple[str, int] | None = None   # (limit attribute, rows) the handler fetches under --py, whatever the user passed
 
 
-def add_arguments(parser: argparse.ArgumentParser, cmd: Command, common: bool = True) -> None:
-    """cmd's flags on `parser`; common=True adds --json (and --py where the command has a chain form)."""
-    if common:
-        parser.add_argument("--json", action="store_true", help="JSON lines (one object per row)")
-        if cmd.chain:
-            parser.add_argument("--py", metavar="CHAIN", help="post-process rows with a chain, e.g. 'where(year>2020)[:5]'")
+def add_arguments(parser: argparse.ArgumentParser, cmd: Command) -> None:
+    """cmd's flags on `parser`."""
     for a in cmd.args:
         parser.add_argument(*a.names, **a.kw)
 
 
 def run_command(cmd: Command, svc: Any, ns: argparse.Namespace, stdin: "rows.Table | None" = None,
                 session_dir: Path | None = None, stdin_text: str | None = None) -> rows.Table:
-    """The command's Table; with --py (CLI) the chain is applied to it, fetched with the command's large internal page.
-    session_dir (the run engine's key dir) reaches the handlers as `ns.session_dir`, per call: never state on svc."""
+    """The command's Table. session_dir (the run engine's key dir) reaches the handlers as `ns.session_dir`,
+    per call: never state on svc."""
     ns.session_dir = session_dir
     ns.stdin_text = stdin_text      # raw stdin of the call (only `check` reads it)
-    if not (getattr(ns, "py", None) and cmd.chain):
-        return cmd.handler(svc, ns, stdin)
-    if cmd.page:
-        setattr(ns, *cmd.page)
-    try:
-        table = cmd.handler(svc, ns, stdin)
-    except (CliError, ValueError, ChainError):
-        raise
-    except Exception:
-        raise ChainError(f"internal error in chain step {cmd.name}") from None
-    return apply_table_chain(table, ns.py, svc)
+    return cmd.handler(svc, ns, stdin)
 
 
 # ------------------------------------------------------------------ handlers
@@ -222,16 +205,14 @@ _COMMANDS = [
     Command("schema", "agent views, other views, tables (no args); `schema NAME...` gives the columns", [Arg("names", nargs="*")], _schema,
             {"kind": "agent view, view or table", "name": "table/view name", "n_cols": "column count",
              "columns": "column names (cut at 200 chars)", "table": "table/view name (schema NAME...)",
-             "column": "column name (schema NAME...)", "type": "SQL type (schema NAME...)"},
-            chain=True),
+             "column": "column name (schema NAME...)", "type": "SQL type (schema NAME...)"}),
     Command("sql", "one read-only SELECT", [Arg("query"), Arg("--max-rows", type=int, default=50)], _sql,
-            {"*": "the SELECT's own columns"}, chain=True, page=("max_rows", 500)),
+            {"*": "the SELECT's own columns"}),
     Command("search", "ranked (BM25 over title/abstract/authors when the index exists, else title/id substring); several terms = union",
             [Arg("terms", nargs="+"), Arg("--limit", type=int, default=20),
              Arg("--no-stubs", action="store_true", help="hide s2_stub/legacy_stub rows")], _search,
             {"id": "publication id", "year": "year", "first_author": "first author", "n_authors": "author count",
-             "state": "publication state", "title": "title", "score": "BM25 score (only with the index)"},
-            chain=True, page=("limit", 100)),
+             "state": "publication state", "title": "title", "score": "BM25 score (only with the index)"}),
     Command("passages", "full-text passages (BM25 over text lines; substring fallback without the index)",
             [Arg("query", nargs="+"), Arg("--in", dest="ids", nargs="+", metavar="ID", help="only these papers (`-` = piped ids)"),
              Arg("--top", type=int, default=20), Arg("--by-pub", action="store_true", help="best line per paper, plus hits"),
@@ -268,17 +249,17 @@ _COMMANDS = [
             {"publication_id": "publication id", "revision_id": "representative revision", "state": "state", "year": "year",
              "authors": "authors, '; '-joined", "external": "external ids (JSON)", "s2_cites": "S2 citation count",
              "manifest": "ingest manifest (JSON)", "venue": "venue", "abstract": "abstract", "title": "title"},
-            ids_from_stdin=True, chain=True),
+            ids_from_stdin=True),
     Command("citations", "in-text citation occurrences", [Arg("id"), _REVISION], _citations,
             {"occurrence_id": "occurrence id", "reference_id": "reference entry", "target_id": "linked paper (empty if none)",
              **_JUDGED, "resolution_state": "marker resolution", "visible_text": "marker as printed"},
-            ids_from_stdin=True, chain=True),
+            ids_from_stdin=True),
     Command("refs", "bibliography with link targets",
             [Arg("id"), Arg("--contexts", action="store_true", help="one row per in-text mention"), _REVISION], _refs,
             {"reference_id": "reference entry", "target_id": "linked paper (empty if none)", "method": "link method",
              "mentions": "in-text mention count", "purposes": "mention purposes", "stances": "mention stances",
              "printed_text": "reference as printed", "occurrence_id": "with --contexts", **_JUDGED},
-            ids_from_stdin=True, chain=True),
+            ids_from_stdin=True),
     Command("cited-by", "publications citing this one",
             [Arg("id"), Arg("--limit", type=int, default=200), Arg("--offset", type=int, default=0),
              Arg("--contexts", action="store_true", help="one row per mention (up to 3 per citing paper)"), _NO_S2,
@@ -289,26 +270,26 @@ _COMMANDS = [
              "state": "citer state", "year": "citer year", "method": "link method", "confidence": "link confidence",
              "occurrences": "mention count", "purposes": "mention purposes", "stances": "mention stances",
              "title": "citer title", "occurrence_id": "with --contexts", **_JUDGED},
-            ids_from_stdin=True, chain=True, page=("limit", 1000)),
+            ids_from_stdin=True),
     Command("rank", "PageRank over the citation graph",
             [Arg("seeds", nargs="*"), Arg("--limit", type=int, default=50), Arg("--reverse", action="store_true"), _NO_S2,
              _NO_STUBS], _rank,
             {"rank": "position", "id": "publication id", "score": "relative PageRank", "state": "state", "year": "year",
              "first_author": "first author", "title": "title", "in_printed": "incoming printed edges",
-             "in_s2": "incoming S2 edges"}, ids_from_stdin=True, id_list=True, chain=True, page=("limit", 300)),
+             "in_s2": "incoming S2 edges"}, ids_from_stdin=True, id_list=True),
     Command("related", "papers related to all seeds",
             [Arg("seeds", nargs="+"), Arg("--method", choices=["cocited", "coupling"], default="cocited"),
              Arg("--limit", type=int, default=50), _NO_S2, _NO_STUBS], _related,
             {"rank": "position", "id": "publication id", "shared": "shared links", "seeds": "seed indexes", "state": "state",
              "year": "year", "first_author": "first author", "title": "title"},
-            ids_from_stdin=True, id_list=True, chain=True, page=("limit", 300)),
+            ids_from_stdin=True, id_list=True),
     Command("summaries", "paper and section summaries", [Arg("id"), _REVISION], _summaries,
             {"scope": "paper or section", "section_id": "section id", "heading": "heading, indented by level",
              "level": "heading level", "status": "summary status", "summary": "summary text",
-             "evidence": "evidence line ranges (L29-L46, L103)"}, ids_from_stdin=True, chain=True),
+             "evidence": "evidence line ranges (L29-L46, L103)"}, ids_from_stdin=True),
     Command("analysis", "analysis records", [Arg("id"), Arg("--kind")], _analysis,
             {"record_id": "record id", "kind": "record kind", "status": "status", "payload": "JSON payload"},
-            ids_from_stdin=True, chain=True),
+            ids_from_stdin=True),
     Command("text", "stored full text: L-anchored lines by range or section",
             [Arg("id"), Arg("--lines", metavar="RANGE", help='"L29-L46, L103" or "29-46"; default: whole text, 200 lines per reply'),
              Arg("--section", metavar="SECTION_ID", help="one section's lines (not with --lines)")], reading.text,

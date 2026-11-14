@@ -262,7 +262,7 @@ subsection applies them to the isolated root.
 
 By default (`claude` CLI on PATH, or `PAPERCLAW_CLAUDE_BIN`) `ingest` uses
 `dispatch="server"`: the coordinator MCP launches headless `claude -p` workers
-itself (`PAPERCLAW_MAX_WORKERS`, default 50; an autopilot run's `max_workers` (integer >= 1, no cap) can be changed during the run with `run_resolve(action="set_policy", policy={"max_workers": N})` and applies at the next tick: raising starts more workers, lowering never kills running ones; stalled-worker watchdog
+itself (`PAPERCLAW_MAX_WORKERS`, default 30; an autopilot run's `max_workers` (integer >= 1, no cap) can be changed during the run with `run_resolve(action="set_policy", policy={"max_workers": N})` and applies at the next tick: raising starts more workers, lowering never kills running ones; stalled-worker watchdog
 Run-level actions (`pause_run`, `resume_run`, `stop_run`, `set_policy`) accept `escalation_id = <run_id>` and need no open escalation; `pause_run` lets running workers finish. Before an `/mcp` reconnect during a run: `pause_run`, wait for in-flight 0, reconnect, `run_status`, `resume_run`.
 `PAPERCLAW_WORKER_STALL_SECONDS`, default 180; logs in
 `<ROOT>/data/debug/<run_id>/<task_id>.jsonl`) and `ingest_continue` returns

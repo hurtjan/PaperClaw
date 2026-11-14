@@ -221,6 +221,30 @@ def source_of_revision(database: Any, revision_id: str) -> tuple[Any, ...] | Non
     ).fetchone()
 
 
+def slim_finalized_revision(database: Any, revision_id: str) -> None:
+    """Drop the bulky working rows of a published revision. Kept: the task, run and comment rows
+    (run views and late worker reports read them), submission outcomes and diagnostics (autopilot
+    statistics), the self decision (it marks matching as done) and `rev:` matches (a later
+    finalize of the target turns them into links)."""
+    database.execute("DELETE FROM match_candidates WHERE revision_id = ?", [revision_id])
+    database.execute("DELETE FROM match_assignments WHERE revision_id = ?", [revision_id])
+    database.execute(
+        """DELETE FROM match_decisions
+           WHERE revision_id = ? AND direction <> 'self'
+             AND NOT (direction = 'forward' AND decision = 'match' AND target_id LIKE 'rev:%')""",
+        [revision_id],
+    )
+    database.execute(
+        """UPDATE task_submissions SET content = ''
+           WHERE content <> '' AND task_id IN (SELECT task_id FROM tasks WHERE revision_id = ?)""",
+        [revision_id],
+    )
+    database.execute(
+        "UPDATE tasks SET accepted_content = '' WHERE revision_id = ? AND accepted_content <> ''",
+        [revision_id],
+    )
+
+
 def provenance_rows(
     database: Any, revision_id: str
 ) -> tuple[tuple[Any, ...] | None, list[tuple[Any, ...]]]:

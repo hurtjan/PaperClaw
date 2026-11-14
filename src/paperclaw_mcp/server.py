@@ -228,7 +228,9 @@ def coordinator_server() -> FastMCP:
 def task_server() -> FastMCP:
     """Build the paperclaw-task MCP server used by workers: get_task, read_task_lines, submit_task
     and renew_task_lease."""
-    service = _service()
+    # No import-queue recovery here: it takes the run-DB lock before the MCP handshake,
+    # and under a long lock queue the worker's MCP startup timed out (server "failed").
+    service = IngestService(_server_settings(), background_imports=False)
     server = FastMCP("paperclaw-task")
 
     @server.tool(structured_output=False)

@@ -12,7 +12,7 @@ It runs locally, as three MCP servers and one command-line tool:
 | `paperclaw-coordinator` | start, resume and inspect ingestion runs; review and finalize; maintenance | the session that coordinates a run |
 | `paperclaw-task` | `get_task`, `read_task_lines`, `renew_task_lease`, `submit_task` | one worker agent per task |
 | `paperclaw-query` | `guide`, `run`, `start`: read-only questions to the corpus | any session or research agent |
-| `paperclaw` | the same read-only queries from a shell | people and scripts |
+| `paperclaw index` | build the full-text search index next to the corpus | people and scripts |
 
 ## Install and start
 

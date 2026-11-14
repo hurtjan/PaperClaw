@@ -109,7 +109,7 @@ class Settings:
 
     # Headless worker dispatch by the coordinator server.
     max_workers: int = field(
-        default_factory=lambda: int(env_value("PAPERCLAW_MAX_WORKERS", "50"))
+        default_factory=lambda: int(env_value("PAPERCLAW_MAX_WORKERS", "30"))
     )
     # Kill a worker that printed nothing for this long (PAPERCLAW_WORKER_STALL_SECONDS).
     worker_stall_seconds: float = field(
