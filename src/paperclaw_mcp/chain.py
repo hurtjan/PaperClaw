@@ -74,6 +74,13 @@ class _Skip(Exception):
     """Row has no such field: drop the row (never escapes the engine)."""
 
 
+def column_index(header: list, ref) -> int | None:
+    """The ONE column lookup: 0-based index of a column given by name or 1-based int, None when there is none."""
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        return ref - 1 if 1 <= ref <= len(header) else None
+    return header.index(ref) if isinstance(ref, str) and ref in header else None
+
+
 @dataclass
 class Rows:
     header: list
@@ -83,109 +90,26 @@ class Rows:
         """0-based index of a column given by name or 1-based int."""
         if isinstance(ref, bool) or not isinstance(ref, (str, int)):
             raise ChainError(f"{what} must be a column name or a 1-based number")
-        if isinstance(ref, int):
-            if 1 <= ref <= len(self.header):
-                return ref - 1
-        elif ref in self.header:
-            return self.header.index(ref)
-        raise ChainError(f"unknown {what} {ref!r}. Columns: {', '.join(map(str, self.header))}")
+        i = column_index(self.header, ref)
+        if i is None:
+            raise ChainError(f"unknown {what} {ref!r}. Columns: {', '.join(map(str, self.header))}")
+        return i
 
 
 # --- number reading ---
-# magnitude words after a number; matched case-insensitively, optional trailing dot
-_SUFFIX = {
-    "k": 1e3, "tsd": 1e3, "thousand": 1e3,
-    "m": 1e6, "mio": 1e6, "mill": 1e6, "mn": 1e6, "mln": 1e6, "million": 1e6, "millionen": 1e6,
-    "bn": 1e9, "mrd": 1e9, "mia": 1e9, "billion": 1e9, "milliarden": 1e9, "milliarde": 1e9,
-}
-_SPACES = "       \t"
-_MINUS = "−–—‒"        # unicode minus, en dash, em dash, figure dash
-_CURRENCY = "€$£¥"
-_BODY = re.compile(r"^(?P<num>\d[\d.,]*|[.,]\d+)\s*(?P<suf>[A-Za-z]+\.?)?$")
-
-
-def _split_number(body: str, has_suffix: bool) -> float | None:
-    """Turn '12.300,5' / '12,300' / '1.2' into a float using the locale heuristic."""
-    dots, commas = body.count("."), body.count(",")
-    if dots and commas:
-        # both present: the one that comes last is the decimal mark
-        dec = "." if body.rfind(".") > body.rfind(",") else ","
-        thou = "," if dec == "." else "."
-        if body.count(dec) > 1 or any(len(g) != 3 for g in body.split(dec)[0].split(thou)[1:]):
-            return None
-        body = body.replace(thou, "").replace(dec, ".")
-    elif dots + commas:
-        sep = "." if dots else ","
-        n = dots + commas
-        head, _, tail = body.partition(sep)
-        if n > 1:
-            # repeated mark = thousands, every group after the first must be 3 digits
-            if any(len(g) != 3 for g in body.split(sep)[1:]):
-                return None
-            body = body.replace(sep, "")
-        elif len(tail) == 3 and 1 <= len(head) <= 3 and not head.startswith("0") \
-                and not has_suffix:
-            body = head + tail               # '12,300' / '12.300' -> 12300
-        else:
-            body = head + "." + tail         # '1,2' / '1.2' / '0,500' / '1.234 Mio'
-    try:
-        return float(body)
-    except ValueError:
-        return None
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)")
 
 
 def num(x) -> float | None:
-    """Read a number out of report text; return a float or None (never raises).
-
-    Handles: whitespace and nbsp/thin-space (also as thousands marks: '12 300'),
-    '(450)' and a leading '-', unicode minus or en dash as negative, '%' and currency
-    signs (stripped, value unchanged), magnitude words ('1.2 Mio', '1,2 Mrd', '3 bn',
-    '5 k'), and both decimal conventions.
-
-    Locale heuristic for one lone '.' or ',': exactly three digits after it, 1-3 digits
-    before it (no leading 0) and no magnitude word -> thousands mark ('12,300' and
-    '12.300' are both 12300); anything else -> decimal mark ('1.2', '12,30', '0,500',
-    '1.234 Mio'). If both marks occur the later one is the decimal mark
-    ('12.300,5' and '12,300.5' are 12300.5). A repeated mark is thousands ('1.234.567').
-    A lone '-' / en dash (empty cell) and any other trailing text give None.
-    """
+    """A cell as a float, or None (never raises): int/float as they are; text only when all of it is a plain decimal
+    ('12', '-3.5', '.5'). The corpus tables hold years, counts and scores, never formatted report figures."""
     if x is None or isinstance(x, bool):
         return None
     if isinstance(x, (int, float)):
         return float(x)
-    if not isinstance(x, str):
-        return None
-    s = x.strip(_SPACES + _CURRENCY).strip()
-    for ch in _MINUS:
-        s = s.replace(ch, "-")
-    neg = False
-    if s.startswith("(") and s.endswith(")"):
-        neg, s = True, s[1:-1].strip(_SPACES + _CURRENCY)
-    if s.startswith("-"):
-        neg, s = True, s[1:].strip(_SPACES + _CURRENCY)
-    elif s.startswith("+"):
-        s = s[1:].strip(_SPACES + _CURRENCY)
-    s = s.rstrip("%").strip(_SPACES + _CURRENCY)
-    if s.upper().endswith(("EUR", "USD")):
-        s = s[:-3].strip()
-    if not s:
-        return None
-    # 'a b' digit groups ('12 300') -> join; a space before a letter stays a separator
-    s = re.sub(r"(?<=\d)[" + _SPACES + r"](?=\d{3}(?!\d))", "", s)
-    m = _BODY.match(s)
-    if not m:
-        return None
-    mult = 1.0
-    suf = m.group("suf")
-    if suf:
-        mult = _SUFFIX.get(suf.rstrip(".").lower())
-        if mult is None:
-            return None
-    val = _split_number(m.group("num"), bool(suf))
-    if val is None:
-        return None
-    val *= mult
-    return -val if neg else val
+    if isinstance(x, str) and _NUMBER.fullmatch(s := x.strip()):
+        return float(s)
+    return None
 
 
 # --- step registry -----------------------------------------------------------
