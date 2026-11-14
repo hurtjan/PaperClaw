@@ -54,7 +54,6 @@ MIN_CANDIDATE_SCORE = 1.0
 MAX_SHARD_REFERENCES = 20
 
 DECISIONS = ("match", "none")
-ORIGINS = ("auto", "worker", "degraded")
 CONFIDENCES = ("exact", "probable")
 
 _EXACT_SIGNALS = {"doi_match", "arxiv_match", "s2_id_match", "title_exact"}

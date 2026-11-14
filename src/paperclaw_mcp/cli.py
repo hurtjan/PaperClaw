@@ -45,10 +45,6 @@ def cmd_guide(svc, a) -> None:
     sys.stdout.write(guide_text(a.topic))
 
 
-def _chain(svc, a, tool, args, contexts=False):
-    return chain_table(svc, tool, a.py, args, contexts=contexts)
-
-
 # -------------------------------------------------------------------- parser
 
 SESSION_COMMANDS = frozenset({"start", "unread", "progress", "searches", "cite", "check"})

@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import shlex
 import sys
-from functools import lru_cache
-from importlib.resources import files
 from pathlib import Path
-from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 

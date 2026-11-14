@@ -8,7 +8,6 @@ import argparse
 import bisect
 import fcntl
 import json
-import os
 import re
 import shutil
 import time
@@ -54,7 +53,6 @@ class Command:
     columns: dict[str, str]
     ids_from_stdin: bool = False      # `-` among the positionals = the ids of the piped table
     id_list: bool = False             # positional takes many ids (one call) instead of one id (one call per id)
-    aliases: tuple[str, ...] = ()
     chain: Callable[[Any, argparse.Namespace], tuple[str, dict[str, Any], bool]] | None = None   # (tool, args, contexts) for --py
 
 
@@ -904,14 +902,8 @@ _COMMANDS = [
 ]
 
 REGISTRY: dict[str, Command] = {c.name: c for c in _COMMANDS}
-ALIASES: dict[str, str] = {a: c.name for c in _COMMANDS for a in c.aliases}
 READ_COMMANDS = frozenset({"text", "read", "context", "section"})   # per-line cap 2000 instead of 300
 
 
 def lookup(name: str) -> Command | None:
-    return REGISTRY.get(ALIASES.get(name, name))
-
-
-def command_table() -> str:
-    """One line per command with its columns, for the guide."""
-    return "\n".join(f"{c.name}: {', '.join(k for k in c.columns)}" for c in REGISTRY.values())
+    return REGISTRY.get(name)

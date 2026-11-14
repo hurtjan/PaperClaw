@@ -258,22 +258,6 @@ def _structured_object(content: str, *, stage: str) -> dict[str, Any]:
     return value
 
 
-def _structured_object(content: str, *, stage: str) -> dict[str, Any]:
-    try:
-        value = json.loads(content)
-    except (TypeError, json.JSONDecodeError):
-        reject(
-            "invalid_json_response",
-            f"The {stage} response must be one complete JSON object.",
-        )
-    if not isinstance(value, dict):
-        reject(
-            "invalid_json_response",
-            f"The {stage} response must be one complete JSON object.",
-        )
-    return value
-
-
 _ABBREVIATIONS = frozenset(
     {
         "al", "e.g", "i.e", "fig", "figs", "eq", "eqs", "ref", "refs", "vs",

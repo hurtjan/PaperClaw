@@ -19,10 +19,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Callable
 
-from . import identifiers as ids
 from .config import Settings
 from .corpus import CorpusStore, s2_paper_columns, works_agree
 

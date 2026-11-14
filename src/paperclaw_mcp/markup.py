@@ -130,16 +130,6 @@ def strip_markers(text: str) -> str:
     return TOKEN.sub("", text)
 
 
-def added_markers(before: list[str], after: list[str]) -> list[str]:
-    existing = Counter(
-        match.group(0) for line in before for match in TOKEN.finditer(line)
-    )
-    accepted = Counter(
-        match.group(0) for line in after for match in TOKEN.finditer(line)
-    )
-    return list((accepted - existing).elements())
-
-
 def marker_name(marker: str) -> str:
     match = TOKEN.fullmatch(marker)
     if match is None:

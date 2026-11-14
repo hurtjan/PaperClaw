@@ -41,7 +41,6 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 # auto_finalize is NOT a policy input: only run_authorize_finalize (asks permission) sets it.
 POLICY_KEYS = set(DEFAULT_POLICY) | {"auto_finalize"}
-WAKE_PENDING_SECONDS = 90
 
 # ---- failure classes --------------------------------------------------------
 # How each failure is recorded today (task_submissions.outcome / diagnostics code):
@@ -55,7 +54,6 @@ WAKE_PENDING_SECONDS = 90
 #   lease expiry                                      ... released_on_report / lease_expired -> infra
 #   API / rate-limit error (exit text or task_failed reason) ... api_error               -> infra
 INFRA_CODES = {"worker_crashed", "worker_stalled", "worker_never_claimed", "lease_expired", "api_error"}
-CONTENT_CODES_FROM_WORKER = {"worker_no_submit"}
 # Structured error forms only (claude CLI stream-json / API bodies); never bare words like
 # "authentication" or "429" that a paper's text may contain.
 _API_RE = re.compile(
@@ -421,9 +419,6 @@ class AutopilotMixin:
 
     def ap_is_held(self, database: Any, run_id: str, revision_id: str) -> bool:
         return revision_id in self._ap_held(self._ap_rows(database, run_id))
-
-    def ap_paused(self, database: Any, run_id: str) -> bool:
-        return self._ap_pause_row(self._ap_rows(database, run_id)) is not None
 
     def ap_unoffer(self, task_id: str) -> None:
         """The dispatcher skipped a row ready_tasks stamped as offered: make it offerable again."""

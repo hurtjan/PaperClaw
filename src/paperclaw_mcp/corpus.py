@@ -317,7 +317,6 @@ def _rebuild_reference_links(con: Any) -> None:
             con.execute(s)
 
 
-LINK_METHODS =("doi", "arxiv", "title_author_year", "worker_judged", "legacy_import", "manual")
 # cited_by(include_contexts=True) returns at most this many contexts per citing reference.
 MAX_CONTEXTS_PER_REFERENCE = 3
 _LOCK_RETRY_SECONDS = 3.0

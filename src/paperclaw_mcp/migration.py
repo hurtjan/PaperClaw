@@ -90,68 +90,6 @@ def migrate_legacy(*, source_db: Path, target_db: Path, dry_run: bool = True) ->
         source.close()
 
 
-def _project_legacy(target: Any, source: Any, import_id: str) -> None:
-    provenance = {"kind": "legacy_duckdb", "import_id": import_id, "source_anchors": None}
-    papers = source.execute("SELECT paper_id, title, authors, year, type, extraction_meta FROM papers").fetchall()
-    publication_ids: set[str] = set()
-    publications: list[list[Any]] = []
-    revisions: list[list[Any]] = []
-    for paper_id, title, authors, year, kind, extraction_meta in papers:
-        publication_id = "legacy_pub_" + str(paper_id)
-        publication_ids.add(str(paper_id))
-        publications.append([publication_id, "legacy:" + str(paper_id), title, _json(authors.split("; ") if authors else []), year, "legacy_" + str(kind or "unknown"), _json({"legacy_extraction_meta": extraction_meta})])
-        revisions.append([publication_id, "legacy:" + str(paper_id), import_id, _json(provenance)])
-    _many(target, "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, ?, CAST(? AS JSON), current_timestamp, current_timestamp)", publications)
-    _many(target, "INSERT INTO publication_revisions(publication_id, revision_id, workflow_status, source_complete, artifact_sha256, provenance, finalized_at) VALUES (?, ?, 'legacy_imported', NULL, ?, CAST(? AS JSON), current_timestamp)", revisions)
-    references: set[str] = set()
-    citations = source.execute("SELECT citing_id, cited_id, marker_num, source, cited_title, section, purpose, quote, explanation FROM citations").fetchall()
-    reference_rows: list[list[Any]] = []
-    occurrence_rows: list[list[Any]] = []
-    link_rows: list[list[Any]] = []
-    relationship_rows: list[list[Any]] = []
-    context_rows: list[list[Any]] = []
-    for ordinal, row in enumerate(citations, 1):
-        citing_id, cited_id, marker_num, source_kind, cited_title, section, purpose, quote, explanation = row
-        if str(citing_id) not in publication_ids:
-            continue
-        reference_id = "legacy_ref_" + str(citing_id) + "_" + str(cited_id)
-        if reference_id not in references:
-            references.add(reference_id)
-            reference_rows.append([reference_id, "legacy_pub_" + str(citing_id), "legacy:" + str(cited_id), cited_title, _json({}), _json(provenance), "legacy:" + str(citing_id)])
-        occurrence_id = _id("legacy_occ", import_id, str(ordinal), str(citing_id), str(cited_id))
-        legacy_payload = {"marker_num": marker_num, "source": source_kind, "section": section, "purpose": purpose, "quote": quote, "explanation": explanation}
-        occurrence_rows.append([occurrence_id, "legacy_pub_" + str(citing_id), "legacy:" + str(citing_id), cited_title or "", _json([]), _json({**provenance, "legacy": legacy_payload})])
-        link_rows.append([occurrence_id, reference_id, "legacy:" + str(cited_id)])
-        if purpose is not None or explanation is not None:
-            relationship_rows.append([_id("legacy_rel", occurrence_id), occurrence_id, purpose, explanation, _json({**provenance, "legacy_quote": quote})])
-        if quote is not None:
-            context_rows.append([occurrence_id, _json({"text": quote, "source_units": None}), _json({**provenance, "legacy_context_field": "quote"}), _json({"status": "legacy_unanchored"}), "legacy:" + str(citing_id)])
-    _many(target, "INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance, revision_id) VALUES (?, ?, ?, ?, CAST(? AS JSON), NULL, 'legacy_unanchored', CAST(? AS JSON), ?)", reference_rows)
-    _many(target, "INSERT INTO citation_occurrences(occurrence_id, publication_id, revision_id, visible_text, source_units, start_offset, end_offset, section_id, resolution_state, provenance) VALUES (?, ?, ?, ?, CAST(? AS JSON), NULL, NULL, NULL, 'legacy_unanchored', CAST(? AS JSON))", occurrence_rows)
-    _many(target, "INSERT INTO occurrence_references(occurrence_id, reference_id, handle, resolution_state) VALUES (?, ?, ?, 'legacy_unanchored')", link_rows)
-    _many(target, "INSERT INTO citation_relationships(relationship_id, occurrence_id, label, explanation, status, method, provenance) VALUES (?, ?, ?, ?, 'legacy_unverified', 'legacy_import', CAST(? AS JSON))", relationship_rows)
-    _many(target, "INSERT INTO citation_contexts(occurrence_id, before_context, current_context, after_context, provenance, details, revision_id) VALUES (?, NULL, CAST(? AS JSON), NULL, CAST(? AS JSON), CAST(? AS JSON), ?)", context_rows)
-    for section_id, paper_id, index, heading, summary, annotated in source.execute("SELECT COALESCE(uid, paper_id || ':' || CAST(section_index AS VARCHAR)), paper_id, section_index, heading, summary, annotated_text FROM sections").fetchall():
-        if str(paper_id) not in publication_ids:
-            continue
-        final_id = "legacy_sec_" + str(section_id)
-        target.execute("INSERT INTO sections(section_id, publication_id, ordinal, heading, role, source_units, provenance, revision_id) VALUES (?, ?, ?, ?, NULL, NULL, CAST(? AS JSON), ?)", [final_id, "legacy_pub_" + str(paper_id), index or 0, heading, _json(provenance), "legacy:" + str(paper_id)])
-        if summary:
-            target.execute("INSERT INTO section_summaries(section_id, summary, evidence, status, provenance, revision_id) VALUES (?, ?, CAST(? AS JSON), 'legacy_unanchored', CAST(? AS JSON), ?)", [final_id, summary, _json([]), _json({**provenance, "annotated_text_present": bool(annotated)}), "legacy:" + str(paper_id)])
-    table_names = _tables(source)
-    for table in ("claims", "keywords", "topics", "methodology", "questions"):
-        if table not in table_names:
-            continue
-        cursor = source.execute("SELECT * FROM " + table)
-        columns = [item[0] for item in cursor.description]
-        for ordinal, row in enumerate(cursor.fetchall(), 1):
-            payload = dict(zip(columns, row, strict=True))
-            paper_id = str(payload.get("paper_id", ""))
-            if paper_id not in publication_ids:
-                continue
-            target.execute("INSERT INTO analysis_records(record_id, publication_id, kind, payload, status, provenance) VALUES (?, ?, ?, CAST(? AS JSON), 'legacy_unverified', CAST(? AS JSON))", [_id("legacy_analysis", import_id, table, str(ordinal)), "legacy_pub_" + paper_id, table, _json(payload), _json(provenance)])
-
-
 def _project_legacy_sql(target: Any, import_id: str) -> None:
     """Build projections with set-based SQL from a read-only attached source."""
     provenance = _json({"kind": "legacy_duckdb", "import_id": import_id, "source_anchors": None})

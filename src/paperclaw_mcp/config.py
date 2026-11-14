@@ -173,11 +173,6 @@ class Settings:
         return Path(override).expanduser() if override else self.data / "corpus.duckdb"
 
     @property
-    def search_database(self) -> Path:
-        override = env_value("PAPERCLAW_SEARCH_DATABASE")
-        return Path(override).expanduser() if override else self.data / "search.duckdb"
-
-    @property
     def debug_trace(self) -> Path | None:
         return self.data / "debug" / "trace.jsonl" if self.debug else None
 

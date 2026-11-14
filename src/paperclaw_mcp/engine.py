@@ -16,7 +16,6 @@ from typing import Any
 import duckdb
 from bashkit import Bash, BashError, BuiltinResult
 
-from . import rows
 from .chain import ChainError, apply_chain
 from .commands import READ_COMMANDS, REGISTRY, CliError, add_arguments, lookup, run_command
 from .rows import Table, render_tsv
@@ -29,7 +28,7 @@ MAX_SCRIPTS = 4
 TEXT_TOOLS = ("grep", "sed", "awk", "cut", "head", "tail", "sort", "uniq", "wc", "tr")
 STAGES = ("where", "sort", "cols", "unique", "count_by", "head", "tail", "py", "ids", "body")
 ID_COLUMNS = ("id", "publication_id", "citing_id", "target_id")
-ALLOWED = frozenset({"paperclaw", "out", *STAGES, *TEXT_TOOLS, *REGISTRY, *(a for c in REGISTRY.values() for a in c.aliases)})
+ALLOWED = frozenset({"paperclaw", "out", *STAGES, *TEXT_TOOLS, *REGISTRY})
 HINT = ("allowed: paperclaw commands (" + " ".join(REGISTRY) + "), stages (" + " ".join(STAGES) + "), out N, and "
         + " ".join(TEXT_TOOLS) + ", joined by | ; && || or newlines")
 
@@ -629,7 +628,7 @@ def cap_output(text: str, run: Run, read: bool = False) -> str:
 
 
 def build_bash(run: Run) -> Bash:
-    names = set(REGISTRY) | {a for c in REGISTRY.values() for a in c.aliases} | {"paperclaw", "out", *STAGES}
+    names = set(REGISTRY) | {"paperclaw", "out", *STAGES}
     builtins = {n: (lambda ctx, n=n: run.dispatch(n, list(ctx.argv), ctx.stdin)) for n in names}
     return Bash(custom_builtins=builtins, env={"HOME": "/home/agent", "LC_ALL": "C.UTF-8"}, cwd="/home/agent", **LIMITS)
 

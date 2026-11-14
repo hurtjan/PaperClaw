@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from .chain import ChainError, graph_budget_left, register_step
-from .rows import cell, cited_by_rows, columnar_rows, publication_rows, references_rows
+from .rows import cell, cited_by_rows, columnar_rows, references_rows
 
 MAX_IDS = 50
 MAX_OUT_ROWS = 20_000

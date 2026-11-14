@@ -198,7 +198,6 @@ def _balanced(text: str, start: int, open_char: str = "{", close_char: str = "}"
     return len(text)
 
 
-_BIBITEM = re.compile(r"\\bibitem\s*(?:\[)?")
 
 
 def parse_bbl(text: str) -> list[Entry]:

@@ -99,7 +99,6 @@ def _worker_agent_for(kind: str, attempts: int, maximum: int) -> str:
         if kind in _STANDARD_TIER_KINDS
         else "paperclaw-worker-mini"
     )
-_READY_STATUSES = ("ready_to_finalize", "ready_to_finalize_with_warnings")
 _TRUNCATION_MARKER = "...[truncated {} chars]"
 _PROTECTED_KEYS = frozenset({"claim_token", "instructions", "rules", "format"})
 _PAGED_ASSIGNMENT_RULE = (
@@ -871,7 +870,6 @@ class IngestService(ServerModeMixin, RerunMixin):
         # ingest_resume(); True converts one file at a time on a daemon thread.
         self._background_imports = background_imports
         self._thread_lock = threading.Lock()
-        self._format_column_ready = False
         # Wire format given to NEW structured tasks; existing tasks keep theirs.
         self.task_format = int(os.environ.get("PAPERCLAW_TASK_FORMAT", "2"))
         self._converter_thread: threading.Thread | None = None
@@ -897,17 +895,6 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     def _database(self):
         return locked_connection(self.settings.database)
-
-    def _ensure_format_column(self, database: Any) -> None:
-        """Per-task wire format: NULL/1 = legacy shape, 2 = table shape."""
-        if self._format_column_ready:
-            return
-        columns = {
-            row[1] for row in database.execute("PRAGMA table_info('tasks')").fetchall()
-        }
-        if "format_version" not in columns:
-            database.execute("ALTER TABLE tasks ADD COLUMN format_version INTEGER")
-        self._format_column_ready = True
 
     @staticmethod
     def _format_of(database: Any, task_id: str) -> int:
@@ -1593,7 +1580,6 @@ class IngestService(ServerModeMixin, RerunMixin):
             "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
             [run_id, task_id],
         )
-        self._ensure_format_column(database)
         database.execute(
             "UPDATE tasks SET format_version = ? WHERE task_id = ?",
             [self.task_format, task_id],
@@ -3456,12 +3442,6 @@ class IngestService(ServerModeMixin, RerunMixin):
                         found.append(name)
         return found
 
-    def _needs_review_reason(
-        self, database: Any, revision_id: str, policy: dict[str, Any] | None = None
-    ) -> str | None:
-        """Why auto-finalize must not publish this revision, or None."""
-        return self._review_verdict(database, revision_id, policy)[0]
-
     def _review_verdict(
         self, database: Any, revision_id: str, policy: dict[str, Any] | None
     ) -> tuple[str | None, list[str]]:
@@ -4355,7 +4335,6 @@ class IngestService(ServerModeMixin, RerunMixin):
     @_capped
     def get_task(self, task_id: str) -> dict[str, Any]:
         with self._database() as database:
-            self._ensure_format_column(database)
             row = database.execute(
                 """SELECT revision_id, stage, state, attempts, max_attempts,
                           input_artifact, dependency_task_id, phase,
@@ -4685,7 +4664,6 @@ class IngestService(ServerModeMixin, RerunMixin):
     ) -> str | dict[str, Any]:
         """Return an exact bounded range only to the current, unexpired claim."""
         with self._database() as database:
-            self._ensure_format_column(database)
             row = database.execute(
                 """SELECT revision_id, stage, input_artifact, state,
                           claim_token, lease_expires_at, scope_ranges
@@ -5170,8 +5148,6 @@ class IngestService(ServerModeMixin, RerunMixin):
         return str(side.get("key")) if isinstance(side, dict) else str(side)
 
     # ---- step 5b: legacy re-run ------------------------------------------------
-
-    _TARGET_DEAD = ("removed", "not_a_paper")
 
     def _legacy_targets(self, publication_ids: list[str] | None) -> tuple[list[str], list[str], list[str]]:
         """(candidates, no_text, missing). Candidates: pubs whose representative is still 'legacy:...' and

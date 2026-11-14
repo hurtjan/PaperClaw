@@ -46,7 +46,6 @@ from .matching import TargetIndex, fetch_corpus_targets, generate_candidates, sc
 # ---------------------------------------------------------------------------
 
 BANDS = ("AUTO_SAME", "AUTO_DIFFERENT", "REVIEW")
-QUEUES = ("auto", "llm", "human")
 
 # Hard flags; any one blocks AUTO_SAME.
 C_TITLE = "C_TITLE"
@@ -57,7 +56,6 @@ C_DOI_SUSPECT = "C_DOI_SUSPECT"
 C_JUNK = "C_JUNK"
 C_VOLUME = "C_VOLUME"
 GENERIC = "GENERIC"  # generic-title stoplist -> review
-HARD_FLAGS = (C_TITLE, C_AUTHOR, C_YEAR, C_DOI, C_DOI_SUSPECT, C_JUNK, C_VOLUME, GENERIC)
 FORCE_REVIEW_FLAGS = {C_DOI_SUSPECT, C_VOLUME, GENERIC}
 
 C_TITLE_SIM = 0.50  # below this (and no prefix containment) -> C_TITLE; both titles non-empty only
