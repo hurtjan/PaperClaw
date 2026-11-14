@@ -4102,12 +4102,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @classmethod
     def _wire_size(cls, result: Any) -> int:
-        if isinstance(result, str):
-            return len(result)
-        if isinstance(result, dict) and isinstance(result.get("first_read"), str):
-            rest = {k: v for k, v in result.items() if k != "first_read"}
-            return cls._size(rest) + 1 + len(result["first_read"])
-        return cls._size(result)
+        return len(cls.wire(result))
 
     @staticmethod
     def wire(result: Any) -> str:
@@ -4331,31 +4326,171 @@ class IngestService(ServerModeMixin, RerunMixin):
             header += " payload_truncated"
         return "\n".join([header, body, *rows])
 
+    @staticmethod
+    def _task_row(database: Any, task_id: str, *columns: str) -> dict[str, Any] | None:
+        row = database.execute(
+            f"SELECT {', '.join(columns)} FROM tasks WHERE task_id = ?", [task_id]
+        ).fetchone()
+        return None if row is None else dict(zip(columns, row, strict=True))
+
+    def _task_source(
+        self, revision_id: str, kind: str, input_artifact: str | None, scope_value: Any
+    ) -> tuple[str, list[Any], list[dict[str, int]]]:
+        """Paper text of a task, its line units and its stored scope (the whole
+        text when none is stored)."""
+        paper_text = self.store.read_text(
+            revision_id, input_artifact or _STAGE_ARTIFACTS[kind][0]
+        )
+        units = addressed_units(paper_text)
+        scope = self._json_value(scope_value) or [{"start": 1, "end": len(units)}]
+        return paper_text, units, scope
+
+    def _previous_diagnostics(
+        self, database: Any, task_id: str
+    ) -> list[dict[str, Any]] | None:
+        """Diagnostics of the last real attempt (not a release, decline or reopen)."""
+        row = database.execute(
+            "SELECT diagnostics FROM task_submissions WHERE task_id = ? AND outcome NOT IN ('released_on_report', 'declined_cannot_complete', 'declined_not_a_paper', 'reopened') ORDER BY attempt DESC, created_at DESC LIMIT 1",
+            [task_id],
+        ).fetchone()
+        return None if row is None else self._json_value(row[0])
+
+    def _claim(
+        self, database: Any, task_id: str, task: dict[str, Any], reopened: bool, input_text: str
+    ) -> dict[str, Any]:
+        """Open (or keep, for a reopened task) the claim; returns the reply's lease fields."""
+        if reopened:
+            token, expires = task["claim_token"], task["lease_expires_at"]
+        else:
+            self.note_host_get_task(database, task_id)
+            token = secrets.token_urlsafe(32)
+            now = _utcnow()
+            expires = now + timedelta(seconds=self.settings.task_lease_seconds)
+            database.execute(
+                "UPDATE tasks SET state = 'running', input_sha256 = ?, claim_token = ?, claimed_at = ?, lease_expires_at = ?, offered_at = NULL WHERE task_id = ?",
+                [sha256(input_text.encode()), token, now, expires, task_id],
+            )
+        return {
+            "claim_token": token,
+            "lease_expires_at": _timestamp(expires),
+            "lease_seconds": self.settings.task_lease_seconds,
+            "lease_left": max(int((expires - _utcnow()).total_seconds()), 0),
+        }
+
+    @staticmethod
+    def _bibliography_lines(region: dict[str, Any]) -> tuple[int, int]:
+        return (
+            int((region.get("start_unit") or region["heading_unit"])[1:]),
+            int(region["content_end"][1:]),
+        )
+
+    def _add_citations_payload(self, result: dict[str, Any], revision_id: str) -> None:
+        """The bibliography the citations worker marks: inline, or paged by region
+        when it would take more than half the reply."""
+        bibliography = json.loads(
+            self.store.read_text(revision_id, "bibliography.records.json")
+        )
+        regions = json.loads(
+            self.store.read_text(revision_id, "structure.records.json")
+        )["bibliographies"]
+        several = len(regions) > 1
+        bounds = [self._bibliography_lines(region) for region in regions]
+        references = [
+            {
+                "id": reference["handle"],
+                "printed_text": reference["printed_text"],
+                **({"region_id": reference.get("region_id")} if several else {}),
+            }
+            for reference in bibliography["references"]
+        ]
+        kind = bibliography["bibliography_type"]["resolved"]
+        result["bibliography"] = {"type": kind, "references": references}
+        if several:
+            result["bibliography"]["regions"] = [
+                {
+                    "region_id": region["region_id"],
+                    "heading": region.get("heading"),
+                    "start_line": start,
+                    "end_line": end,
+                }
+                for region, (start, end) in zip(regions, bounds, strict=True)
+            ]
+        if self._size(result) > int(self.settings.max_task_payload_chars * 0.5):
+            ref_ids = [reference["id"] for reference in references]
+            result["bibliography"] = {
+                "type": kind,
+                "paged": True,
+                "reference_count": len(ref_ids),
+                "ids_in_order": ref_ids,
+                "regions": [
+                    {"start_line": start, "end_line": end} for start, end in bounds
+                ],
+                "read": (
+                    "The reference list is too long to inline. Read the "
+                    "regions with read_task_lines (up to "
+                    f"{self.settings.max_parallel_pages} calls in parallel in "
+                    "one turn, each reply holds the full text); the "
+                    "Nth <pc-bib> element is the reference at position N in "
+                    "`ids_in_order`: cite those ids (the id printed in the "
+                    "text may differ). Context-only: mark only inside "
+                    "allowed_ranges."
+                ),
+            }
+
+    def _add_structured_payload(
+        self,
+        result: dict[str, Any],
+        revision_id: str,
+        stage: str,
+        kind: str,
+        raw_scope: list[dict[str, int]],
+        scope: list[dict[str, int]],
+        version: int,
+    ) -> tuple[dict[str, Any], tuple[int, int, dict[str, Any] | None] | None]:
+        """Assignment of a citation_contexts/summaries task, inline or paged;
+        returns its ids and the window of `first_read` (None: no first read)."""
+        assignment = self._structured_assignment(revision_id, stage, raw_scope)
+        ids = _assignment_ids(assignment)
+        if not self._assignment_paged(assignment, version, ids):
+            result["assignment"] = _view_assignment(assignment, version, ids)
+            whole = (scope[0]["start"], scope[-1]["end"], None)
+            return ids, whole if kind == "summaries" else None
+        pages = self._plan_pages(assignment, scope, version, ids)
+        result["assignment"] = {
+            "kind": assignment["kind"],
+            "paged": True,
+            "item_count": len(assignment[self._items_key(assignment)]),
+            "pages": pages,
+        }
+        result["instructions"] = _PAGED_ASSIGNMENT_RULE + "\n\n" + result["instructions"]
+        result["next"]["action"] = "read_assignment_pages"
+        if not pages:
+            return ids, None
+        return ids, (pages[0]["start_line"], pages[0]["end_line"], assignment)
+
     @_traced
     @_capped
     def get_task(self, task_id: str) -> dict[str, Any]:
         with self._database() as database:
-            row = database.execute(
-                """SELECT revision_id, stage, state, attempts, max_attempts,
-                          input_artifact, dependency_task_id, phase,
-                          scope_ranges, accepted_content, warning_count,
-                          claim_token, lease_expires_at, last_error_key
-                   FROM tasks WHERE task_id = ?""",
-                [task_id],
-            ).fetchone()
+            task = self._task_row(
+                database, task_id, "revision_id", "stage", "state", "attempts",
+                "max_attempts", "input_artifact", "dependency_task_id", "phase",
+                "scope_ranges", "accepted_content", "warning_count", "claim_token",
+                "lease_expires_at", "last_error_key",
+            )
             # A rejected submission keeps its claim open (running, same token);
             # a repeated get_task then returns that same claim unchanged.
             reopened = (
-                row is not None
-                and row[2] == "running"
-                and row[3] < row[4]
-                and bool(row[11])
-                and row[12] is not None
-                and row[12] > _utcnow()
-                and bool(row[13])
+                task is not None
+                and task["state"] == "running"
+                and task["attempts"] < task["max_attempts"]
+                and bool(task["claim_token"])
+                and task["lease_expires_at"] is not None
+                and task["lease_expires_at"] > _utcnow()
+                and bool(task["last_error_key"])
             )
-            if row is None or row[3] >= row[4] or (
-                row[2] not in {"pending", "retry_required"} and not reopened
+            if task is None or task["attempts"] >= task["max_attempts"] or (
+                task["state"] not in {"pending", "retry_required"} and not reopened
             ):
                 return {
                     "error": "task_unavailable",
@@ -4364,248 +4499,122 @@ class IngestService(ServerModeMixin, RerunMixin):
                         "instructions": "Call ingest_status or ingest_resume through the coordinator. Do not reset the task or reuse a stale token.",
                     },
                 }
-            (
-                revision_id,
-                stage,
-                _,
-                attempts,
-                maximum,
-                input_artifact,
-                dependency_id,
-                phase,
-                scope_value,
-                accepted_content,
-                warning_count,
-                open_token,
-                open_expires,
-                _,
-            ) = row
-            if dependency_id is not None:
+            if task["dependency_task_id"] is not None:
                 parent = database.execute(
                     "SELECT state FROM tasks WHERE task_id = ?",
-                    [dependency_id],
+                    [task["dependency_task_id"]],
                 ).fetchone()
                 if parent is None or parent[0] not in {
                     "accepted",
                     "accepted_with_warnings",
                 }:
                     return {"error": "task_unavailable"}
+            stage, revision_id = task["stage"], task["revision_id"]
             kind = self._stage_kind(stage)
             if kind == "identity_review":
-                return self._identity_get_task(
-                    database, task_id,
-                    (revision_id, stage, attempts, maximum, reopened, open_token, open_expires),
-                )
-            paper_text = self.store.read_text(
-                revision_id,
-                input_artifact or _STAGE_ARTIFACTS[kind][0],
+                return self._identity_get_task(database, task_id, task, reopened)
+            paper_text, units, raw_scope = self._task_source(
+                revision_id, kind, task["input_artifact"], task["scope_ranges"]
             )
-            units = addressed_units(paper_text)
-            scope = (
-                json.loads(scope_value)
-                if isinstance(scope_value, str)
-                else scope_value
-            ) or [{"start": 1, "end": len(units)}]
-            previous = database.execute(
-                "SELECT diagnostics FROM task_submissions WHERE task_id = ? AND outcome NOT IN ('released_on_report', 'declined_cannot_complete', 'declined_not_a_paper', 'reopened') ORDER BY attempt DESC, created_at DESC LIMIT 1",
-                [task_id],
-            ).fetchone()
-            prior = None
-            if previous is not None:
-                diagnostics = (
-                    json.loads(previous[0])
-                    if isinstance(previous[0], str)
-                    else previous[0]
-                )
-                prior = {
-                    "diagnostics": _compact_diagnostics(
-                        _worker_diagnostics(
-                            diagnostics,
-                            units,
-                            can_retry=True,
-                            atomic_structure=kind == "structure",
-                            structured=kind in {"citation_contexts", "summaries"},
-                            decision_lines=kind == "matching",
-                        )
-                    )
-                }
-            if not reopened:
-                self.note_host_get_task(database, task_id)
-            if reopened:
-                token, expires = open_token, open_expires
-            else:
-                token = secrets.token_urlsafe(32)
-                now = _utcnow()
-                expires = now + timedelta(
-                    seconds=self.settings.task_lease_seconds
-                )
-                database.execute(
-                    "UPDATE tasks SET state = 'running', input_sha256 = ?, claim_token = ?, claimed_at = ?, lease_expires_at = ?, offered_at = NULL WHERE task_id = ?",
-                    [sha256(paper_text.encode()), token, now, expires, task_id],
-                )
+            previous = self._previous_diagnostics(database, task_id)
+            claim = self._claim(database, task_id, task, reopened, paper_text)
             version = self._format_of(database, task_id)
-            raw_scope = scope
-            scope = _merge_ranges(scope)
-            ids: dict[str, Any] = {}
-            instructions = self._prompt(stage, phase)
-            if kind == "citation_contexts" and version < 2:
-                instructions = _LEGACY_FORMAT_NOTE + "\n\n" + instructions
-            result: dict[str, Any] = {
-                "task_id": task_id,
-                "stage": kind,
-                "phase": phase,
-                "attempt": attempts + 1,
-                "max_attempts": maximum,
-                "claim_token": token,
-                "lease_expires_at": _timestamp(expires),
-                "lease_seconds": self.settings.task_lease_seconds,
-                "lease_left": max(int((expires - _utcnow()).total_seconds()), 0),
-                "instructions": instructions,
-                "source": {
-                    "line_count": len(units),
-                    "allowed_ranges": [
-                        {
-                            "start_line": item["start"],
-                            "end_line": item["end"],
-                        }
-                        for item in scope
-                    ],
-                },
-                "response_format": (
-                    "json_object"
-                    if kind in {"citation_contexts", "summaries"}
-                    else "decision_lines"
-                    if kind == "matching"
-                    else "anchored_pc_markup_fragments"
-                ),
-                "next": {"action": "read_source_ranges"},
+            matching = (
+                self._matching_payload(database, revision_id, stage)
+                if kind == "matching"
+                else None
+            )
+        return self._task_reply(
+            task_id, task, claim, version, paper_text, units, raw_scope, previous, matching
+        )
+
+    def _task_reply(
+        self,
+        task_id: str,
+        task: dict[str, Any],
+        claim: dict[str, Any],
+        version: int,
+        paper_text: str,
+        units: list[Any],
+        raw_scope: list[dict[str, int]],
+        previous: list[dict[str, Any]] | None,
+        matching: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """get_task reply from plain data (files and CPU, no database)."""
+        stage, phase, revision_id = task["stage"], task["phase"], task["revision_id"]
+        kind = self._stage_kind(stage)
+        scope = _merge_ranges(raw_scope)
+        instructions = self._prompt(stage, phase)
+        if kind == "citation_contexts" and version < 2:
+            instructions = _LEGACY_FORMAT_NOTE + "\n\n" + instructions
+        result: dict[str, Any] = {
+            "task_id": task_id,
+            "stage": kind,
+            "phase": phase,
+            "attempt": task["attempts"] + 1,
+            "max_attempts": task["max_attempts"],
+            **claim,
+            "instructions": instructions,
+            "source": {
+                "line_count": len(units),
+                "allowed_ranges": [
+                    {"start_line": item["start"], "end_line": item["end"]}
+                    for item in scope
+                ],
+            },
+            "response_format": (
+                "json_object"
+                if kind in _STRUCTURED_KINDS
+                else "decision_lines"
+                if kind == "matching"
+                else "anchored_pc_markup_fragments"
+            ),
+            "next": {"action": "read_source_ranges"},
+        }
+        if kind not in _STANDARD_TIER_KINDS:
+            fragments = len(split_fragments(task["accepted_content"] or ""))
+            if fragments:
+                result["accepted_fragment_count"] = fragments
+        if task["warning_count"]:
+            result["warning_count"] = task["warning_count"]
+        if previous is not None:
+            result["previous_attempt"] = {
+                "diagnostics": _compact_diagnostics(
+                    _worker_diagnostics(
+                        previous,
+                        units,
+                        can_retry=True,
+                        atomic_structure=kind == "structure",
+                        structured=kind in _STRUCTURED_KINDS,
+                        decision_lines=kind == "matching",
+                    )
+                )
             }
-            if kind not in _STANDARD_TIER_KINDS:
-                fragments = len(split_fragments(accepted_content or ""))
-                if fragments:
-                    result["accepted_fragment_count"] = fragments
-            if warning_count:
-                result["warning_count"] = warning_count
-            if prior is not None:
-                result["previous_attempt"] = prior
-            first_window: tuple[int, int, dict[str, Any] | None] | None = None
-            if kind == "citations":
-                bibliography = json.loads(
-                    self.store.read_text(
-                        revision_id,
-                        "bibliography.records.json",
-                    )
+        ids: dict[str, Any] = {}
+        window: tuple[int, int, dict[str, Any] | None] | None = (
+            scope[0]["start"], scope[-1]["end"], None
+        )
+        if kind == "citations":
+            self._add_citations_payload(result, revision_id)
+        elif kind == "matching":
+            result.update(matching or {})
+        elif kind in _STRUCTURED_KINDS:
+            ids, window = self._add_structured_payload(
+                result, revision_id, stage, kind, raw_scope, scope, version
+            )
+        if window is not None:
+            lines = paper_text.removesuffix("\n").split("\n")
+            remaining = (
+                self.settings.max_task_payload_chars - self._size(result) - 40
+            )
+            if remaining >= 1500:
+                result["first_read"] = self._render_read(
+                    task_id, version, scope, lines, window[2], ids,
+                    window[0], window[1], cap=remaining,
                 )
-                structure = json.loads(
-                    self.store.read_text(revision_id, "structure.records.json")
-                )
-                several = len(structure["bibliographies"]) > 1
-                result["bibliography"] = {
-                    "type": bibliography["bibliography_type"]["resolved"],
-                    "references": [
-                        {
-                            "id": reference["handle"],
-                            "printed_text": reference["printed_text"],
-                            **(
-                                {"region_id": reference.get("region_id")}
-                                if several
-                                else {}
-                            ),
-                        }
-                        for reference in bibliography["references"]
-                    ],
-                }
-                if several:
-                    result["bibliography"]["regions"] = [
-                        {
-                            "region_id": region["region_id"],
-                            "heading": region.get("heading"),
-                            "start_line": int(
-                                (
-                                    region.get("start_unit")
-                                    or region["heading_unit"]
-                                )[1:]
-                            ),
-                            "end_line": int(region["content_end"][1:]),
-                        }
-                        for region in structure["bibliographies"]
-                    ]
-                if self._size(result) > int(
-                    self.settings.max_task_payload_chars * 0.5
-                ):
-                    regions = [
-                        {
-                            "start_line": int(
-                                (r.get("start_unit") or r["heading_unit"])[1:]
-                            ),
-                            "end_line": int(r["content_end"][1:]),
-                        }
-                        for r in structure["bibliographies"]
-                    ]
-                    ref_ids = [r["id"] for r in result["bibliography"]["references"]]
-                    count = len(ref_ids)
-                    result["bibliography"] = {
-                        "type": result["bibliography"]["type"],
-                        "paged": True,
-                        "reference_count": count,
-                        "ids_in_order": ref_ids,
-                        "regions": regions,
-                        "read": (
-                            "The reference list is too long to inline. Read the "
-                            "regions with read_task_lines (up to "
-                            f"{self.settings.max_parallel_pages} calls in parallel in "
-                            "one turn, each reply holds the full text); the "
-                            "Nth <pc-bib> element is the reference at position N in "
-                            "`ids_in_order`: cite those ids (the id printed in the "
-                            "text may differ). Context-only: mark only inside "
-                            "allowed_ranges."
-                        ),
-                    }
-            elif kind == "matching":
-                result.update(
-                    self._matching_payload(database, revision_id, stage)
-                )
-            elif kind in {"citation_contexts", "summaries"}:
-                assignment = self._structured_assignment(
-                    revision_id,
-                    stage,
-                    raw_scope,
-                )
-                ids = _assignment_ids(assignment)
-                if self._assignment_paged(assignment, version, ids):
-                    pages = self._plan_pages(assignment, scope, version, ids)
-                    key = self._items_key(assignment)
-                    result["assignment"] = {
-                        "kind": assignment["kind"],
-                        "paged": True,
-                        "item_count": len(assignment[key]),
-                        "pages": pages,
-                    }
-                    result["instructions"] = (
-                        _PAGED_ASSIGNMENT_RULE + "\n\n" + result["instructions"]
-                    )
-                    result["next"]["action"] = "read_assignment_pages"
-                    if pages:
-                        first_window = (pages[0]["start_line"], pages[0]["end_line"], assignment)
-                else:
-                    result["assignment"] = _view_assignment(assignment, version, ids)
-                    if kind == "summaries":
-                        first_window = (scope[0]["start"], scope[-1]["end"], None)
-            if kind not in {"citation_contexts", "summaries"}:
-                first_window = (scope[0]["start"], scope[-1]["end"], None)
-            if first_window is not None:
-                lines = paper_text.removesuffix("\n").split("\n")
-                remaining = (
-                    self.settings.max_task_payload_chars - self._size(result) - 40
-                )
-                if remaining >= 1500:
-                    result["first_read"] = self._render_read(
-                        task_id, version, scope, lines, first_window[2], ids,
-                        first_window[0], first_window[1], cap=remaining,
-                    )
-                else:
-                    result["omitted"] = ["first_read"]
-            return result
+            else:
+                result["omitted"] = ["first_read"]
+        return result
 
     @_traced
     @_capped
@@ -4664,71 +4673,74 @@ class IngestService(ServerModeMixin, RerunMixin):
     ) -> str | dict[str, Any]:
         """Return an exact bounded range only to the current, unexpired claim."""
         with self._database() as database:
-            row = database.execute(
-                """SELECT revision_id, stage, input_artifact, state,
-                          claim_token, lease_expires_at, scope_ranges
-                   FROM tasks WHERE task_id = ?""",
-                [task_id],
-            ).fetchone()
-            if row is None or not self._valid_claim(*row[3:6], claim_token):
+            task = self._task_row(
+                database, task_id, "revision_id", "stage", "input_artifact", "state",
+                "claim_token", "lease_expires_at", "scope_ranges",
+            )
+            if task is None or not self._valid_claim(
+                task["state"], task["claim_token"], task["lease_expires_at"], claim_token
+            ):
                 return self._stale_claim(task_id)
             left = self._renew_claim(task_id, claim_token, database)
-            revision_id, stage, input_artifact = row[:3]
-            kind = self._stage_kind(stage)
-            paper_text = self.store.read_text(
-                revision_id,
-                input_artifact or _STAGE_ARTIFACTS[kind][0],
-            )
-            units = addressed_units(paper_text)
-            scope_value = row[6]
-            scope = (
-                json.loads(scope_value)
-                if isinstance(scope_value, str)
-                else scope_value
-            ) or [{"start": 1, "end": len(units)}]
-            raw_scope = scope
-            scope = _merge_ranges(scope)
-
-            if start_line < 1 or end_line < start_line or end_line > len(units):
-                return {
-                    "error": "invalid_line_range",
-                    "message": (
-                        f"Rejected read L{start_line}-L{end_line}: lines must lie "
-                        f"within 1..{len(units)}. Replies are cut to fit the size "
-                        "cap: continue from `next=`."
-                    ),
-                    "requested": {
-                        "start_line": start_line,
-                        "end_line": end_line,
-                    },
-                    "line_count": len(units),
-                    "allowed_ranges": [
-                        {"start_line": r["start"], "end_line": r["end"]} for r in scope
-                    ],
-                }
-            outside = any(
-                not any(r["start"] <= n <= r["end"] for r in scope)
-                for n in range(start_line, end_line + 1)
-            )
-            read_scope = [{"start": 1, "end": len(units)}]
-            lines = paper_text.removesuffix("\n").split("\n")
             version = self._format_of(database, task_id)
-            assignment = None
-            ids: dict[str, Any] = {}
-            if kind in _STRUCTURED_KINDS:
-                full = self._structured_assignment(revision_id, stage, raw_scope)
-                ids = _assignment_ids(full)
-                if self._assignment_paged(full, version, ids):
-                    assignment = full
-            reply = self._render_read(
-                task_id, version, read_scope, lines, assignment, ids, start_line, end_line
-            )
-            head, sep, rest = reply.partition("\n")
-            if left is not None:
-                head += f" lease_left={left}"
-            if outside:
-                head += " context-only"
-            return head + sep + rest
+        return self._read_reply(task_id, task, version, left, start_line, end_line)
+
+    def _read_reply(
+        self,
+        task_id: str,
+        task: dict[str, Any],
+        version: int,
+        left: int | None,
+        start_line: int,
+        end_line: int,
+    ) -> str | dict[str, Any]:
+        """read_task_lines reply for a verified claim (files and CPU, no database)."""
+        revision_id, stage = task["revision_id"], task["stage"]
+        kind = self._stage_kind(stage)
+        paper_text, units, raw_scope = self._task_source(
+            revision_id, kind, task["input_artifact"], task["scope_ranges"]
+        )
+        scope = _merge_ranges(raw_scope)
+
+        if start_line < 1 or end_line < start_line or end_line > len(units):
+            return {
+                "error": "invalid_line_range",
+                "message": (
+                    f"Rejected read L{start_line}-L{end_line}: lines must lie "
+                    f"within 1..{len(units)}. Replies are cut to fit the size "
+                    "cap: continue from `next=`."
+                ),
+                "requested": {
+                    "start_line": start_line,
+                    "end_line": end_line,
+                },
+                "line_count": len(units),
+                "allowed_ranges": [
+                    {"start_line": r["start"], "end_line": r["end"]} for r in scope
+                ],
+            }
+        outside = any(
+            not any(r["start"] <= n <= r["end"] for r in scope)
+            for n in range(start_line, end_line + 1)
+        )
+        read_scope = [{"start": 1, "end": len(units)}]
+        lines = paper_text.removesuffix("\n").split("\n")
+        assignment = None
+        ids: dict[str, Any] = {}
+        if kind in _STRUCTURED_KINDS:
+            full = self._structured_assignment(revision_id, stage, raw_scope)
+            ids = _assignment_ids(full)
+            if self._assignment_paged(full, version, ids):
+                assignment = full
+        reply = self._render_read(
+            task_id, version, read_scope, lines, assignment, ids, start_line, end_line
+        )
+        head, sep, rest = reply.partition("\n")
+        if left is not None:
+            head += f" lease_left={left}"
+        if outside:
+            head += " context-only"
+        return head + sep + rest
 
     @staticmethod
     def _apply_summary_patch(database: Any, task_id: str, content: str) -> str:
@@ -5363,50 +5375,67 @@ class IngestService(ServerModeMixin, RerunMixin):
                 results[pub] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         return {"results": results}
 
-    def identity_review(
-        self, dry_run: bool = True, dispatch: str = "host", autopilot: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        """Dry run: band/queue report, writes nothing. Otherwise start the
-        maintenance run: store candidates and auto decisions, one task per
-        20 llm-queue pairs."""
-        from . import identity_review as ir
+    @staticmethod
+    def _identity_report(items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Band/queue/route/flag counts of the collected candidate pairs."""
+        from collections import Counter
 
-        policy = self._ap_policy_arg(autopilot, dispatch) if not dry_run else None
-        if not self.settings.corpus_database.exists():
-            raise ValidationError("no corpus database")
-        with self._corpus()._read_connection() as connection:
-            items = list(ir.collect_candidates(connection))
-        queues: dict[str, int] = {}
-        bands: dict[str, int] = {}
-        routes: dict[str, int] = {}
-        flags: dict[str, int] = {}
-        for item in items:
-            queues[item["queue"]] = queues.get(item["queue"], 0) + 1
-            bands[item["band"]] = bands.get(item["band"], 0) + 1
-            routes[item["route"]] = routes.get(item["route"], 0) + 1
-            for flag in item.get("flags") or ():
-                flags[flag] = flags.get(flag, 0) + 1
-        llm = [item for item in items if item["queue"] == "llm"]
-        report = {
+        flags = Counter(flag for item in items for flag in item.get("flags") or ())
+        llm = sum(1 for item in items if item["queue"] == "llm")
+        return {
             "pairs": len(items),
-            "queues": queues,
-            "bands": bands,
-            "routes": routes,
-            "flags": flags,
+            "queues": dict(Counter(item["queue"] for item in items)),
+            "bands": dict(Counter(item["band"] for item in items)),
+            "routes": dict(Counter(item["route"] for item in items)),
+            "flags": dict(flags),
             "escalate_if_not_same": sum(1 for i in items if i.get("escalate_if_not_same")),
             "high_impact": sum(1 for i in items if i.get("high_impact")),
-            "llm_tasks": -(-len(llm) // _IDENTITY_SHARD),
+            "llm_tasks": -(-llm // _IDENTITY_SHARD),
         }
-        if dry_run:
-            report["dry_run"] = True
-            return report
-        if not items:
-            return {**report, "run_id": None, "next": "nothing to review"}
+
+    def _store_identity_candidate(
+        self, database: Any, revision_id: str, item: dict[str, Any]
+    ) -> None:
+        """Candidate pair plus, for the auto queue, its automatic decision."""
+        a, b = item["a"], item["b"]
+        database.execute(
+            """INSERT INTO identity_candidates(revision_id, pair_id, a, b, route,
+                   band, queue, features, flags, sides, high_impact, escalate_if_not_same)
+               VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON),
+                       CAST(? AS JSON), CAST(? AS JSON), ?)""",
+            [
+                revision_id, item["pair_id"], self._identity_key(a), self._identity_key(b),
+                item["route"], item["band"], item["queue"],
+                json.dumps(item.get("features") or {}, default=str),
+                json.dumps(list(item.get("flags") or ())),
+                json.dumps({"a": a, "b": b} if isinstance(a, dict) else {}, default=str),
+                json.dumps(list(item.get("high_impact") or ())),
+                bool(item.get("escalate_if_not_same")),
+            ],
+        )
+        auto = item.get("auto_decision")
+        if item["queue"] == "auto" and auto:
+            self._store_identity_decision(
+                database, revision_id, item["pair_id"], auto["decision"],
+                auto.get("confidence"), auto.get("reason"), "auto",
+            )
+
+    def _create_identity_run(
+        self, items: list[dict[str, Any]], policy: Any
+    ) -> tuple[str, str]:
+        """Maintenance run with a fake source and revision, the candidates and
+        automatic decisions, and one task per _IDENTITY_SHARD llm-queue pairs."""
+        from . import identity_review as ir
+
         token = self._identifier("im")[3:]
         run_id = "run_" + token
         revision_id = "rev_maint_identity_" + token
-        batch_id = "identity_" + run_id
         prompt_sha = sha256(self._prompt("identity_review").encode())
+        llm = [item for item in items if item["queue"] == "llm"]
+        shards = [
+            ir.build_payload(llm[first : first + _IDENTITY_SHARD], with_text=False)[1]
+            for first in range(0, len(llm), _IDENTITY_SHARD)
+        ]
         with self._database() as database:
             source_id = "src_maint_identity_" + token
             database.execute(
@@ -5425,32 +5454,9 @@ class IngestService(ServerModeMixin, RerunMixin):
             if policy is not None:
                 self.ap_store_policy(database, run_id, policy)
             for item in items:
-                a, b = item["a"], item["b"]
-                database.execute(
-                    """INSERT INTO identity_candidates(revision_id, pair_id, a, b, route,
-                           band, queue, features, flags, sides, high_impact, escalate_if_not_same)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON),
-                               CAST(? AS JSON), CAST(? AS JSON), ?)""",
-                    [
-                        revision_id, item["pair_id"], self._identity_key(a), self._identity_key(b),
-                        item["route"], item["band"], item["queue"],
-                        json.dumps(item.get("features") or {}, default=str),
-                        json.dumps(list(item.get("flags") or ())),
-                        json.dumps({"a": a, "b": b} if isinstance(a, dict) else {}, default=str),
-                        json.dumps(list(item.get("high_impact") or ())),
-                        bool(item.get("escalate_if_not_same")),
-                    ],
-                )
-                auto = item.get("auto_decision")
-                if item["queue"] == "auto" and auto:
-                    database.execute(
-                        """INSERT INTO identity_decisions(revision_id, pair_id, decision,
-                               confidence, reason, origin) VALUES (?, ?, ?, ?, ?, 'auto')""",
-                        [revision_id, item["pair_id"], auto["decision"],
-                         auto.get("confidence"), auto.get("reason")],
-                    )
-            for first in range(0, len(llm), _IDENTITY_SHARD):
-                stage = f"identity_review:{first // _IDENTITY_SHARD + 1:04d}"
+                self._store_identity_candidate(database, revision_id, item)
+            for number, handles in enumerate(shards, 1):
+                stage = f"identity_review:{number:04d}"
                 task_id = self._task_id(database)
                 database.execute(
                     """INSERT INTO tasks(task_id, revision_id, stage, state, max_attempts,
@@ -5461,19 +5467,39 @@ class IngestService(ServerModeMixin, RerunMixin):
                 database.execute(
                     "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)", [run_id, task_id]
                 )
-                shard = llm[first : first + _IDENTITY_SHARD]
-                _, handles = ir.build_payload(shard, with_text=False)
                 for ordinal, (handle, pair_id) in enumerate(handles.items()):
                     database.execute(
                         """INSERT INTO identity_assignments(revision_id, stage, pair_id, handle, ordinal)
                            VALUES (?, ?, ?, ?, ?)""",
                         [revision_id, stage, pair_id, handle, ordinal],
                     )
+        return run_id, revision_id
+
+    def identity_review(
+        self, dry_run: bool = True, dispatch: str = "host", autopilot: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Dry run: band/queue report, writes nothing. Otherwise start the
+        maintenance run: store candidates and auto decisions, one task per
+        20 llm-queue pairs."""
+        from . import identity_review as ir
+
+        policy = self._ap_policy_arg(autopilot, dispatch) if not dry_run else None
+        if not self.settings.corpus_database.exists():
+            raise ValidationError("no corpus database")
+        with self._corpus()._read_connection() as connection:
+            items = list(ir.collect_candidates(connection))
+        report = self._identity_report(items)
+        if dry_run:
+            report["dry_run"] = True
+            return report
+        if not items:
+            return {**report, "run_id": None, "next": "nothing to review"}
+        run_id, revision_id = self._create_identity_run(items, policy)
         reply: dict[str, Any] = {
             **report,
             "run_id": run_id,
             "revision_id": revision_id,
-            "batch_id": batch_id,
+            "batch_id": "identity_" + run_id,
         }
         if dispatch == "server":
             self.register_server_run(run_id)
@@ -5488,6 +5514,33 @@ class IngestService(ServerModeMixin, RerunMixin):
             self.set_run_mode(run_id, "host")
             reply["next"] = "host dispatch: ingest_status(run_id) lists ready tasks (stage identity_review)"
         return reply
+
+    @staticmethod
+    def _store_identity_decision(
+        database: Any, revision_id: str, pair_id: str, decision: str,
+        confidence: str | None, reason: str | None, origin: str, *, protect_manual: bool = False,
+    ) -> None:
+        """Insert or replace a pair's decision; `protect_manual` leaves a manual one alone."""
+        database.execute(
+            """INSERT INTO identity_decisions(revision_id, pair_id, decision, confidence,
+                   reason, origin) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT (revision_id, pair_id) DO UPDATE SET decision = excluded.decision,
+                   confidence = excluded.confidence, reason = excluded.reason,
+                   origin = excluded.origin, created_at = now()"""
+            + (" WHERE identity_decisions.origin <> 'manual'" if protect_manual else ""),
+            [revision_id, pair_id, decision, confidence, reason, origin],
+        )
+
+    @staticmethod
+    def _identity_decided(database: Any, revision_id: str) -> dict[str, tuple[Any, ...]]:
+        """pair_id -> (decision, confidence, reason, origin) of the stored decisions."""
+        return {
+            row[0]: row[1:]
+            for row in database.execute(
+                "SELECT pair_id, decision, confidence, reason, origin FROM identity_decisions WHERE revision_id = ?",
+                [revision_id],
+            ).fetchall()
+        }
 
     def _identity_pairs(
         self, database: Any, revision_id: str, stage: str | None = None
@@ -5534,36 +5587,21 @@ class IngestService(ServerModeMixin, RerunMixin):
                 row["at"] = row.pop("line")
         return _compact_diagnostics(rows)
 
-    def _identity_get_task(self, database: Any, task_id: str, row: tuple[Any, ...]) -> dict[str, Any]:
+    def _identity_get_task(
+        self, database: Any, task_id: str, task: dict[str, Any], reopened: bool
+    ) -> dict[str, Any]:
         from . import identity_review as ir
 
-        revision_id, stage, attempts, maximum, reopened, open_token, open_expires = row
-        pairs = self._identity_pairs(database, revision_id, stage)
+        stage = task["stage"]
+        pairs = self._identity_pairs(database, task["revision_id"], stage)
         text, _ = ir.build_payload(pairs, with_text=True)
-        previous = database.execute(
-            "SELECT diagnostics FROM task_submissions WHERE task_id = ? AND outcome NOT IN ('released_on_report', 'declined_cannot_complete', 'reopened') ORDER BY attempt DESC, created_at DESC LIMIT 1",
-            [task_id],
-        ).fetchone()
-        if reopened:
-            token, expires = open_token, open_expires
-        else:
-            self.note_host_get_task(database, task_id)
-            token = secrets.token_urlsafe(32)
-            now = _utcnow()
-            expires = now + timedelta(seconds=self.settings.task_lease_seconds)
-            database.execute(
-                "UPDATE tasks SET state = 'running', input_sha256 = ?, claim_token = ?, claimed_at = ?, lease_expires_at = ?, offered_at = NULL WHERE task_id = ?",
-                [sha256(text.encode()), token, now, expires, task_id],
-            )
+        previous = self._previous_diagnostics(database, task_id)
         result: dict[str, Any] = {
             "task_id": task_id,
             "stage": "identity_review",
-            "attempt": attempts + 1,
-            "max_attempts": maximum,
-            "claim_token": token,
-            "lease_expires_at": _timestamp(expires),
-            "lease_seconds": self.settings.task_lease_seconds,
-            "lease_left": max(int((expires - _utcnow()).total_seconds()), 0),
+            "attempt": task["attempts"] + 1,
+            "max_attempts": task["max_attempts"],
+            **self._claim(database, task_id, task, reopened, text),
             "instructions": self._prompt(stage),
             "response_format": "decision_lines",
             "handles": [p["handle"] for p in pairs],
@@ -5571,9 +5609,8 @@ class IngestService(ServerModeMixin, RerunMixin):
             "next": {"action": "submit_decision_lines"},
         }
         if previous is not None:
-            diagnostics = self._json_value(previous[0])
             result["previous_attempt"] = {
-                "diagnostics": self._identity_diagnostics(diagnostics, can_retry=True)
+                "diagnostics": self._identity_diagnostics(previous, can_retry=True)
             }
         return result
 
@@ -5630,14 +5667,8 @@ class IngestService(ServerModeMixin, RerunMixin):
                 record = ("unsure", None, None, "degraded")
             else:
                 record = (kept["decision"], kept["confidence"], kept["reason"], "worker")
-            database.execute(
-                """INSERT INTO identity_decisions(revision_id, pair_id, decision, confidence,
-                       reason, origin) VALUES (?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (revision_id, pair_id) DO UPDATE SET decision = excluded.decision,
-                       confidence = excluded.confidence, reason = excluded.reason,
-                       origin = excluded.origin, created_at = now()
-                   WHERE identity_decisions.origin <> 'manual'""",
-                [revision_id, pair["pair_id"], *record],
+            self._store_identity_decision(
+                database, revision_id, pair["pair_id"], *record, protect_manual=True
             )
         state = "accepted_with_warnings" if degraded else "accepted"
         database.execute(
@@ -5693,25 +5724,14 @@ class IngestService(ServerModeMixin, RerunMixin):
             if not rows:
                 raise ValidationError("unknown pair_id")
             revision_id = rows[0][0]
-            database.execute(
-                """INSERT INTO identity_decisions(revision_id, pair_id, decision, confidence,
-                       reason, origin) VALUES (?, ?, ?, ?, ?, 'manual')
-                   ON CONFLICT (revision_id, pair_id) DO UPDATE SET decision = excluded.decision,
-                       confidence = excluded.confidence, reason = excluded.reason,
-                       origin = 'manual', created_at = now()""",
-                [revision_id, pair_id, decision, confidence, reason],
+            self._store_identity_decision(
+                database, revision_id, pair_id, decision, confidence, reason, "manual"
             )
         return {"pair_id": pair_id, "decision": decision, "origin": "manual"}
 
     def _identity_records(self, database: Any, revision_id: str) -> tuple[list[dict[str, Any]], list[str]]:
         """Decision records for apply plus the llm pairs still undecided."""
-        decided = {
-            row[0]: row[1:]
-            for row in database.execute(
-                "SELECT pair_id, decision, confidence, reason, origin FROM identity_decisions WHERE revision_id = ?",
-                [revision_id],
-            ).fetchall()
-        }
+        decided = self._identity_decided(database, revision_id)
         records: list[dict[str, Any]] = []
         undecided: list[str] = []
         for pair in self._identity_pairs(database, revision_id):
@@ -5767,13 +5787,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     def _identity_view(self, database: Any, revision_id: str) -> dict[str, Any]:
         """Human queue of one identity run, one compact line per pair."""
-        decided = {
-            row[0]: row[1:]
-            for row in database.execute(
-                "SELECT pair_id, decision, confidence, reason, origin FROM identity_decisions WHERE revision_id = ?",
-                [revision_id],
-            ).fetchall()
-        }
+        decided = self._identity_decided(database, revision_id)
         lines: list[str] = []
         counts: dict[str, int] = {}
         for pair in self._identity_pairs(database, revision_id):
