@@ -1,7 +1,9 @@
 # PaperClaw coordinator protocol
 
 This file is served by the paperclaw-coordinator MCP. `ingest` and
-`ingest_resume` return all of it as `coordinator_instructions`; every snapshot
+`ingest` returns all of it as `coordinator_instructions` (so does `ingest_status()`
+without a run id, and `ingest_resume(run_id, instructions=true)`; a plain resume sends
+only `next.instruction`); every snapshot
 then carries only the section for its current `next.action` as
 `next.instruction`. It is authoritative for running an ingest. Each `## `
 heading below is a section id: the ids that match a `next.action` (or a
@@ -24,15 +26,18 @@ result or a concrete host blocker:
    (until it is claimed, or an offer timeout of `PAPERCLAW_OFFER_SECONDS`,
    default 600, passes), so never expect to see it again and never wait for it
    to reappear.
-2. As soon as any worker finishes, report that worker alone with
-   `ingest_continue(run_id, worker_outcomes)` (one outcome; do not batch or wait
-   for the others) and dispatch whatever tasks it returns.
+2. Report finished workers in batches: collect the workers that have ended and
+   send their outcomes in one `ingest_continue(run_id, worker_outcomes)`
+   (do not hold finished workers back waiting for the others), then dispatch
+   whatever tasks it returns.
 3. Nothing ready and workers still running: wait for worker completion
    notifications.
 4. Nothing ready, no worker running, imports pending (`wait_for_import`): call
    `ingest_continue(run_id, [], wait_seconds=90)`; it returns as soon as a task
    is ready or work changes state, or after the timeout. Dispatch what it
    returns, or repeat.
+
+For a run started with `autopilot={...}`, follow `## Autopilot runs` instead of this loop.
 
 If you lose track of what was dispatched (context loss, interrupted session,
 a dispatch that never started), call `ingest_resume(run_id)`: it re-offers the
@@ -182,6 +187,15 @@ running a new ingestion for the current PDF. Do not resume or reuse the prior
 database, run ID, task state, or accepted artifacts. This explicit reset
 request overrides the interruption-resume rule.
 
+## failed_tasks
+
+A task that fails, declines with cannot_complete, or runs out of attempts or lease
+is accepted by the server in reduced form on the next ingest_continue or
+ingest_resume; the revision gets a review comment `failed: <reason>` (listed under
+`review[].comments`) and still reaches ready-to-finalize. Show these comments to
+the user before finalizing. If PAPERCLAW_AUTO_FINALIZE is on, ready revisions are
+finalized by the server and any failure is recorded as a comment.
+
 ## resume
 
 After interruption, call `ingest_resume(run_id)` and execute its `next`; do not
@@ -189,6 +203,11 @@ start a replacement run, reset attempts, discard accepted artifacts, or steal
 an unexpired worker lease. Resume reclaims only expired or legacy-unleased
 claims and re-offers the run's unclaimed ready tasks, so dispatch every task
 it lists in `ready_tasks`.
+
+## dispatcher_stalled
+
+The server dispatcher launches nothing. Report the digest's `dispatcher` reason to
+the user; after it is fixed call `ingest_resume(run_id, dispatch="server")`.
 
 ## delegate_ready_tasks
 
@@ -228,7 +247,7 @@ No automatic next step exists: nothing is ready, no lease is live, and nothing i
 
 ## report_completed
 
-Report that structure, bibliography, citations, citation contexts, source-grounded summaries, and reference matching were accepted and aggregated. Completion is ready-to-finalize, not corpus publication: `completed` does not mean database publication or finalization has occurred. Before any finalize_revision, show the user every entry in review: per paper, the issues that were confirmed by a worker, accepted by the server, skipped, or lost when retries ran out (confirmed concerns, server-accepted gaps, skipped stages, and work lost when retries ran out).
+Report that structure, bibliography, citations, citation contexts, source-grounded summaries, and reference matching were accepted and aggregated. Completion is ready-to-finalize, not corpus publication: `completed` does not mean database publication or finalization has occurred. Replies are trimmed (empty fields are omitted; `next.instruction` is sent in full only when `next.action` changed since the previous reply, otherwise follow the action you already have). `review` is an overview table `{cols, rows}`, one row per revision whose status, issues or comments changed since the previous reply (`ingest_resume`/`ingest_status` list all once): revision_id, status, title (<=60 chars), issue counts by resolution, probable-match count, self_match target, needs_review reason; plus `review_unchanged: <n>`. Ask for details only when you want them: `review_detail(revision_id[, task_id, code])` returns the issues grouped by (task_id, code) with merged units as ranges (`L267-L299, L301`), the matches and the comments; `full_review=true` returns every revision in that detailed form. Revisions held by auto-finalize carry a `needs_review` reason in the overview row (comment `needs_review: self_match <target>`, `needs_review: probable_match` or `needs_review: duplicate`); they stay ready_to_finalize and must be finalized manually (a self match to any existing publication, owned or legacy, is a duplicate: finalize needs `on_duplicate='skip'` or `'separate'`). Before any finalize_revision, call `review_detail` for that revision and show the user its issues: per paper, the issues that were confirmed by a worker, accepted by the server, skipped, or lost when retries ran out (confirmed concerns, server-accepted gaps, skipped stages, and work lost when retries ran out).
 
 ## terminal_completed
 
@@ -244,29 +263,94 @@ Not complete: required structure, bibliography, citation, context, or summary wo
 
 ## select_run_to_resume
 
-Unfinished runs exist. If the user named a run, or exactly one run is unfinished, call ingest_resume(run_id) for it. If several runs are unfinished and the user named none, ask the user which to resume. Do not start a new run unless the user asked for a restart.
+Unfinished runs exist. If the user named a run, or exactly one run is unfinished, call ingest_resume(run_id) for it. If several runs are unfinished and the user named none, ask the user which to resume. Starting a new run with ingest is allowed while an older run still has open tasks (one stuck paper must not block new work); resume an older run with ingest_resume(run_id) when the user wants it finished. Use a clean database only when the user asked for a restart.
 
 ## ingest_new_work
 
-No unfinished runs. Call ingest to import new inbox work.
+No unfinished runs. Call ingest to import new inbox work. The inbox also takes LaTeX sources (.tex, .tar.gz, .tgz; converted offline). Only when the user explicitly asks to get arXiv papers, call arxiv_fetch(ids) (asks permission each time; never otherwise), then ingest.
 
 ## retry_required
 
-The worker must reacquire the task, inspect diagnostics, and submit only unresolved markup fragments, or one complete corrected JSON object for a structured task. Valid markup fragments are retained by the server. When the response is confirmable, the worker may instead resubmit unchanged with confirm=true to stand by it.
+The worker keeps its claim_token (no get_task), inspects diagnostics, and resubmits only unresolved markup fragments, or one complete corrected JSON object for a structured task. Valid markup fragments are retained by the server. When the response is confirmable, the worker may instead resubmit unchanged with confirm=true to stand by it.
 
 ## stale_claim
 
 Stop using the old token. A coordinator resumes expired or interrupted work; a worker may then call get_task(task_id). Never bypass fencing.
 
+## remove_publication
+
+Only when the user asks to remove a publication finalized by mistake (for example a duplicate). It is destructive: call `remove_publication(publication_id, reason)` with the default `dry_run=true` first, show the user the per-table counts and the inbound links, get explicit approval (optionally choose `repoint_to` for the inbound links), then call again with `dry_run=false`. A backup path is returned.
+
+## steps
+
+Server-mode replies use these step numbers (the server derives a paper's step
+as the lowest step that still has an unaccepted task):
+
+| step | name | stages |
+| --- | --- | --- |
+| 1 | import | no task yet |
+| 2 | structure | structure |
+| 3 | bibliography | bibliography (index, enrich) |
+| 4 | citations | citations |
+| 5 | enrichment | citation_contexts, summaries |
+| 6 | matching | matching (also: all tasks accepted, not yet ready) |
+| 7 | finalize | ready to finalize |
+| 8 | identity | identity_review (maintenance run only) |
+
+`fm` is a side step: front_matter runs in parallel and defines the step only
+when it is the only open task. `other` is an unknown stage kind: new stages must
+be added to `STEPS`/`STAGE_STEP` in `dispatch.py` and to this table. Papers in a
+terminal status read `done`, `held` (needs a decision), `excluded` (not a
+paper) or `failed`.
+
+Reply lines: line 1 is `<accepted>/<total> tasks · <n> workers` (live worker processes), then ` · ` and step
+changes (`p1→3 p4→6`, `p2 done`, `+N more` when capped). `pN = <file name>`
+introduces a paper once (handles `p1..pN` match `ingest_status`). Actionable
+lines appear once: `pN decide: <reason> (<revision id>)`,
+`pN failed at <step>: <reason> (<revision id>)`, `blocked: ...`,
+`stalled: ...`, `note: ...`; `blocked:` lines read `blocked: <code>[: <error>]`, one per line. A paper's step can move back when an earlier task is reopened. The last line is `next: <action>`:
+`poll`, `decide`, `done`, `nothing_to_do` or `dispatcher_stalled`.
+
 ## host_dispatch
 
 Host-specific dispatch rules. Use the subsection for the host you run on.
 
+### Server dispatch (default when the `claude` CLI is found)
+
+- `ingest` and `ingest_resume` take `dispatch="server"|"host"`. In server mode
+  the coordinator MCP server launches and supervises headless `claude -p`
+  workers itself (profile model/effort from `.claude/agents/`, concurrency
+  `PAPERCLAW_MAX_WORKERS`, a silent worker is killed after
+  `PAPERCLAW_WORKER_STALL_SECONDS` and its task re-offered). Do NOT dispatch
+  workers and never use the Agent tool for tasks; `ready_tasks` is empty.
+- The run's mode is persisted. `ingest_resume(run_id, dispatch="host")` switches the
+  run to host dispatch and stops the server dispatcher for it; `dispatch="server"`
+  switches back; omitted keeps the mode. Never mix: one mode per run.
+- `next: dispatcher_stalled` (a `stalled: <reason>` line gives the reason:
+  claude binary missing, thread dead, last launch error): tell the user, do not
+  dispatch Agent workers on a server run; fix and resume, or switch to host.
+- Poll `ingest_continue(run_id, [], wait_seconds=90)`. The reply is short text
+  (grammar in `## steps`). It returns early only when you must act: `next:` is
+  `decide`, `done`, `nothing_to_do` or `dispatcher_stalled`, or there is a
+  `needs_review` item, a new blocker or a revision failure (also the first call
+  of a run). Otherwise it returns after about 90 s with a heartbeat: the header
+  line plus `next: poll`. On a heartbeat call `ingest_continue(run_id, [], wait_seconds=90)`
+  again at once and write no text. Narrate to the user only on actionable
+  replies, briefly, using the paper names from the legend. On `decide`: for each
+  `pN decide:` line use `review_detail(<rev id>)`, show the user, and
+  `finalize_revision` only with approval, then poll again. On `failed`: report it
+  to the user (reason, paper name), then keep polling. On `done`: summarize.
+  `ingest_status(run_id)` gives the full snapshot in the same words and does not
+  consume anything.
+- Auto-finalize publishes ready revisions; self matches, probable matches and
+  duplicates are held as `needs_review`.
+- The Agent-tool rules below apply only with `dispatch="host"` (debugging).
+
 ### Claude Code
 
 - For each `ready_tasks[]` entry, call the Agent tool with `subagent_type` set
-  to the entry's `worker_agent` (`paperclaw-worker-mini` or
-  `paperclaw-worker-standard`) and `prompt` set to its exact
+  to the entry's `worker_agent` (`paperclaw-worker-mini`,
+  `paperclaw-worker-standard` or `paperclaw-worker-strong`) and `prompt` set to its exact
   `worker_instruction`, with nothing added. Independent ready tasks may be
   dispatched in one message.
 - Workers are the mini/standard workers. By default they run as those Claude
@@ -298,6 +382,9 @@ Host-specific dispatch rules. Use the subsection for the host you run on.
 - The coordinator session also sees the `paperclaw-task` tools through the
   shared server (as `mcp__paperclaw-task__*`). Never call them from the
   coordinator.
+- Autopilot waiter: run `next.waiter_command` with Bash `run_in_background`;
+  Claude Code wakes the session when it exits. Restart it with the new cursor
+  after each wake (see `## Autopilot runs`).
 
 ### Codex
 
@@ -324,3 +411,76 @@ Host-specific dispatch rules. Use the subsection for the host you run on.
 - Dispatch each ready task to the agent named by `worker_agent` with the exact
   `worker_instruction` and nothing added; report outcomes through
   `ingest_continue` as described in `worker_outcomes`.
+
+Keep narration short: report workers in batches and give the user one report at the end or when a decision is needed.
+
+## Autopilot runs
+
+Only when the user asked for an unattended run. The server runs the batch and
+holds what it cannot settle; the waiter is the only thing you wait on.
+
+1. Start with a policy: `ingest(..., autopilot={...})` or
+   `identity_review(dry_run=False, autopilot={...})`. Set `auto_finalize`
+   explicitly; it defaults to false and publishes to the corpus when true.
+2. Start the waiter, `next.waiter_command`, in the background so the host wakes
+   you when it exits; see `## host_dispatch` for your host. It is a zero-token
+   wait over the run's event file. Without such a wake, check in with
+   `run_status` at a human pace instead.
+3. The server dispatches the workers. Do not dispatch Agent workers, and do not
+   poll `ingest_continue` as a heartbeat in an autopilot run.
+4. On wake, read the blocks. Each block gives the event, what happened, the run
+   line, where to look and the options. Act on them:
+   - `run_resolve(escalation_id, action, note)` with retry, retry_strong,
+     skip_revision, resume_run, pause_run, stop_run or set_policy (retry also
+     re-attempts an auto_finalize_failed hold; `set_policy` with `max_workers`,
+     an integer >= 1, applies at the next tick and never kills running workers);
+     `escalation_id` may be the run_id for pause_run, resume_run, stop_run and
+     set_policy (no open escalation needed). Before an `/mcp` reconnect during a
+     run: pause_run, wait for in-flight 0, reconnect, run_status, resume_run;
+   - `review_detail(revision_id)` for the detail behind a hold;
+   - `run_control(run_id, "kill_task", task_id=..., then="retry"|"hold")` kills a
+     worker the server runs (one attempt is counted);
+   - `run_control(run_id, "hold_revision", revision_id=..., kill=false)` keeps a
+     revision from being offered; `"release_revision"` undoes it;
+   - `run_rerun_stage(run_id, revision_id, stage, strong=false)` re-runs a stage
+     and supersedes the revision; it spends tokens and asks permission, so use it
+     only on the user's request; after it on a run that already reported `done`,
+     restart the waiter (the run reports again);
+   - `finalize_revision(revision_id)` only when the user approves; it asks
+     permission each time.
+5. Restart the waiter with the `next:` command the block output printed; its
+   `--since` is the new cursor.
+6. A `done` block carries the aggregated report. Summarize it for the user and
+   point at the run's `report.md` for the per-paper table. An
+   `awaiting_finalize` hold (run is not done): ask the user for
+   `run_authorize_finalize`, then restart the waiter; never restart it after `done`.
+7. `run_status(run_id)` is the check-in at any time. It is short and does not
+   consume anything.
+8. A `STALE` block means the server stopped ticking. The run state is kept in
+   the database. Fall back: `ingest_status(run_id)`, then `ingest_continue` or
+   host dispatch, as in `## host_dispatch`. Tell the user which fallback you took.
+9. Held revisions stay held until resolved; a hold never discards work.
+
+## identity review
+
+A maintenance run re-verifies suspected duplicate publications; it is never
+finalized and the corpus changes only on apply. Only on the user's request:
+
+1. `identity_review()` (dry run) reports bands and queues; show it.
+2. `identity_review(dry_run=false)` starts the run; poll it like an ingest run
+   (`ingest_continue`) until `done`.
+3. `review_detail(<run id>, view="identity")` lists the human queue; ask the
+   user, then `identity_review_decide(pair_id, decision, confidence|reason)`.
+4. `identity_review_apply(run_id)` (asks each time; refuses while llm pairs are
+   undecided) writes one undoable batch; `identity_review_undo(batch_id)` reverts it.
+
+## legacy re-run (step 5b)
+
+`legacy_rerun(publication_ids|limit, autopilot=true, dispatch)` (asks each
+time; spends tokens) re-runs the pipeline on legacy publications' texts. Each
+text becomes a new revision of its existing `legacy_pub_*` (no new paper); the
+batch runs as one autopilot run, so follow the autopilot section (waiter,
+holds, `run_authorize_finalize`). Finalize switches the publication to the new
+revision; a duplicate with another publication holds the revision. 
+`legacy_rerun_undo(publication_ids)` (asks each time) switches pubs back to
+their legacy revision; nothing is deleted.

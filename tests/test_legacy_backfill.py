@@ -30,10 +30,10 @@ def _fixture(path: Path) -> None:
         for paper_id, title, authors, year, *_ in papers:
             authors_json = "[]" if not authors else '["' + '","'.join(authors.split("; ")) + '"]'
             con.execute(
-                "INSERT INTO publications VALUES (?, ?, ?, CAST(? AS JSON), ?, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
+                "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, 'legacy_stub', '{}', current_timestamp, current_timestamp)",
                 ["legacy_pub_" + paper_id, "legacy:" + paper_id, title, authors_json, year],
             )
-        con.execute("INSERT INTO publications VALUES ('pub_own', 'rev_own', 'Owned Paper', '[\"Doe, A.\"]', 2024, 'ready', '{}', current_timestamp, current_timestamp)")
+        con.execute("INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES ('pub_own', 'rev_own', 'Owned Paper', '[\"Doe, A.\"]', 2024, 'ready', '{}', current_timestamp, current_timestamp)")
         refs = [
             ("legacy_ref_smith_2020_x_ruhnau_2023_a", "legacy_pub_smith_2020_x", "legacy:ruhnau_2023_a", "Climate and the Five Things"),
             ("legacy_ref_smith_2020_x_ruhnau_2023_b", "legacy_pub_smith_2020_x", "legacy:ruhnau_2023_b", None),
@@ -41,7 +41,7 @@ def _fixture(path: Path) -> None:
             ("ref_own_1", "pub_own", "bib_1", "Doe A. 2020. Something."),
         ]
         for reference_id, publication_id, handle, printed in refs:
-            con.execute("INSERT INTO bibliography_references VALUES (?, ?, ?, ?, '{}', NULL, 'x', '{}')", [reference_id, publication_id, handle, printed])
+            con.execute("INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance) VALUES (?, ?, ?, ?, '{}', NULL, 'x', '{}')", [reference_id, publication_id, handle, printed])
     finally:
         con.close()
 
@@ -106,8 +106,8 @@ def test_apply_backfills_and_is_idempotent(tmp_path: Path) -> None:
 def test_shared_writers(tmp_path: Path) -> None:
     store = CorpusStore(tmp_path / "c.duckdb")
     with store._connection() as con:
-        con.execute("INSERT INTO publications VALUES ('p1', 'r1', 'T', '[]', 2020, 'x', '{}', current_timestamp, current_timestamp)")
-        con.execute("INSERT INTO publications VALUES ('p2', 'r2', 'T', '[]', 2020, 'x', '{}', current_timestamp, current_timestamp)")
+        con.execute("INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES ('p1', 'r1', 'T', '[]', 2020, 'x', '{}', current_timestamp, current_timestamp)")
+        con.execute("INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES ('p2', 'r2', 'T', '[]', 2020, 'x', '{}', current_timestamp, current_timestamp)")
         first = corpus_module.write_publication_identifiers(con, "p1", {"doi": "doi:10.5555/X.", "s2": "ABC"}, "test", {"k": 1})
         assert first["inserted"] == 2 and first["conflicts"] == []
         clash = corpus_module.write_publication_identifiers(con, "p2", {"doi": "10.5555/x"})

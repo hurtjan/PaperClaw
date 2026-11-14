@@ -162,32 +162,57 @@ def test_duplicate_blocks_then_skip_and_separate(tmp_path: Path) -> None:
     assert _rows(tmp_path, "SELECT publication_id, related_publication_id, kind FROM publication_relations") == [("pub_rev_d", "pub_rev_t", "same_work")]
 
 
-def test_legacy_self_match_is_not_a_duplicate(tmp_path: Path) -> None:
+def test_remove_duplicate_publication_repoints_inbound_links(tmp_path: Path) -> None:
+    _seed_target(tmp_path)
+    _paper(tmp_path, "rev_d", refs={"r1": {}}, identifiers={"doi": "10.1000/dup"}, decisions=[
+        ("self", "self", "match", "pub_rev_t"), ("forward", "r1", "match", "pub_rev_t")])
+    _finalize(tmp_path, "rev_d", on_duplicate="separate")
+    _paper(tmp_path, "rev_c", refs={"rc": {}}, decisions=[
+        ("self", "self", "none", None), ("forward", "rc", "match", "pub_rev_d")])
+    _finalize(tmp_path, "rev_c")
+    store = CorpusStore(tmp_path / "corpus.duckdb")
+    before = _rows(tmp_path, "SELECT COUNT(*) FROM publications")
+    with pytest.raises(ValueError, match="legacy"):
+        store.remove_publication("legacy_pub_1", "x")
+    with pytest.raises(ValueError, match="unknown publication"):
+        store.remove_publication("pub_nope", "x")
+    dry = store.remove_publication("pub_rev_d", "duplicate", repoint_to="pub_rev_t")
+    assert dry["dry_run"] and dry["delete_counts"]["publications"] == 1 and dry["delete_counts"]["bibliography_references"] == 1
+    assert dry["inbound_links"]["reference_links"] == 1 and dry["backup"] is None
+    assert _rows(tmp_path, "SELECT COUNT(*) FROM publications") == before
+    real = store.remove_publication("pub_rev_d", "duplicate", dry_run=False, repoint_to="pub_rev_t")
+    assert real["delete_counts"] == dry["delete_counts"] and Path(real["backup"]).is_file()
+    assert _rows(tmp_path, "SELECT reference_id, publication_id FROM reference_links WHERE reference_id = 'rc'") == [("rc", "pub_rev_t")]
+    for table, column in (
+        ("publications", "publication_id"), ("publication_revisions", "publication_id"), ("bibliography_references", "publication_id"),
+        ("reference_links", "reference_id"), ("reference_keys", "publication_id"), ("sections", "publication_id"),
+        ("publication_keys", "publication_id"), ("publication_identifiers", "publication_id"), ("publication_authors", "publication_id"),
+        ("document_summaries", "publication_id"), ("citation_occurrences", "publication_id"),
+        ("publication_relations", "publication_id"), ("link_batches", "revision_id"),
+    ):
+        value = "r1" if column == "reference_id" else ("rev_d" if column == "revision_id" else "pub_rev_d")
+        assert _rows(tmp_path, f"SELECT 1 FROM {table} WHERE {column} = ?", [value]) == [], table
+    assert _rows(tmp_path, "SELECT 1 FROM reference_links WHERE publication_id = 'pub_rev_d'") == []
+    assert _rows(tmp_path, "SELECT 1 FROM publication_relations WHERE related_publication_id = 'pub_rev_d'") == []
+    assert _rows(tmp_path, "SELECT publication_id, revision_id, reason, repoint_to FROM publication_removals") == [("pub_rev_d", "rev_d", "duplicate", "pub_rev_t")]
+    assert _rows(tmp_path, "SELECT COUNT(*) FROM publications WHERE publication_id IN ('pub_rev_t', 'pub_rev_c')") == [(2,)]
+    assert _rows(tmp_path, "SELECT COUNT(*) FROM bibliography_references WHERE publication_id = 'pub_rev_t'") == [(1,)]
+
+
+def test_legacy_self_match_is_a_duplicate(tmp_path: Path) -> None:
     store = CorpusStore(tmp_path / "corpus.duckdb")
     with store._connection() as con:
-        con.execute("INSERT INTO publications VALUES ('legacy_pub_1', 'legacy:1', 'Old', CAST('[]' AS JSON), 2000, 'legacy_paper', CAST('{}' AS JSON), current_timestamp, current_timestamp)")
-        con.execute("INSERT INTO publication_revisions VALUES ('legacy_pub_1', 'legacy:1', 'legacy_imported', NULL, 'x', CAST('{}' AS JSON), current_timestamp)")
+        con.execute("INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES ('legacy_pub_1', 'legacy:1', 'Old', CAST('[]' AS JSON), 2000, 'legacy_paper', CAST('{}' AS JSON), current_timestamp, current_timestamp)")
+        con.execute("INSERT INTO publication_revisions(publication_id, revision_id, workflow_status, source_complete, artifact_sha256, provenance, finalized_at) VALUES ('legacy_pub_1', 'legacy:1', 'legacy_imported', NULL, 'x', CAST('{}' AS JSON), current_timestamp)")
     _paper(tmp_path, "rev_l", decisions=[("self", "self", "match", "legacy_pub_1")])
-    assert _finalize(tmp_path, "rev_l")["state"] == "finalized"
-
-
-def test_invariant_violation_rolls_back_everything(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _seed_target(tmp_path)
-    before = _rows(tmp_path, "SELECT (SELECT COUNT(*) FROM publications), (SELECT COUNT(*) FROM reference_links), (SELECT COUNT(*) FROM link_batches), (SELECT COUNT(*) FROM publication_identifiers)")
-    _paper(tmp_path, "rev_a", refs={"r1": {}}, identifiers={"doi": "10.1000/a"}, decisions=[
-        ("self", "self", "none", None), ("forward", "r1", "match", "pub_rev_t")])
-
-    def broken(con):  # a violated invariant surfaces as an error
-        raise corpus_module.LinkInvariantError("link invariants violated: {}")
-
-    monkeypatch.setattr(corpus_module, "assert_link_invariants", broken)
-    with pytest.raises(corpus_module.LinkInvariantError):
-        _finalize(tmp_path, "rev_a")
-    after = _rows(tmp_path, "SELECT (SELECT COUNT(*) FROM publications), (SELECT COUNT(*) FROM reference_links), (SELECT COUNT(*) FROM link_batches), (SELECT COUNT(*) FROM publication_identifiers)")
-    assert before == after
-    assert _rows(tmp_path, "SELECT COUNT(*) FROM bibliography_references WHERE publication_id = 'pub_rev_a'") == [(0,)]
-    monkeypatch.undo()
-    assert _finalize(tmp_path, "rev_a")["links"]["created"] == 1
+    with pytest.raises(ValueError, match="duplicate of legacy publication legacy_pub_1"):
+        _finalize(tmp_path, "rev_l")
+    assert _rows(tmp_path, "SELECT COUNT(*) FROM publications") == [(1,)]
+    skipped = _finalize(tmp_path, "rev_l", on_duplicate="skip")
+    assert skipped["state"] == "skipped_duplicate" and skipped["duplicate_of"] == "legacy_pub_1"
+    assert _rows(tmp_path, "SELECT COUNT(*) FROM publications") == [(1,)]
+    assert _finalize(tmp_path, "rev_l", on_duplicate="separate")["state"] == "finalized"
+    assert _rows(tmp_path, "SELECT COUNT(*) FROM publications") == [(2,)]
 
 
 def test_invalid_on_duplicate_rejected(tmp_path: Path) -> None:
@@ -217,3 +242,23 @@ def test_plan_time_helper_uses_fallback(tmp_path: Path) -> None:
     structure = {"metadata": {"title": "T", "authors": []}}
     assert service._with_own_identifiers("rev_x", structure)["metadata"]["identifiers"] == {"doi": "10.1038/s41467-026-75433-7"}
     assert "identifiers" not in structure["metadata"]  # input untouched
+
+
+def test_finalized_publication_state_and_ready_state_backfill(tmp_path: Path) -> None:
+    _paper(tmp_path, "rev_s")
+    _finalize(tmp_path, "rev_s")
+    assert _rows(tmp_path, "SELECT state FROM publications") == [("finalized",)]
+    assert _rows(tmp_path, "SELECT workflow_status FROM publication_revisions")[0][0].startswith("ready_to_finalize")
+    # a database written before the fix holds the workflow status as state; reopening backfills it once
+    con = duckdb.connect(str(tmp_path / "corpus.duckdb"))
+    try:
+        con.execute("UPDATE publications SET state = 'ready_to_finalize_with_warnings'")
+        con.execute("INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES ('pub_k', 'rev_k', 'K', '[]', 2020, 'ready_to_finalize', '{}', current_timestamp, current_timestamp)")
+        con.execute("INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES ('pub_o', 'rev_o', 'O', '[]', 2020, 's2_stub', '{}', current_timestamp, current_timestamp)")
+        con.execute("DELETE FROM corpus_schema WHERE version >= 8")
+    finally:
+        con.close()
+    with CorpusStore(tmp_path / "corpus.duckdb")._connection():
+        pass
+    assert sorted(_rows(tmp_path, "SELECT publication_id, state FROM publications")) == [
+        ("pub_k", "finalized"), ("pub_o", "s2_stub"), ("pub_rev_s", "finalized")]

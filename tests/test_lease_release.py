@@ -65,9 +65,11 @@ def test_release_on_last_attempt_aborts(ingest_service: IngestService) -> None:
     with ingest_service._database() as database:
         database.execute("UPDATE tasks SET attempts = max_attempts - 1 WHERE task_id = ?", [task_id])
     result = ingest_service.ingest_continue(run_id, [{"task_id": task_id, "outcome": "lost"}])
-    assert _state(ingest_service, task_id)[0] == "aborted"
-    assert result["ready_tasks"] == []
-    assert result["blockers"][0]["code"] == "attempts_exhausted"
+    # Exhaustion is settled: stage accepted in degraded form, comment stored.
+    assert _state(ingest_service, task_id)[0] == "accepted_with_warnings"
+    assert not any(b["code"] == "attempts_exhausted" for b in result["blockers"])
+    comments = [c["comment"] for r in ingest_service.ingest_status(run_id, full_review=True)["review"] for c in r.get("comments", [])]
+    assert comments and comments[0].startswith("failed: released_on_report")
 
 
 def test_always_stopping_worker_cannot_loop_forever(ingest_service: IngestService) -> None:
@@ -76,7 +78,7 @@ def test_always_stopping_worker_cannot_loop_forever(ingest_service: IngestServic
         if "error" in ingest_service.get_task(task_id):
             break
         ingest_service.ingest_continue(run_id, [{"task_id": task_id, "outcome": "completed"}])
-    assert _state(ingest_service, task_id)[0] == "aborted"
+    assert _state(ingest_service, task_id)[0] == "accepted_with_warnings"
 
 
 def test_cannot_complete_is_a_counted_retry(ingest_service: IngestService) -> None:
@@ -89,7 +91,7 @@ def test_cannot_complete_is_a_counted_retry(ingest_service: IngestService) -> No
     assert _state(ingest_service, task_id)[:4] == ("retry_required", 1, None, None)
     assert ingest_service.submit_task(task_id, "x", claim["claim_token"])["error"] == "stale_claim"
     retry = ingest_service.get_task(task_id)
-    assert retry["attempt"] == 2 and retry["previous_attempt"] is None
+    assert retry["attempt"] == 2 and "previous_attempt" not in retry
     with ingest_service._database() as database:
         assert database.execute(
             "SELECT outcome, content FROM task_submissions WHERE task_id = ?", [task_id]
@@ -152,7 +154,7 @@ def test_two_consecutive_not_a_paper_declines_exclude_the_revision(
         task_id, "", second["claim_token"], decline={"code": "not_a_paper", "reason": "ids only again"}
     )
     assert result["outcome"] == "excluded"
-    snapshot = ingest_service.ingest_status(run_id, verbose=True)
+    snapshot = ingest_service.ingest_status(run_id, verbose=True, full_review=True)
     assert snapshot["tasks"] == [] and snapshot["blockers"] == []
     assert snapshot["state"] == "completed"
     assert snapshot["next"]["terminal_meaning"].startswith("Structure")
@@ -220,10 +222,10 @@ def test_renewal_is_capped_at_the_attempt_limit(ingest_service: IngestService) -
     claim = ingest_service.get_task(task_id)
     renewed = ingest_service.renew_task_lease(task_id, claim["claim_token"])
     assert "capped_at_attempt_limit" not in renewed
-    _set_claimed_at(ingest_service, task_id, 500)
+    _set_claimed_at(ingest_service, task_id, 800)
     capped = ingest_service.renew_task_lease(task_id, claim["claim_token"])
     assert capped["capped_at_attempt_limit"] is True
-    _set_claimed_at(ingest_service, task_id, 600)
+    _set_claimed_at(ingest_service, task_id, 1100)
     refused = ingest_service.renew_task_lease(task_id, claim["claim_token"])
     assert refused["error"] == "attempt_time_limit"
     # The lease now ends at the cap; recovery frees the claim as usual.
@@ -251,7 +253,7 @@ def test_max_attempt_seconds_setting_reads_the_environment(
         Settings(tmp_path, max_attempt_seconds=0)
 
 
-def test_repeated_silent_lease_expiry_ends_in_aborted(ingest_service: IngestService) -> None:
+def test_repeated_silent_lease_expiry_ends_degraded(ingest_service: IngestService) -> None:
     run_id, task_id = _start(ingest_service)
     for _ in range(20):
         if "error" in ingest_service.get_task(task_id):
@@ -263,7 +265,7 @@ def test_repeated_silent_lease_expiry_ends_in_aborted(ingest_service: IngestServ
             )
         ingest_service.ingest_resume(run_id)
     state, attempts = _state(ingest_service, task_id)[:2]
-    assert (state, attempts) == ("aborted", 8)
+    assert (state, attempts) == ("accepted_with_warnings", 8)
 
 
 def test_unclaimed_running_task_recovers_without_spending_an_attempt(

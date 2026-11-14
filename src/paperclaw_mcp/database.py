@@ -158,7 +158,78 @@ CREATE TABLE IF NOT EXISTS run_imports (
 );
 """
 
-_SCHEMA = _SCHEMA_BASE + _MATCHING_DDL + _FINALIZE_OUTCOMES_DDL + _INGEST_RUNS_DDL + _RUN_TASKS_DDL + _RUN_WORKERS_DDL + _RUN_IMPORTS_DDL
+_IDENTITY_DDL = """
+CREATE TABLE IF NOT EXISTS identity_candidates (
+    revision_id VARCHAR NOT NULL,
+    pair_id VARCHAR NOT NULL,
+    a VARCHAR NOT NULL,
+    b VARCHAR NOT NULL,
+    route VARCHAR,
+    band VARCHAR,
+    queue VARCHAR NOT NULL,
+    features JSON,
+    flags JSON,
+    sides JSON,
+    high_impact JSON,
+    escalate_if_not_same BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (revision_id, pair_id)
+);
+CREATE TABLE IF NOT EXISTS identity_decisions (
+    revision_id VARCHAR NOT NULL,
+    pair_id VARCHAR NOT NULL,
+    decision VARCHAR NOT NULL,
+    confidence VARCHAR,
+    reason VARCHAR,
+    origin VARCHAR NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+    PRIMARY KEY (revision_id, pair_id)
+);
+CREATE TABLE IF NOT EXISTS identity_assignments (
+    revision_id VARCHAR NOT NULL,
+    stage VARCHAR NOT NULL,
+    pair_id VARCHAR NOT NULL,
+    handle VARCHAR NOT NULL,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY (revision_id, stage, handle)
+);
+CREATE TABLE IF NOT EXISTS identity_batches (
+    batch_id VARCHAR PRIMARY KEY,
+    run_id VARCHAR NOT NULL,
+    revision_id VARCHAR NOT NULL,
+    state VARCHAR NOT NULL,
+    result JSON,
+    created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+);
+"""
+
+_AUTOPILOT_DDL = """
+CREATE TABLE IF NOT EXISTS run_policy (
+    run_id VARCHAR PRIMARY KEY,
+    policy JSON NOT NULL,
+    backup VARCHAR,
+    backup_note VARCHAR,
+    created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+);
+CREATE TABLE IF NOT EXISTS run_escalations (
+    escalation_id VARCHAR PRIMARY KEY,
+    run_id VARCHAR NOT NULL,
+    scope VARCHAR NOT NULL,
+    revision_id VARCHAR,
+    task_id VARCHAR,
+    stage VARCHAR,
+    kind VARCHAR NOT NULL,
+    summary VARCHAR NOT NULL,
+    details JSON,
+    wake VARCHAR NOT NULL DEFAULT 'now',
+    fired_at TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+    resolved_at TIMESTAMP,
+    resolution VARCHAR,
+    note VARCHAR
+);
+"""
+
+_SCHEMA = _SCHEMA_BASE + _MATCHING_DDL + _FINALIZE_OUTCOMES_DDL + _INGEST_RUNS_DDL + _RUN_TASKS_DDL + _RUN_WORKERS_DDL + _RUN_IMPORTS_DDL + _IDENTITY_DDL + _AUTOPILOT_DDL
 
 
 def _migrate_isolation_waiver(connection: duckdb.DuckDBPyConnection) -> None:
@@ -248,15 +319,31 @@ def _migrate(connection: duckdb.DuckDBPyConnection) -> None:
         "warning_count": "INTEGER DEFAULT 0",
         "issues": "JSON",
         "offered_at": "TIMESTAMP",
+        "format_version": "INTEGER",
     }
     for name, kind in columns.items():
         if name not in task_columns:
             connection.execute(f"ALTER TABLE tasks ADD COLUMN {name} {kind}")
     _migrate_isolation_waiver(connection)
+    revision_columns = {row[1] for row in connection.execute("PRAGMA table_info('revisions')").fetchall()}
+    if "supersedes_revision_id" not in revision_columns:
+        # A re-run (rerun_stage) clones a revision; the old one is marked superseded.
+        connection.execute("ALTER TABLE revisions ADD COLUMN supersedes_revision_id VARCHAR")
+    if "target_publication_id" not in revision_columns:
+        # Step 5b: a legacy re-run revision publishes under this existing publication.
+        connection.execute("ALTER TABLE revisions ADD COLUMN target_publication_id VARCHAR")
     import_columns = {row[1] for row in connection.execute("PRAGMA table_info('run_imports')").fetchall()}
     for name, kind in {"claimed_by": "VARCHAR", "claimed_at": "TIMESTAMP"}.items():
         if name not in import_columns:
             connection.execute(f"ALTER TABLE run_imports ADD COLUMN {name} {kind}")
+    escalation_columns = {row[1] for row in connection.execute("PRAGMA table_info('run_escalations')").fetchall()}
+    for name, kind in {"wake": "VARCHAR DEFAULT 'now'", "fired_at": "TIMESTAMP", "note": "VARCHAR", "stage": "VARCHAR"}.items():
+        if name not in escalation_columns:
+            connection.execute(f"ALTER TABLE run_escalations ADD COLUMN {name} {kind}")
+    policy_columns = {row[1] for row in connection.execute("PRAGMA table_info('run_policy')").fetchall()}
+    for name, kind in {"backup": "VARCHAR", "backup_note": "VARCHAR"}.items():
+        if name not in policy_columns:
+            connection.execute(f"ALTER TABLE run_policy ADD COLUMN {name} {kind}")
     source_columns = {row[1] for row in connection.execute("PRAGMA table_info('sources')").fetchall()}
     for name, kind in {"archived_path": "VARCHAR", "archived_at": "TIMESTAMP"}.items():
         if name not in source_columns:

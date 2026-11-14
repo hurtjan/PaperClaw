@@ -602,6 +602,53 @@ def _has_column(connection: Any, table: str, column: str) -> bool:
     )
 
 
+def stub_identifier_hits(
+    connection: Any,
+    *,
+    dois: Iterable[str] = (),
+    arxivs: Iterable[str] = (),
+    s2_ids: Iterable[str] = (),
+) -> dict[str, dict[str, str]]:
+    """``s2_stub`` publications whose S2 record carries one of the identifiers.
+
+    Stubs have no ``publication_identifiers`` rows (a later real ingest must be
+    able to claim the id), so their identifiers live in ``s2_records``. Returns
+    ``{publication_id: {"doi"|"arxiv"|"s2": value}}``. Read-only; no network.
+    """
+    dois, arxivs, s2_ids = sorted(set(dois)), sorted(set(arxivs)), sorted(set(s2_ids))
+    if not (dois or arxivs or s2_ids) or not _has_column(connection, "s2_records", "external_ids"):
+        return {}
+    clauses: list[str] = []
+    params: list[Any] = []
+    for expr, values in (
+        ("lower(json_extract_string(r.external_ids, '$.DOI'))", dois),
+        ("lower(json_extract_string(r.external_ids, '$.ArXiv'))", arxivs),
+        ("r.s2_id", s2_ids),
+    ):
+        if values:
+            clauses.append(f"{expr} IN ({','.join('?' * len(values))})")
+            params += values
+    hits: dict[str, dict[str, str]] = {}
+    for publication_id, s2_id, external in connection.execute(
+        "SELECT r.subject_id, r.s2_id, CAST(r.external_ids AS VARCHAR) FROM s2_records r "
+        "JOIN publications p ON p.publication_id = r.subject_id "
+        "WHERE r.subject_kind = 'publication' AND p.state = 's2_stub' AND ("
+        + " OR ".join(clauses) + ")",
+        params,
+    ).fetchall():
+        external_ids = json.loads(external) if external else {}
+        found: dict[str, str] = {}
+        if (value := normalize_doi(external_ids.get("DOI"))) in dois:
+            found["doi"] = value
+        if (value := normalize_arxiv(external_ids.get("ArXiv"))) in arxivs:
+            found["arxiv"] = value
+        if s2_id in s2_ids:
+            found["s2"] = s2_id
+        if found:
+            hits[publication_id] = found
+    return hits
+
+
 def fetch_corpus_targets(
     connection: Any,
     records: Iterable[Mapping[str, Any]],
@@ -650,6 +697,11 @@ def fetch_corpus_targets(
                     [scheme, *chunk],
                 ).fetchall()
             )
+    # Stub identifiers live in s2_records; they count only when no real publication matched.
+    stub_ids: dict[str, dict[str, str]] = {}
+    if not found:
+        stub_ids = stub_identifier_hits(connection, dois=dois, arxivs=arxivs, s2_ids=s2_ids)
+        found.update(stub_ids)
     for column, values in (("title_key", keys), ("title_prefix", prefixes)):
         for chunk in _chunks(sorted(values)):
             marks = ",".join("?" * len(chunk))
@@ -701,7 +753,7 @@ def fetch_corpus_targets(
         ).fetchall():
             if isinstance(authors, str):
                 authors = json.loads(authors)
-            ids = identifiers.get(publication_id, {})
+            ids = identifiers.get(publication_id) or stub_ids.get(publication_id, {})
             targets.append(
                 {
                     "target_id": publication_id,

@@ -9,6 +9,7 @@ prove restricted worker dispatch. See docs/LIVE_INGESTION_E2E.md for that path.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,15 +127,29 @@ def _front_matter_payload(fixture: Fixture) -> str:
     return "\n".join(fragments)
 
 
+def check_wire(service: IngestService, task: dict[str, Any]) -> None:
+    """Worker-visible invariants of every get_task reply: the stage prompt is
+    intact (never shortened) and the wire string fits the cap."""
+    prompt = service._prompt(task["stage"], task["phase"])
+    if prompt not in task["instructions"]:
+        raise RuntimeError(f"{task['task_id']} instructions differ from the stage prompt")
+    cap = service.settings.max_task_payload_chars
+    if len(service.wire(task)) > cap:
+        raise RuntimeError(f"{task['task_id']} reply exceeds the cap {cap}")
+
+
 def _read_and_renew(service: IngestService, task: dict[str, Any]) -> None:
+    """Read every allowed range as text (`#task <id> lines a-b [next=N]` header, then `L<n>\\t<text>`)."""
     for item in task["source"]["allowed_ranges"]:
         start, end = item["start_line"], item["end_line"]
         while start <= end:
-            stop = min(end, start + 199)
-            reply = service.read_task_lines(task["task_id"], start, stop, task["claim_token"])
-            if "error" in reply:
+            reply = service.read_task_lines(task["task_id"], start, end, task["claim_token"])
+            if not (isinstance(reply, str) and reply.startswith("#task")):
                 raise RuntimeError(f"{task['task_id']} read failed: {reply}")
-            start = stop + 1
+            if len(reply) > service.settings.max_task_payload_chars:
+                raise RuntimeError(f"{task['task_id']} read exceeds the cap")
+            header = reply.split("\n", 1)[0]
+            start = int(header.split("next=")[1].split()[0]) if "next=" in header else end + 1
     renewed = service.renew_task_lease(task["task_id"], task["claim_token"])
     if "error" in renewed:
         raise RuntimeError(f"{task['task_id']} renewal failed: {renewed}")
@@ -185,14 +200,17 @@ def _context_payload(fixture: Fixture, task: dict[str, Any]) -> str:
     against the server-cut text in _drive_fixture, not supplied here.
     """
     records: list[dict[str, Any]] = []
-    for occurrence in task["assignment"]["occurrences"]:
-        unresolved = occurrence["status"].startswith("unresolved")
+    occ = task["assignment"]["occ"]  # v2 table: cols + rows; ids are short (prefix in occ_prefix)
+    cols = occ["cols"]
+    for values in occ["rows"]:
+        row = dict(zip(cols, values, strict=True))
+        unresolved = bool(row.get("unres") or row.get("why") or not row["refs"])
         records.append(
             {
-                "occurrence_id": occurrence["occurrence_id"],
+                "occurrence_id": row["id"],
                 "purpose": "background",
                 "stance": "neutral",
-                "claim": f"The paper cites {occurrence['visible_text']} as background.",
+                "claim": f"The paper cites {row['cited']} as background.",
                 "confidence": "medium",
                 "uncertainty": "No bibliography mapping is available." if unresolved else None,
             }
@@ -211,14 +229,16 @@ def _summary_payload(fixture: Fixture, task: dict[str, Any]) -> str:
         return json.dumps({"paper": {"summary": paper["summary"], "evidence": _evidence(paper["evidence"]), "limitations": []}})
     expected_sections = {item["section"].lower(): item for item in expected["sections"]}
     records: list[dict[str, Any]] = []
-    for section in task["assignment"]["sections"]:
+    secs = task["assignment"]["secs"]
+    for values in secs["rows"]:
+        section = dict(zip(secs["cols"], values, strict=True))
         heading = section.get("heading", "")
         match = next((item for name, item in expected_sections.items() if name in heading.lower()), None)
         if match is None:
-            first = section["source_units"][0]
+            first = int(re.match(r"L?(\d+)", section["lines"]).group(1))
             match = {
                 "summary": f"Fixture adapter summary for {heading}.",
-                "evidence": [{"line": int(first[1:]), "text": _plain_source_line(fixture, int(first[1:]))}],
+                "evidence": [{"line": first, "text": _plain_source_line(fixture, first)}],
             }
         records.append({"section_id": section["section_id"], "summary": match["summary"], "evidence": _evidence(match["evidence"]), "limitations": []})
     return json.dumps({"sections": records})
@@ -270,6 +290,7 @@ def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
             task = service.get_task(ready_task["task_id"])
             if "error" in task:
                 raise RuntimeError(f"{fixture.stem} acquire failed: {task}")
+            check_wire(service, task)
             _read_and_renew(service, task)
             if task["stage"] in {"citation_contexts", "summaries"} and not malformed_checked:
                 rejected = service.submit_task(task["task_id"], "{}", task["claim_token"])
@@ -277,6 +298,7 @@ def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
                     raise RuntimeError(f"malformed structured response was not retried: {rejected}")
                 malformed_checked = True
                 task = service.get_task(task["task_id"])
+                check_wire(service, task)
                 _read_and_renew(service, task)
             if task["stage"] == "structure":
                 payload = _structure_payload(fixture)
@@ -330,9 +352,9 @@ def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
 
     finalized = service.finalize_revision(revision_id)
     publication_id = finalized["publication_id"]
-    if service.corpus_publication(publication_id) is None or len(service.corpus_citations(publication_id)) != actual["occurrence_count"]:
+    if service._corpus().publication(publication_id) is None or len(service._corpus().citations_for(publication_id)) != actual["occurrence_count"]:
         raise RuntimeError(f"{fixture.stem} corpus citation readback mismatch")
-    summary_readback = service.corpus_summaries(publication_id)
+    summary_readback = service._corpus().summaries_for(publication_id)
     with duckdb.connect(str(settings.corpus_database), read_only=True) as con:
         context_count = con.execute("SELECT COUNT(*) FROM citation_contexts WHERE occurrence_id IN (SELECT occurrence_id FROM citation_occurrences WHERE publication_id = ?)", [publication_id]).fetchone()[0]
     if context_count != actual["occurrence_count"] or summary_readback["paper"] is None:

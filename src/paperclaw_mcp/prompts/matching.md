@@ -19,8 +19,8 @@ An item with handle `self` is this paper itself (its `title`, `authors`, `year`,
 publication, which the server records as a duplicate; `[no]` otherwise.
 
 Use only the four task MCP tools on this task ID. Call `get_task(task_id)` once
-per attempt, read the assigned ranges with `read_task_lines` in windows of at
-most 200 lines, and renew the lease before it expires.
+per attempt, read the assigned ranges with `read_task_lines`, and renew the lease
+before it expires.
 
 ## Response format
 
@@ -84,4 +84,6 @@ new. Use `previous_attempt.diagnostics` to find the rejected handles.
 Always end by calling `submit_task`: with your answer, or, if you cannot
 complete the task, with `decline={"code": ..., "reason": "<short why>"}` and
 content `""`. Never stop without submitting.
-The decline code here is `cannot_complete`. A decline ends your claim.
+The decline code here is `cannot_complete`. A decline ends your claim and is only for giving up: never send content together with a decline (that call is an error; send either one).
+
+Reading: `get_task` returns the first read after its JSON line (`first_read`). `read_task_lines` replies are plain text: a `#task <id> lines a-b [next=N]` header, then one `L<n><TAB><text>` line per non-blank source line (blank lines are omitted, so a gap in the numbers means blank lines). A reply is cut at a line boundary to fit the size cap: when the header has `next=N`, call again from N. A read may span the gaps between allowed ranges (only allowed lines come back); lines outside the ranges are rejected as JSON `invalid_line_range`. Guidance: read each needed range once, in one turn (parallel calls). Never re-read lines you already have. Submit in the turn after your last read.

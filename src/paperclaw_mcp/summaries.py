@@ -70,7 +70,16 @@ def _evidence_block(
         )
     source_text = "\n".join(visible_lines[number - 1] for number in line_numbers)
     quote = block["quote"]
-    canonical = canonical_substring(source_text, quote) if isinstance(quote, str) else None
+    canonical = (
+        canonical_substring(
+            source_text, quote, first_occurrence=len(line_numbers) == 1
+        )
+        if isinstance(quote, str)
+        else None
+    )
+    occurrences = (
+        source_text.count(quote) if isinstance(quote, str) and quote else 0
+    )
     if canonical is None:
         reject(
             "source_evidence_mismatch",
@@ -79,6 +88,12 @@ def _evidence_block(
             source_text=source_text,
             received=quote if isinstance(quote, str) else None,
             hint=(
+                f"The quote occurs {occurrences} times in these lines; use a "
+                "longer quote (or address a single line). "
+                if occurrences > 1
+                else ""
+            )
+            + (
                 "Remove all pc-* tags (keep their inner text) and any [L#] "
                 "prefix; quote an exact substring of the visible source text."
             ),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .diagnostics import Concerns, reject
@@ -15,6 +16,29 @@ from .patch import addressed_units, apply_fragments, render_addressed
 
 _FRONT_MATTER_LINES = 40
 _ALLOWED = {"title", "author", "year", "heading", "bibliography"}
+
+
+def _heading_levels(headings: list[Any]) -> list[int]:
+    """Worker ``level`` attribute; else Markdown ``#`` count relative to the
+    shallowest heading when counts vary; else numbering depth; else 1."""
+    hashes = []
+    for heading in headings:
+        match = re.match(r"\s*(#+)", heading.text)
+        hashes.append(len(match.group(1)) if match else 0)
+    vary = len({count for count in hashes if count}) > 1
+    floor = min((count for count in hashes if count), default=1)
+    levels = []
+    for heading, count in zip(headings, hashes):
+        if "level" in heading.attributes:
+            levels.append(int(heading.attributes["level"]))
+        elif vary and count:
+            levels.append(count - floor + 1)
+        else:
+            number = re.match(
+                r"\s*#*\s*(\d+(?:\.\d+)*)[.)]?\s", heading.text
+            )
+            levels.append(number.group(1).count(".") + 1 if number else 1)
+    return levels
 
 
 def _derive_bibliography_region(lines: list[str]) -> list[str]:
@@ -196,6 +220,25 @@ def accept_structure(
 
     sections: list[dict[str, Any]] = []
     ordered_headings = sorted(headings, key=lambda item: item.first)
+    levels = _heading_levels(ordered_headings)
+    if ordered_headings and ordered_headings[0].first > 0:
+        # Lines before the first heading: one front_matter section, ordinal 0
+        # (headings keep ordinals 1..n), listed first.
+        sections.append(
+            {
+                "section_id": f"sec_{revision_id}_0",
+                "heading": "",
+                "role": "front_matter",
+                "level": 1,
+                "parent": None,
+                "source_units": [
+                    f"L{index + 1}"
+                    for index in range(ordered_headings[0].first)
+                    if index not in bibliography_lines
+                ],
+            }
+        )
+    stack: list[tuple[int, str]] = []
     for ordinal, heading in enumerate(ordered_headings, 1):
         end = (
             ordered_headings[ordinal].first
@@ -203,11 +246,19 @@ def accept_structure(
             else len(after)
         )
         inside = heading.first in bibliography_lines
+        level = levels[ordinal - 1]
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        parent = stack[-1][1] if stack else None
+        section_id = f"sec_{revision_id}_{ordinal}"
+        stack.append((level, section_id))
         sections.append(
             {
-                "section_id": f"sec_{revision_id}_{ordinal}",
+                "section_id": section_id,
                 "heading": heading.text,
                 "role": "bibliography" if inside else heading_role(heading.text),
+                "level": level,
+                "parent": parent,
                 "source_units": [
                     f"L{index + 1}"
                     for index in range(heading.first, end)

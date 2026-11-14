@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CODEX_DIR = ROOT / ".codex" / "agents"
 OMP_DIR = ROOT / ".omp" / "agents"
 CLAUDE_DIR = ROOT / ".claude" / "agents"
+# Claude-only agents that are not ingestion worker profiles.
+NON_WORKER_AGENTS = {"paperclaw-query"}
 
 TASK_METHODS = ["get_task", "read_task_lines", "submit_task", "renew_task_lease"]
 TASK_MCP_TOOLS = sorted(f"mcp__paperclaw-task__{name}" for name in TASK_METHODS)
@@ -27,6 +29,7 @@ COORDINATOR_SERVER = "paperclaw-coordinator"
 AGENT_NAMES = [
     "paperclaw-worker-mini",
     "paperclaw-worker-standard",
+    "paperclaw-worker-strong",
 ]
 
 
@@ -118,7 +121,7 @@ def _service_worker_agents() -> set[str]:
 def test_host_dirs_define_same_agent_names() -> None:
     codex = {p.stem for p in CODEX_DIR.glob("*.toml")}
     omp = {p.stem for p in OMP_DIR.glob("*.md")}
-    claude = {p.stem for p in CLAUDE_DIR.glob("*.md")}
+    claude = {p.stem for p in CLAUDE_DIR.glob("*.md")} - NON_WORKER_AGENTS
     assert codex == omp == claude
     assert codex == set(AGENT_NAMES)
 
@@ -145,7 +148,7 @@ def test_no_host_defines_a_profile_the_server_cannot_return() -> None:
         ("omp", OMP_DIR, "*.md"),
         ("claude", CLAUDE_DIR, "*.md"),
     ):
-        defined = {p.stem for p in directory.glob(pattern)}
+        defined = {p.stem for p in directory.glob(pattern)} - NON_WORKER_AGENTS
         assert defined == returned, (
             f"{label} profiles {sorted(defined)} differ from the worker_agent names "
             f"service.py returns {sorted(returned)}"

@@ -47,6 +47,7 @@ CONFIRMABLE_CODES = frozenset(
         "incomplete_bibliography_entry",
         "ambiguous_same_line_bibliography_entries",
         "unmarked_bibliography_text",
+        "citation_dropped",
         "citation_context_coverage_mismatch",
         "summary_section_coverage_mismatch",
         "missing_paper_summary",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -50,7 +51,7 @@ def _structure(
                 final_line,
                 final_line,
                 task["claim_token"],
-            )["paper_text"].removeprefix(f"[L{final_line}] ").rstrip("\n")
+            ).split("\n")[1].removeprefix(f"L{final_line}\t")
             + "</pc-bibliography>",
         ]
     )
@@ -80,6 +81,7 @@ def test_staged_ingest_scopes_bibliography_and_stitches_citations(
         "Title\nAda Author\n2024\nSee Smith (2020) and [1].\n"
         "References\n[1] Smith. 2020. A Book.\n",
     )
+    service.task_format = 1  # this test asserts the legacy (v1) assignment objects
     run = service.ingest()
     structure_id = run["ready_tasks"][0]["task_id"]
     structure_task = service.get_task(structure_id)
@@ -115,15 +117,12 @@ def test_staged_ingest_scopes_bibliography_and_stitches_citations(
     assert bibliography_task["source"]["allowed_ranges"] == [
         {"start_line": 6, "end_line": 6}
     ]
-    assert (
-        service.read_task_lines(
-            bibliography_id,
-            1,
-            5,
-            bibliography_task["claim_token"],
-        )["error"]
-        == "invalid_line_range"
-    )
+    assert "context-only" in service.read_task_lines(
+        bibliography_id, 1, 5, bibliography_task["claim_token"]
+    ).split("\n")[0]
+    assert service.read_task_lines(
+        bibliography_id, 1, 99, bibliography_task["claim_token"]
+    )["error"] == "invalid_line_range"
 
     indexed = service.submit_task(
         bibliography_id,
@@ -261,9 +260,9 @@ def test_staged_ingest_scopes_bibliography_and_stitches_citations(
     finalized = service.finalize_revision(revision_id)
     assert finalized["publication_state"] == "finalized"
     publication_id = finalized["publication_id"]
-    assert service.corpus_publication(publication_id)["revision_id"] == revision_id
-    assert len(service.corpus_citations(publication_id)) == 2
-    assert service.corpus_summaries(publication_id)["paper"]["summary"] == (
+    assert service._corpus().publication(publication_id)["revision_id"] == revision_id
+    assert len(service._corpus().citations_for(publication_id)) == 2
+    assert service._corpus().summaries_for(publication_id)["paper"]["summary"] == (
         "The paper cites Smith (2020)."
     )
 
@@ -443,6 +442,7 @@ def _reach_citation_stage(
     entry_text: str,
 ) -> tuple[IngestService, dict]:
     service = _service(tmp_path, text)
+    service.task_format = 1  # callers assert the legacy (v1) assignment objects
     run = service.ingest()
     structure_id = run["ready_tasks"][0]["task_id"]
     assert _structure(
@@ -463,7 +463,7 @@ def _reach_citation_stage(
     return service, run
 
 
-def test_bibliography_index_diagnostic_names_line_and_repeated_marker(
+def test_bibliography_index_tolerates_echoed_region_wrapper(
     tmp_path: Path,
 ) -> None:
     service = _service(tmp_path, "Title\nReferences\nSmith. 2020. A Book.\n")
@@ -484,40 +484,10 @@ def test_bibliography_index_diagnostic_names_line_and_repeated_marker(
         '@@ [L3] @@\n<pc-bib id="bib_smith_2020">Smith. 2020. A Book.</pc-bib>'
         "</pc-bibliography>"
     )
-    rejected = service.submit_task(bibliography_id, repeated, task["claim_token"])
+    accepted = service.submit_task(bibliography_id, repeated, task["claim_token"])
 
-    assert rejected["outcome"] == "retry_required"
-    (item,) = rejected["diagnostics"]
-    assert item["line"] == "L3"
-    assert item["offending_markers"] == ["</pc-bibliography>"]
-    assert item["source_line"].endswith("</pc-bibliography>")
-    instruction = item["instruction"]
-    assert "`</pc-bibliography>` at L3 is already in the source" in instruction
-    assert "do not repeat it" in instruction
-    assert "Only <pc-bib> markers may be added" in instruction
-    assert "</pc-bib> right after its last printed character" in instruction
-
-    # Diagnostic codes stay stable and the detail survives into the retry view.
-    with service._database() as database:
-        stored = database.execute(
-            "SELECT diagnostics FROM task_submissions WHERE task_id = ?",
-            [bibliography_id],
-        ).fetchone()[0]
-    stored = json.loads(stored) if isinstance(stored, str) else stored
-    assert [entry["code"] for entry in stored] == [
-        "marker_not_allowed_in_bibliography_index"
-    ]
-    assert stored[0]["units"] == ["L3"]
-    assert stored[0]["received"] == "</pc-bibliography>"
-    retry = service.get_task(bibliography_id)
-    assert retry["previous_attempt"]["diagnostics"][0]["offending_markers"] == [
-        "</pc-bibliography>"
-    ]
-
-    corrected = '@@ [L3] @@\n<pc-bib id="bib_smith_2020">Smith. 2020. A Book.</pc-bib>'
-    assert service.submit_task(
-        bibliography_id, corrected, retry["claim_token"]
-    )["outcome"] == "continue"
+    # The echoed region wrapper is tolerated, not a marker_not_allowed error.
+    assert accepted["outcome"] == "continue"
 
 
 def test_marker_not_allowed_reports_a_new_marker_that_is_not_in_the_source(
@@ -711,40 +681,82 @@ def test_invalid_line_range_explains_the_one_range_rule(tmp_path: Path) -> None:
 
     sections_id = _task_for("summaries:sections:0001")
     sections_task = service.get_task(sections_id)
-    ranges = sections_task["source"]["allowed_ranges"]
-    assert len(ranges) == 2
-    assert "ONE range in source.allowed_ranges" in sections_task["instructions"]
-    assert "one at a time" in sections_task["instructions"]
-
-    # A window that spans both section ranges is rejected with guidance.
-    error = service.read_task_lines(
-        sections_id,
-        ranges[0]["start_line"],
-        ranges[1]["end_line"],
-        sections_task["claim_token"],
-    )
+    # The two contiguous section ranges are served as ONE merged range ...
+    assert sections_task["source"]["allowed_ranges"] == [{"start_line": 2, "end_line": 5}]
+    assert "ONE range in source.allowed_ranges" not in sections_task["instructions"]
+    # ... so one read covers both sections; get_task already carried it.
+    assert sections_task["first_read"].startswith(f"#task {sections_id} lines 2-5")
+    whole = service.read_task_lines(sections_id, 2, 5, sections_task["claim_token"])
+    assert re.sub(r" lease_left=\d+", "", whole) == sections_task["first_read"]
+    assert [row.split("\t")[0] for row in whole.split("\n")[1:]] == ["L2", "L3", "L4", "L5"]
+    # Lines outside the allowed range are readable but flagged context-only.
+    context = service.read_task_lines(sections_id, 1, 5, sections_task["claim_token"])
+    assert context.split("\n")[0].endswith("context-only")
+    error = service.read_task_lines(sections_id, 1, 99, sections_task["claim_token"])
     assert error["error"] == "invalid_line_range"
-    assert "ONE of allowed_ranges" in error["message"]
-    assert "one at a time" in error["message"]
-    assert error["requested"] == {
-        "start_line": ranges[0]["start_line"],
-        "end_line": ranges[1]["end_line"],
-    }
-    assert error["max_lines"] == 200
-    assert error["allowed_ranges"]
-    # Reading one range at a time works.
-    ok = service.read_task_lines(
-        sections_id,
-        ranges[0]["start_line"],
-        ranges[0]["end_line"],
-        sections_task["claim_token"],
-    )
-    assert "paper_text" in ok
+    assert error["allowed_ranges"] == [{"start_line": 2, "end_line": 5}]
+    # A read spanning a gap between two allowed ranges returns every line.
+    with service._database() as database:
+        database.execute(
+            "UPDATE tasks SET scope_ranges = ? WHERE task_id = ?",
+            [json.dumps([{"start": 2, "end": 2}, {"start": 5, "end": 5}]), sections_id],
+        )
+    gap = service.read_task_lines(sections_id, 2, 5, sections_task["claim_token"])
+    assert [row.split("\t")[0] for row in gap.split("\n")[1:]] == ["L2", "L3", "L4", "L5"]
 
-    # Single-range tasks do not carry the multi-range sentence.
-    paper_task = service.get_task(_task_for("summaries:paper"))
-    assert len(paper_task["source"]["allowed_ranges"]) == 1
-    assert "ONE range in source.allowed_ranges" not in paper_task["instructions"]
+
+def test_dropped_citation_is_reported_only_by_the_shard_that_holds_its_line(
+    tmp_path: Path,
+) -> None:
+    body = ["Title"] + [f"Body line {index}" for index in range(1, 404)]
+    body[199] = "Evidence [2] printed without a marker."  # line 200
+    text = "\n".join([*body, "References", "Smith. 2020. A Book."]) + "\n"
+    service = _service(tmp_path, text)
+    # ~19 chars per line at 2800 chars per worker gives three citation shards.
+    service._shard_budget_chars = lambda kind, fixed: 2800  # type: ignore[method-assign]
+    run = service.ingest()
+    structure_id = run["ready_tasks"][0]["task_id"]
+    assert _structure(
+        service,
+        structure_id,
+        references_line=405,
+        final_line=406,
+        bibliography_type="author_year",
+    )["outcome"] == "accepted"
+    bibliography_id = service.ready_tasks()[0]["task_id"]
+    assert _index_one(
+        service, bibliography_id, 406, "Smith. 2020. A Book.", "bib_smith_2020"
+    )["outcome"] == "continue"
+    task = service.get_task(bibliography_id)
+    assert service.submit_task(bibliography_id, "", task["claim_token"])[
+        "outcome"
+    ] == "accepted"
+
+    shards = sorted(
+        (
+            (item["task_id"], service.get_task(item["task_id"]))
+            for item in service.ready_tasks()
+            if item["stage"] == "citations"
+        ),
+        key=lambda pair: pair[1]["source"]["allowed_ranges"][0]["start_line"],
+    )
+    assert len(shards) == 3
+    (first_id, first), (second_id, second), (third_id, third) = shards
+    assert second["source"]["allowed_ranges"][0]["start_line"] <= 200 <= (
+        second["source"]["allowed_ranges"][0]["end_line"]
+    )
+    # No shard marks anything, so only the shard that prints [2] may complain.
+    assert service.submit_task(first_id, "", first["claim_token"])[
+        "outcome"
+    ] != "retry_required"
+    rejected = service.submit_task(second_id, "", second["claim_token"])
+    assert rejected["outcome"] == "retry_required"
+    assert [(item["line"], item["check"]) for item in rejected["diagnostics"]] == [
+        ("L200", ["citation_dropped"])
+    ]
+    assert service.submit_task(third_id, "", third["claim_token"])[
+        "outcome"
+    ] != "retry_required"
 
 
 def test_disallowed_marker_helper_reports_each_line_and_marker() -> None:

@@ -10,7 +10,7 @@ def answer_front_matter(service: Any, task_id: str, claimed: dict[str, Any] | No
     task = claimed if claimed is not None else service.get_task(task_id)
     assert "claim_token" in task, task
     read = service.read_task_lines(task_id, 1, 1, task["claim_token"])
-    first = re.sub(r"^\[L1\] ", "", read["paper_text"].rstrip("\n"))
+    first = read.split("\n", 1)[1].split("\t", 1)[1]
     result = service.submit_task(
         task_id, f"@@ [L1] @@\n<pc-author>{first}</pc-author>", task["claim_token"]
     )

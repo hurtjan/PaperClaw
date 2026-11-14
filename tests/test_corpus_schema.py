@@ -29,14 +29,16 @@ def _tables(con: duckdb.DuckDBPyConnection) -> set[str]:
 def _seed(con: duckdb.DuckDBPyConnection) -> None:
     for pid in ("pub_a", "pub_b", "legacy_pub_1"):
         con.execute(
-            "INSERT INTO publications VALUES (?, ?, 'T', '[]', 2020, 'x', '{}', current_timestamp, current_timestamp)",
+            "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, 'T', '[]', 2020, 'x', '{}', current_timestamp, current_timestamp)",
             [pid, "rev_" + pid],
         )
     for rid, handle in (("ref_1", "bib_1"), ("ref_2", "bib_2")):
         con.execute(
-            "INSERT INTO bibliography_references VALUES (?, 'pub_a', ?, 'p', '{}', NULL, 'indexed', '{}')",
+            "INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance) VALUES (?, 'pub_a', ?, 'p', '{}', NULL, 'indexed', '{}')",
             [rid, handle],
         )
+    if "revision_id" in {r[0] for r in con.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'bibliography_references'").fetchall()}:
+        con.execute("UPDATE bibliography_references SET revision_id = 'rev_pub_a'")
     con.execute("INSERT INTO citation_occurrences VALUES ('occ_1', 'pub_a', 'rev_pub_a', '(1)', '[]', 0, 3, NULL, 'resolved', '{}')")
     con.execute("INSERT INTO occurrence_references VALUES ('occ_1', 'ref_1', 'bib_1', 'resolved')")
 
@@ -55,7 +57,7 @@ def _v1_database(path: Path) -> None:
 def test_fresh_create_is_current_version(tmp_path: Path) -> None:
     store = CorpusStore(tmp_path / "c.duckdb")
     with store._connection() as con:
-        assert schema_version(con) == SCHEMA_VERSION == 7
+        assert schema_version(con) == SCHEMA_VERSION
         assert V2_TABLES <= _tables(con)
         assert check_link_invariants(con) == {}
         con.execute("SELECT * FROM citation_edges").fetchall()
@@ -68,14 +70,14 @@ def test_v1_migration_preserves_data_and_is_idempotent(tmp_path: Path) -> None:
     store = CorpusStore(path)
     for _ in range(3):
         with store._connection() as con:
-            assert schema_version(con) == 7
+            assert schema_version(con) == 8
             assert V2_TABLES <= _tables(con)
             assert con.execute("SELECT COUNT(*) FROM publications").fetchone()[0] == 3
             assert con.execute("SELECT COUNT(*) FROM bibliography_references").fetchone()[0] == 2
             assert con.execute("SELECT COUNT(*) FROM legacy_rows").fetchone()[0] == 1
-            assert con.execute("SELECT COUNT(*) FROM corpus_schema").fetchone()[0] == 7
+            assert con.execute("SELECT COUNT(*) FROM corpus_schema").fetchone()[0] == 8
     with store._read_connection() as con:
-        assert schema_version(con) == 7
+        assert schema_version(con) == 8
 
 
 def test_citation_edges_view_follows_accepted_link_only(tmp_path: Path) -> None:
@@ -132,7 +134,7 @@ def test_read_connection_retries_while_writer_holds_file(tmp_path: Path) -> None
     thread.start()
     started.wait(5)
     with store._read_connection() as con:
-        assert schema_version(con) == 7
+        assert schema_version(con) == SCHEMA_VERSION
     thread.join()
 
 
@@ -191,7 +193,7 @@ def test_invariant_checks_catch_violations(tmp_path: Path) -> None:
         con.execute("INSERT INTO publication_identifiers VALUES ('pub_missing', 'doi', '10.9/z', NULL, NULL)")
         con.execute("INSERT INTO publication_keys (publication_id, title_key, title_prefix, first_author, year) VALUES ('pub_missing', 'k', 'k', 'a', 2020)")
         con.execute("INSERT INTO reference_keys VALUES ('ref_missing', 'pub_a', 'k', 'k', 'a', 2020, NULL, NULL)")
-        con.execute("INSERT INTO publication_relations VALUES ('pub_a', 'pub_a', 'same_work', NULL, NULL)")
+        con.execute("INSERT INTO publication_relations(publication_id, related_publication_id, kind, batch_id, provenance) VALUES ('pub_a', 'pub_a', 'same_work', NULL, NULL)")
         found = check_link_invariants(con)
         assert set(found) == {
             "multiple_accepted_links", "accepted_marker_mismatch", "identifier_unknown_publication",

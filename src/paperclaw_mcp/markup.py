@@ -48,6 +48,7 @@ _ALLOWED_ATTRIBUTES = {
     "bibliography": {"type"},
     "bib": {"id"},
     "cite": {"ref", "refs", "resolution"},
+    "heading": {"level"},
 }
 
 
@@ -90,6 +91,12 @@ def marker_attributes(match: re.Match[str]) -> dict[str, str]:
             reject(
                 "invalid_bibliography_type",
                 f"Unknown bibliography type '{style}'.",
+            )
+    if name == "heading" and "level" in attributes:
+        if attributes["level"] not in {"1", "2", "3", "4", "5", "6"}:
+            reject(
+                "invalid_heading_level",
+                "Heading level must be an integer from 1 to 6.",
             )
     if name == "cite" and "ref" in attributes and "refs" in attributes:
         reject(

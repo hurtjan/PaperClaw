@@ -186,16 +186,16 @@ counts. The backup is in `data/backups/2026-10-10-pre-backfill/`.
 
 ## Query surface
 
-- **`citations(publication_id)`.** Each occurrence carries
+- **`citations ID`.** Each occurrence carries
   `references[].target_publication_id`.
-- **`references(publication_id)`.** The bibliography in order, each entry with
+- **`refs ID`.** The bibliography in order, each entry with
   its link, or null.
-- **`cited_by(publication_id, limit=200)`.** Citing references through accepted
+- **`cited-by ID [--limit N]`.** Citing references through accepted
   links, paginated with `total` and `truncated`.
 
 On a v1 corpus all three return null links or an empty result and create
-nothing. The query server tools are named `references` and `cited_by`; the
-coordinator mirrors are `corpus_references` and `corpus_cited_by`.
+nothing. The query commands are `citations`, `refs` and `cited-by`, run through
+`run(script)`.
 
 ## S2 citer identification
 

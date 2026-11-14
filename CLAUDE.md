@@ -31,15 +31,22 @@ but are never called from the coordinator.
 
 ## Research questions
 
-Corpus/paper questions: use `paperclaw-query` (`mcp__paperclaw-query__*`); call
-its `guide` tool first and follow it (include that in subagent briefs).
+Corpus/paper questions: use `paperclaw-query` (`mcp__paperclaw-query__guide`,
+`run`, `start`); call `guide` first and follow it. For delegated lookups use the
+`paperclaw-query` agent and pass it the rules and a session key from `start`.
 
 ## Permissions
 
 `.claude/settings.json` pre-allows the four task tools, every coordinator tool
 except `finalize_revision`, and all query tools, so workers are not stopped by
 permission prompts or the auto-mode classifier. `finalize_revision` publishes to
-the corpus and asks each time.
+the corpus and asks each time. `identity_review_apply` and `identity_review_undo` write
+the corpus as well and also ask each time. `identity_review` and `identity_review_decide` are pre-allowed.
+The autopilot run tools `run_status`, `run_holds` and `run_resolve` are pre-allowed; they touch only the
+run database. `run_authorize_finalize` turns on a run's auto-finalize (corpus writes, after a backup)
+and asks each time. `run_control` is pre-allowed (run database plus worker processes); `run_rerun_stage`
+asks each time (it spends tokens and supersedes a revision).
+`legacy_rerun` (spends tokens, step 5b) and `legacy_rerun_undo` (corpus write) ask each time.
 
 ## Live E2E
 

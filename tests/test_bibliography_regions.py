@@ -61,7 +61,7 @@ def test_reference_list_heading_wording_is_not_checked(tmp_path: Path) -> None:
     assert records["warnings"] == []
     assert records["bibliographies"][0]["heading"] == "Further reading"
     assert records["bibliographies"][0]["content_start"] == "L5"
-    assert [section["role"] for section in records["sections"]] == [
+    assert [section["role"] for section in records["sections"] if section["role"] != "front_matter"] == [
         "introduction",
         "bibliography",
     ]
@@ -104,7 +104,7 @@ def test_reference_list_without_heading_is_accepted(
     assert region["heading_unit"] is None
     assert region["start_unit"] == region["content_start"] == "L4"
     # The preceding section no longer swallows the reference list.
-    assert records["sections"][0]["source_units"] == ["L2", "L3"]
+    assert [x for x in records["sections"] if x["role"] != "front_matter"][0]["source_units"] == ["L2", "L3"]
 
 
 def test_several_reference_lists_flow_through_the_pipeline(
@@ -160,12 +160,12 @@ def test_several_reference_lists_flow_through_the_pipeline(
         f"bibreg_{revision_id}_1",
         f"bibreg_{revision_id}_2",
     ]
-    assert [section["role"] for section in records["sections"]][1::2] == [
+    assert [section["role"] for section in records["sections"] if section["role"] != "front_matter"][1::2] == [
         "bibliography",
         "bibliography",
     ]
-    assert records["sections"][0]["source_units"] == ["L2", "L3"]
-    assert records["sections"][2]["source_units"] == ["L6", "L7"]
+    assert [x for x in records["sections"] if x["role"] != "front_matter"][0]["source_units"] == ["L2", "L3"]
+    assert [x for x in records["sections"] if x["role"] != "front_matter"][2]["source_units"] == ["L6", "L7"]
 
     bibliography_id = service.ready_tasks()[0]["task_id"]
     bibliography = service.get_task(bibliography_id)

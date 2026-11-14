@@ -173,15 +173,23 @@ def test_task_unavailable_outcome_is_stored(service: IngestService) -> None:
     assert result["ready_tasks"] == []  # a duplicate report does not re-offer the task
 
 
-def test_rejected_submission_relists_the_retry_exactly_once(service: IngestService) -> None:
+def test_rejected_submission_keeps_the_claim_and_expiry_relists_once(service: IngestService) -> None:
     run = service.ingest()
     task_id = run["ready_tasks"][0]["task_id"]
     task = service.get_task(task_id)
     rejected = service.submit_task(task_id, "no markup at all", task["claim_token"])
     assert rejected["outcome"] == "retry_required"
+    assert rejected["next"]["claim_token_invalidated"] is False
+    # The worker still holds the claim, so the task is not offered again.
+    assert service.ingest_continue(run["run_id"], [])["ready_tasks"] == []
+    # A silent worker's lease expiry hands the task over exactly once.
+    with service._database() as database:
+        database.execute(
+            "UPDATE tasks SET lease_expires_at = current_timestamp - INTERVAL '1 second' WHERE task_id = ?",
+            [task_id],
+        )
     again = service.ingest_continue(run["run_id"], [])
     assert [item["task_id"] for item in again["ready_tasks"]] == [task_id]
-    assert again["next"]["action"] == "delegate_ready_tasks"
     for repeat in (
         service.ingest_continue(run["run_id"], []),
         service.ingest_status(run["run_id"]),

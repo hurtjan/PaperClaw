@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import json
 import re
+import shutil
 import time
 from contextlib import contextmanager
 from hashlib import sha256
@@ -20,12 +21,18 @@ import duckdb
 from . import identifiers as ids
 from . import matching
 from .citations import cut_context
+from .database import locked_connection
 from .markup import strip_markers
 from .patch import addressed_units
 from .structure import own_identifiers_for
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 10
+# Highest version ``_migrate`` applies on its own to an EXISTING corpus when connecting.
+# v9 rebuilds ``publication_relations``; a shared live corpus is upgraded only through
+# ``CorpusStore.upgrade_schema`` (backup first).  v10 (revision scoping) is likewise explicit-only.
+# Fresh databases are created at v10.
+AUTO_MIGRATE_MAX = 8
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS corpus_schema(version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL);
@@ -42,6 +49,7 @@ CREATE TABLE IF NOT EXISTS publication_revisions (
     workflow_status VARCHAR NOT NULL, source_complete BOOLEAN,
     artifact_sha256 VARCHAR NOT NULL, provenance JSON NOT NULL,
     finalized_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+    status VARCHAR DEFAULT 'active', previous_state JSON,
     PRIMARY KEY (publication_id, revision_id)
 );
 CREATE TABLE IF NOT EXISTS bibliography_references (
@@ -357,6 +365,12 @@ class LinkInvariantError(ValueError):
     """Raised by ``assert_link_invariants`` when the link layer is inconsistent."""
 
 
+def _rev_publication(target: str, rev_targets: dict[str, str] | None) -> str:
+    """Publication a ``rev:<id>`` target publishes as: the revision's re-run target, else ``pub_<id>``."""
+    revision = target[4:]
+    return (rev_targets or {}).get(revision) or "pub_" + revision
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, default=str)
 
@@ -367,6 +381,39 @@ def _digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             hasher.update(block)
     return hasher.hexdigest()
+
+
+def undo_target_revision(con: Any, publication_id: str, revision_id: str) -> dict[str, Any]:
+    """Undo a target-mode finalize: restore the snapshot and mark the revision retired (nothing is deleted)."""
+    row = con.execute(
+        "SELECT status, CAST(previous_state AS VARCHAR), json_extract_string(provenance, '$.origin') "
+        "FROM publication_revisions WHERE publication_id = ? AND revision_id = ?", [publication_id, revision_id],
+    ).fetchone()
+    if row is None or row[2] != "legacy_rerun":
+        raise ValueError(f"{revision_id} is not a legacy_rerun revision of {publication_id}")
+    status, previous, _ = row
+    if status == "retired":
+        return {"undone": False, "reason": "already retired", "publication_id": publication_id, "revision_id": revision_id}
+    current = con.execute("SELECT representative_revision_id FROM publications WHERE publication_id = ?", [publication_id]).fetchone()
+    if current is None or current[0] != revision_id:
+        raise ValueError(f"{revision_id} is not the representative revision of {publication_id}")
+    if previous is None:
+        raise ValueError(f"{revision_id} has no previous_state snapshot")
+    snap = json.loads(previous)
+    con.execute(
+        "UPDATE publications SET representative_revision_id = ?, state = ?, manifest = CAST(? AS JSON) WHERE publication_id = ?",
+        [snap["representative_revision_id"], snap["state"], _json(snap["manifest"]), publication_id],
+    )
+    con.execute(
+        "UPDATE publication_revisions SET status = 'retired' WHERE publication_id = ? AND revision_id = ?",
+        [publication_id, revision_id],
+    )
+    counts = {
+        table: con.execute(f"SELECT COUNT(*) FROM {table} WHERE publication_id = ? AND revision_id = ?", [publication_id, revision_id]).fetchone()[0]
+        for table in ("sections", "bibliography_references", "citation_occurrences")
+    }
+    return {"undone": True, "publication_id": publication_id, "revision_id": revision_id,
+            "restored_revision_id": snap["representative_revision_id"], "kept_rows": counts}
 
 
 def _id(prefix: str, *values: str) -> str:
@@ -381,6 +428,28 @@ def schema_version(con: Any) -> int:
     if not exists:
         return 0
     return con.execute("SELECT COALESCE(MAX(version), 0) FROM corpus_schema").fetchone()[0]
+
+
+REVISION_SCOPE_VERSION = 10
+
+
+def revision_scope_sql(version: int, alias: str, pub_col: str = "publication_id",
+                       revision: str | None = None, publications: str = "publications") -> tuple[str, list[Any]]:
+    """The one revision-scope predicate (step 5b reader rule) for rows of ``alias``.
+
+    Below schema v10 it is ``TRUE`` (strict no-op).  At v10 a row is shown only when
+    ``alias.revision_id`` equals its publication's (``alias.pub_col``) representative revision,
+    or ``revision`` when given (audit override).  ``pub_col`` may be qualified (``o.publication_id``)
+    for tables without their own publication_id (section_summaries, citation_contexts).  NULL revision_ids are hidden.
+    ``publications`` names the publications table (e.g. ``c.publications`` on an attached corpus).
+    Returns ``(sql, params)``; ``params`` belongs at the predicate's position.
+    """
+    if version < REVISION_SCOPE_VERSION:
+        return "TRUE", []
+    if revision is not None:
+        return f"{alias}.revision_id = ?", [revision]
+    return (f"{alias}.revision_id = (SELECT rs_p.representative_revision_id FROM {publications} rs_p "
+            f"WHERE rs_p.publication_id = {pub_col if '.' in pub_col else f'{alias}.{pub_col}'})"), []
 
 
 # Schema v7: everything S2 returns.  ``raw`` holds the full S2 paper object; typed columns
@@ -399,6 +468,309 @@ _SCHEMA_V7 = (
     + [f"ALTER TABLE s2_citing ADD COLUMN IF NOT EXISTS {c} {t}"
        for c, t in (("external_ids", "JSON"), ("oa_pdf_url", "VARCHAR"), ("citation_count", "INTEGER")) + _S2_PAPER_COLUMNS]
 )
+
+
+# Schema v8: publications.state was written with the workflow status; backfill it once.
+_SCHEMA_V8 = [
+    "UPDATE publications SET state = 'finalized' WHERE state IN ('ready_to_finalize', 'ready_to_finalize_with_warnings')",
+]
+
+
+# Schema v9: legacy carry-over and identity review (see .memory/legacy-carryover-plan.md
+# "Schema v9" and legacy-identity-review-plan.md section 2d).  Applied to an existing
+# corpus ONLY by ``CorpusStore.upgrade_schema`` (backup first); fresh databases get it at
+# creation.  Keys:
+# - Full text (user decision 2026-11-09, option A): ``publication_lines`` holds ONE ROW PER
+#   LINE, PK(publication_id, revision_id, line_no); lines are exactly
+#   ``patch.addressed_units(normalized.txt)`` (1-based, ``line_no`` = the ``L<n>`` anchor of
+#   source_units), raw with markers kept (readers strip them).  ``publication_texts`` is a
+#   small header per stored text, PK(publication_id, revision_id): source, n_lines, sha256 of
+#   the whole file, provenance.  Legacy texts are NOT copied: ``read_publication_lines`` serves
+#   ``legacy_pub_<id>`` from the ``legacy_papers`` replica (split on "\n" like
+#   addressed_units).  Only ``store_publication_text`` / ``read_publication_lines`` /
+#   ``publication_text_info`` touch these tables (plus ``remove_publication``'s delete).
+# - ``section_texts``: PK ``section_id`` (one raw/clean text per section).
+# - ``identity_reviews``: surrogate ``review_id``; ``pair_id`` repeats across batches and
+#   superseded rows.  ``identifier_history``: surrogate ``history_id`` (append-only).
+# - ``publication_relations`` is rebuilt (DuckDB cannot alter a CHECK): the first five
+#   columns keep their v8 order; new ``relation_id`` PK, ``status`` ('accepted'|'superseded'),
+#   ``supersedes``, ``origin``, ``confidence``, ``created_at``, and ``accepted_key``
+#   (= publication_id|related|kind while accepted, NULL once superseded; UNIQUE ignores NULL,
+#   like ``reference_links.accepted_reference_id``).  Existing rows become accepted,
+#   origin = provenance.origin or 'legacy'.
+# - ``publications.state`` and ``section_summaries.status`` have no CHECK, so 'retired' and
+#   'legacy_placeholder' need no DDL.  ``link_batches`` is rebuilt to allow 'identity_review'.
+_PUBLICATION_RELATIONS_V9 = """CREATE TABLE publication_relations (
+        publication_id VARCHAR NOT NULL, related_publication_id VARCHAR NOT NULL,
+        kind VARCHAR NOT NULL CHECK (kind IN ('same_work', 'not_same_work', 'legacy_alias_reviewed')),
+        batch_id VARCHAR, provenance JSON,
+        relation_id VARCHAR PRIMARY KEY DEFAULT ('rel_' || CAST(gen_random_uuid() AS VARCHAR)),
+        status VARCHAR NOT NULL DEFAULT 'accepted' CHECK (status IN ('accepted', 'superseded')),
+        supersedes VARCHAR, origin VARCHAR, confidence VARCHAR,
+        created_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+        accepted_key VARCHAR UNIQUE
+    )"""
+_LINK_BATCHES_V9 = """CREATE TABLE link_batches (
+        batch_id VARCHAR PRIMARY KEY,
+        kind VARCHAR NOT NULL CHECK (kind IN ('finalize', 'legacy_import', 'correction', 'relink', 'identity_review')),
+        revision_id VARCHAR, state VARCHAR NOT NULL DEFAULT 'committed',
+        counts JSON, created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+    )"""
+_SCHEMA_V9 = [
+    """CREATE TABLE IF NOT EXISTS publication_texts (
+        publication_id VARCHAR NOT NULL, revision_id VARCHAR NOT NULL,
+        source VARCHAR NOT NULL CHECK (source IN ('pipeline')),
+        n_lines INTEGER NOT NULL, sha256 VARCHAR NOT NULL, provenance JSON,
+        created_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+        PRIMARY KEY(publication_id, revision_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS publication_lines (
+        publication_id VARCHAR NOT NULL, revision_id VARCHAR NOT NULL,
+        line_no INTEGER NOT NULL, text VARCHAR NOT NULL,
+        PRIMARY KEY(publication_id, revision_id, line_no)
+    )""",
+    """CREATE TABLE IF NOT EXISTS section_texts (
+        section_id VARCHAR PRIMARY KEY, raw VARCHAR, clean VARCHAR, flags JSON, provenance JSON
+    )""",
+    "ALTER TABLE publications ADD COLUMN IF NOT EXISTS abstract VARCHAR",
+    "ALTER TABLE publications ADD COLUMN IF NOT EXISTS venue VARCHAR",
+    "ALTER TABLE publication_authors ADD COLUMN IF NOT EXISTS legacy_author_id VARCHAR",
+    # Section hierarchy from structure.records.json (level 1 = body heading, 2 = its subsection,
+    # NULL = unknown; parent_section_id = corpus section_id of the parent, NULL for level 1/unknown).
+    "ALTER TABLE sections ADD COLUMN IF NOT EXISTS level INTEGER",
+    "ALTER TABLE sections ADD COLUMN IF NOT EXISTS parent_section_id VARCHAR",
+    """CREATE TABLE IF NOT EXISTS legacy_author_variants (
+        legacy_author_id VARCHAR PRIMARY KEY, canonical_name VARCHAR, type VARCHAR,
+        name_variants JSON, paper_count INTEGER
+    )""",
+    """CREATE TABLE IF NOT EXISTS identity_reviews (
+        review_id VARCHAR PRIMARY KEY, pair_id VARCHAR NOT NULL,
+        a VARCHAR NOT NULL, b VARCHAR NOT NULL, band VARCHAR, decision VARCHAR,
+        confidence VARCHAR, reason TEXT, origin VARCHAR, batch_id VARCHAR,
+        status VARCHAR NOT NULL CHECK (status IN ('accepted', 'superseded')),
+        supersedes VARCHAR, details JSON,
+        created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+    )""",
+    "CREATE INDEX IF NOT EXISTS idreviews_pair ON identity_reviews(pair_id)",
+    "CREATE INDEX IF NOT EXISTS idreviews_batch ON identity_reviews(batch_id)",
+    """CREATE TABLE IF NOT EXISTS identifier_history (
+        history_id VARCHAR PRIMARY KEY, publication_id VARCHAR NOT NULL,
+        scheme VARCHAR NOT NULL, value VARCHAR NOT NULL, action VARCHAR NOT NULL,
+        batch_id VARCHAR, "at" TIMESTAMP NOT NULL DEFAULT current_timestamp
+    )""",
+    "CREATE INDEX IF NOT EXISTS idhistory_publication ON identifier_history(publication_id)",
+]
+
+
+_REVISION_STATUS_DDL = (
+    "ALTER TABLE publication_revisions ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'active'",
+    "ALTER TABLE publication_revisions ADD COLUMN IF NOT EXISTS previous_state JSON",
+)
+_V10_SCOPED_TABLES = ("sections", "section_summaries", "citation_contexts")
+_BIBLIOGRAPHY_REFERENCES_V10 = """CREATE TABLE bibliography_references (
+        reference_id VARCHAR PRIMARY KEY, publication_id VARCHAR NOT NULL,
+        handle VARCHAR NOT NULL, printed_text TEXT, fields JSON NOT NULL,
+        source_units JSON, status VARCHAR NOT NULL, provenance JSON NOT NULL,
+        revision_id VARCHAR,
+        UNIQUE(publication_id, revision_id, handle)
+    )"""
+_BIBLIOGRAPHY_REFERENCES_COPY_V10 = """INSERT INTO bibliography_references
+       SELECT r.reference_id, r.publication_id, r.handle, r.printed_text, r.fields, r.source_units, r.status,
+              r.provenance, p.representative_revision_id
+       FROM bibliography_references_v9 r LEFT JOIN publications p USING (publication_id)"""
+_DOCUMENT_SUMMARIES_V10 = """CREATE TABLE document_summaries (
+        publication_id VARCHAR NOT NULL, summary TEXT, evidence JSON NOT NULL,
+        status VARCHAR NOT NULL, provenance JSON NOT NULL, revision_id VARCHAR NOT NULL,
+        PRIMARY KEY (publication_id, revision_id)
+    )"""
+# Backfill: every row gets its publication's representative_revision_id (section_summaries via
+# sections, citation_contexts via its occurrence's publication).  Run in this order.
+_V10_BACKFILL = [
+    """UPDATE sections SET revision_id = p.representative_revision_id FROM publications p
+       WHERE p.publication_id = sections.publication_id AND sections.revision_id IS NULL""",
+    """UPDATE section_summaries SET revision_id = s.revision_id FROM sections s
+       WHERE s.section_id = section_summaries.section_id AND section_summaries.revision_id IS NULL""",
+    """UPDATE citation_contexts SET revision_id = p.representative_revision_id
+       FROM citation_occurrences o JOIN publications p ON p.publication_id = o.publication_id
+       WHERE o.occurrence_id = citation_contexts.occurrence_id AND citation_contexts.revision_id IS NULL""",
+]
+_DOCUMENT_SUMMARIES_COPY_V10 = """INSERT INTO document_summaries(publication_id, summary, evidence, status, provenance, revision_id)
+       SELECT d.publication_id, d.summary, d.evidence, d.status, d.provenance,
+              COALESCE(p.representative_revision_id, 'unscoped:' || d.publication_id)
+       FROM document_summaries_v9 d LEFT JOIN publications p USING (publication_id)"""
+
+
+def _view_ddl(name: str) -> str:
+    """Latest ``CREATE OR REPLACE VIEW <name>`` statement from the v2..v8 schema lists."""
+    found = [st for lst in (_SCHEMA_V2, _SCHEMA_V6, list(_SCHEMA_V7), _SCHEMA_V8)
+             for st in lst if st.lstrip().startswith(f"CREATE OR REPLACE VIEW {name} ")]
+    return found[-1]
+
+
+def _citation_edges_v10() -> str:
+    """citation_edges restricted to the citing publication's representative revision's references."""
+    ddl = _view_ddl("citation_edges")
+    ddl = ddl.replace(
+        "JOIN publications p ON p.publication_id = l.publication_id\n       UNION ALL",
+        "JOIN publications p ON p.publication_id = l.publication_id\n"
+        "       JOIN publications cp ON cp.publication_id = o.publication_id AND r.revision_id = cp.representative_revision_id\n"
+        "       UNION ALL", 1)
+    ddl = ddl.replace(
+        "AND r2.publication_id = k.publication_id",
+        "AND r2.publication_id = k.publication_id\n"
+        "                           AND r2.revision_id = (SELECT kp.representative_revision_id FROM publications kp WHERE kp.publication_id = k.publication_id)", 1)
+    assert ddl.count("representative_revision_id") == 2, "citation_edges DDL changed; update _citation_edges_v10"
+    return ddl
+
+
+def _schema_v10_plan() -> list[str]:
+    return [
+        "DROP VIEW s2_citer_overlap, citation_edges",
+        *(f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS revision_id VARCHAR" for t in _V10_SCOPED_TABLES),
+        *_REVISION_STATUS_DDL,
+        "-- backfill revision_id from the publication's representative_revision_id", *_V10_BACKFILL,
+        "-- rebuild bibliography_references (UNIQUE becomes publication_id, revision_id, handle; copy all rows)",
+        _BIBLIOGRAPHY_REFERENCES_V10, _BIBLIOGRAPHY_REFERENCES_COPY_V10,
+        "-- rebuild document_summaries (PK becomes publication_id, revision_id; copy all rows)",
+        _DOCUMENT_SUMMARIES_V10, _DOCUMENT_SUMMARIES_COPY_V10,
+        "-- recreate citation_edges (revision-aware) and s2_citer_overlap",
+        _citation_edges_v10(), _view_ddl("s2_citer_overlap"),
+        "INSERT INTO corpus_schema VALUES (10, current_timestamp)",
+    ]
+
+
+def _apply_v10(con: Any) -> None:
+    """The v10 step inside the caller's transaction; copy-rebuilds keep every row.
+
+    The views over bibliography_references are dropped first and recreated (revision-aware) at the end.
+    """
+    con.execute("DROP VIEW IF EXISTS s2_citer_overlap")
+    con.execute("DROP VIEW IF EXISTS citation_edges")
+    for table in _V10_SCOPED_TABLES:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS revision_id VARCHAR")
+    for statement in _REVISION_STATUS_DDL:
+        con.execute(statement)
+    for statement in _V10_BACKFILL:
+        con.execute(statement)
+    con.execute("DROP INDEX IF EXISTS corpus_references_publication")
+    con.execute("ALTER TABLE bibliography_references RENAME TO bibliography_references_v9")
+    con.execute(_BIBLIOGRAPHY_REFERENCES_V10)
+    con.execute(_BIBLIOGRAPHY_REFERENCES_COPY_V10)
+    con.execute("DROP TABLE bibliography_references_v9")
+    con.execute("CREATE INDEX IF NOT EXISTS corpus_references_publication ON bibliography_references(publication_id)")
+    con.execute("ALTER TABLE document_summaries RENAME TO document_summaries_v9")
+    con.execute(_DOCUMENT_SUMMARIES_V10)
+    con.execute(_DOCUMENT_SUMMARIES_COPY_V10)
+    con.execute("DROP TABLE document_summaries_v9")
+    con.execute(_citation_edges_v10())
+    con.execute(_view_ddl("s2_citer_overlap"))
+    con.execute("INSERT INTO corpus_schema VALUES (10, current_timestamp) ON CONFLICT DO NOTHING")
+
+
+def _schema_v9_plan() -> list[str]:
+    """Every statement the v9 step runs, in order (for ``--dry-run``)."""
+    return list(_SCHEMA_V9) + [
+        "-- rebuild publication_relations (copy existing rows as accepted)", _PUBLICATION_RELATIONS_V9,
+        "CREATE INDEX relations_related ON publication_relations(related_publication_id)",
+        "-- rebuild link_batches (kind CHECK gains 'identity_review')", _LINK_BATCHES_V9,
+        "INSERT INTO corpus_schema VALUES (9, current_timestamp)",
+    ]
+
+
+def _apply_v9(con: Any) -> None:
+    """The v9 step inside the caller's transaction; copy-rebuilds keep every row."""
+    for statement in _SCHEMA_V9:
+        con.execute(statement)
+    con.execute("DROP INDEX IF EXISTS relations_related")
+    con.execute("ALTER TABLE publication_relations RENAME TO publication_relations_v8")
+    con.execute(_PUBLICATION_RELATIONS_V9)
+    con.execute(
+        """INSERT INTO publication_relations(publication_id, related_publication_id, kind, batch_id, provenance,
+                                             relation_id, status, origin, accepted_key)
+           SELECT publication_id, related_publication_id, kind, batch_id, provenance,
+                  'rel_' || substr(sha256(publication_id || chr(0) || related_publication_id || chr(0) || kind), 1, 24),
+                  'accepted', COALESCE(json_extract_string(provenance, '$.origin'), 'legacy'),
+                  publication_id || '|' || related_publication_id || '|' || kind
+           FROM publication_relations_v8"""
+    )
+    con.execute("DROP TABLE publication_relations_v8")
+    con.execute("CREATE INDEX relations_related ON publication_relations(related_publication_id)")
+    con.execute("ALTER TABLE link_batches RENAME TO link_batches_v8")
+    con.execute(_LINK_BATCHES_V9)
+    con.execute("INSERT INTO link_batches SELECT * FROM link_batches_v8")
+    con.execute("DROP TABLE link_batches_v8")
+    con.execute("INSERT INTO corpus_schema VALUES (9, current_timestamp) ON CONFLICT DO NOTHING")
+
+
+# Characters ``str.strip()`` removes (ASCII/Latin-1 part): a legacy text of only these is "no text".
+_STRIP_CHARS_SQL = "chr(32)||chr(9)||chr(10)||chr(11)||chr(12)||chr(13)||chr(28)||chr(29)||chr(30)||chr(31)||chr(133)||chr(160)"
+
+
+_RERUN_SQL = ("EXISTS (SELECT 1 FROM publication_revisions rr WHERE rr.publication_id = {pub} "
+              "AND json_extract_string(rr.provenance, '$.origin') = 'legacy_rerun')")
+
+
+def _ensure_text_lines_view(con: Any) -> None:
+    """(Re)create ``text_lines(publication_id, revision_id, line_no, text)`` on a v9 corpus.
+
+    Serves exactly what ``read_publication_lines`` serves: per publication the one stored
+    revision ``publication_text_info`` picks (pipeline ``publication_lines``), plus, for
+    ``legacy_pub_<id>`` without stored text, the ``legacy_papers.raw_text`` lines (one trailing
+    "\\n" dropped, split on "\\n" only, whitespace-only texts absent).  The legacy branch exists
+    only while ``legacy_papers`` does.  Called on every migrate at schema >= 9.
+    """
+    chosen = """
+        SELECT l.publication_id, l.revision_id, CAST(l.line_no AS INTEGER) AS line_no, l.text
+        FROM publication_lines l
+        JOIN (
+            SELECT publication_id, revision_id FROM (
+                SELECT t.publication_id, t.revision_id, row_number() OVER (
+                    PARTITION BY t.publication_id
+                    ORDER BY (t.revision_id = p.representative_revision_id) DESC, t.created_at DESC) AS rn
+                FROM publication_texts t LEFT JOIN publications p USING (publication_id)
+            ) WHERE rn = 1
+        ) c USING (publication_id, revision_id)"""
+    branches = [chosen]
+    if con.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'legacy_papers'").fetchone()[0]:
+        branches.append(f"""
+        SELECT s.publication_id, s.revision_id, CAST(generate_subscripts(s.parts, 1) AS INTEGER), unnest(s.parts)
+        FROM (
+            SELECT 'legacy_pub_' || lp.paper_id AS publication_id, 'legacy:' || lp.paper_id AS revision_id,
+                   string_split(CASE WHEN suffix(lp.raw_text, chr(10))
+                                     THEN left(lp.raw_text, length(lp.raw_text) - 1) ELSE lp.raw_text END, chr(10)) AS parts
+            FROM legacy_papers lp
+            LEFT JOIN publications p ON p.publication_id = 'legacy_pub_' || lp.paper_id
+            WHERE lp.paper_id IS NOT NULL AND lp.raw_text IS NOT NULL
+              AND trim(lp.raw_text, {_STRIP_CHARS_SQL}) <> ''
+              AND (NOT EXISTS (SELECT 1 FROM publication_texts t WHERE t.publication_id = 'legacy_pub_' || lp.paper_id)
+                   OR {_RERUN_SQL.format(pub="'legacy_pub_' || lp.paper_id")})
+        ) s""")
+    has_own = bool(branches[1:])
+    if con.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'legacy_papers_archive'").fetchone()[0]:
+        # Archive fallbacks, same order as _legacy_raw_text: manifest.legacy_text_from, then the archive row with the same id.
+        own_blank = (f"AND NOT EXISTS (SELECT 1 FROM legacy_papers lp WHERE 'legacy_pub_' || lp.paper_id = p.publication_id "
+                     f"AND lp.raw_text IS NOT NULL AND trim(lp.raw_text, {_STRIP_CHARS_SQL}) <> '')") if has_own else ""
+        branches.append(f"""
+        SELECT s.publication_id, s.revision_id, CAST(generate_subscripts(s.parts, 1) AS INTEGER), unnest(s.parts)
+        FROM (
+            SELECT q.publication_id, q.revision_id,
+                   string_split(CASE WHEN suffix(q.raw, chr(10)) THEN left(q.raw, length(q.raw) - 1) ELSE q.raw END, chr(10)) AS parts
+            FROM (
+                SELECT p.publication_id,
+                       COALESCE((SELECT min(v.revision_id) FROM publication_revisions v
+                                 WHERE v.publication_id = p.publication_id AND v.revision_id LIKE 'legacy:%'),
+                                p.representative_revision_id) AS revision_id,
+                       CASE WHEN a1.raw_text IS NOT NULL AND trim(a1.raw_text, {_STRIP_CHARS_SQL}) <> '' THEN a1.raw_text
+                            WHEN a2.raw_text IS NOT NULL AND trim(a2.raw_text, {_STRIP_CHARS_SQL}) <> '' THEN a2.raw_text END AS raw
+                FROM publications p
+                LEFT JOIN legacy_papers_archive a1 ON a1.paper_id = json_extract_string(p.manifest, '$.legacy_text_from')
+                LEFT JOIN legacy_papers_archive a2 ON 'legacy_pub_' || a2.paper_id = p.publication_id
+                WHERE p.publication_id LIKE 'legacy_pub_%' {own_blank}
+                  AND (NOT EXISTS (SELECT 1 FROM publication_texts t WHERE t.publication_id = p.publication_id)
+                       OR {_RERUN_SQL.format(pub="p.publication_id")})
+            ) q WHERE q.raw IS NOT NULL
+        ) s""")
+    con.execute("CREATE OR REPLACE VIEW text_lines AS " + " UNION ALL ".join(branches))
 
 
 def s2_paper_columns(paper: dict[str, Any]) -> dict[str, Any]:
@@ -427,11 +799,35 @@ def _s2_placeholders(names: tuple[str, ...]) -> str:
     return ", ".join("CAST(? AS JSON)" if n in _S2_JSON_COLUMNS else "?" for n in names)
 
 
-def _migrate(con: Any) -> None:
-    """Idempotent, version-gated upgrade to ``SCHEMA_VERSION`` (v1 tables unchanged)."""
+_SECTION_SUFFIX = re.compile(r"_(\d+)$")
+
+
+def _section_ordinal(items: list[dict[str, Any]], position: int) -> int:
+    """Ordinal of ``items[position - 1]``, independent of list position where ids allow it.
+
+    ``sec_<rev>_<n>`` gives n (headings 1..n; the front_matter section ``sec_<rev>_0`` gives 0).
+    Without a parsable id: position - 1 when the list starts with a front_matter section, else
+    position (the rule before front_matter existed).
+    """
+    item = items[position - 1]
+    if (match := _SECTION_SUFFIX.search(str(item.get("section_id") or ""))) is not None:
+        return int(match.group(1))
+    if items and items[0].get("role") == "front_matter":
+        return position - 1
+    return position
+
+
+def _migrate(con: Any, target: int | None = None) -> None:
+    """Idempotent, version-gated upgrade (v1 tables unchanged).
+
+    ``target=None`` is the connect path: a fresh database goes to ``SCHEMA_VERSION``,
+    an existing one only up to ``AUTO_MIGRATE_MAX`` (never v9 behind the user's back).
+    """
     current = schema_version(con)
     if current > SCHEMA_VERSION:
         raise RuntimeError(f"corpus schema v{current} is newer than supported v{SCHEMA_VERSION}")
+    if target is None:
+        target = SCHEMA_VERSION if current == 0 else max(current, AUTO_MIGRATE_MAX)
     con.execute(_SCHEMA_V1)
     for column in ("details JSON", "purpose VARCHAR", "stance VARCHAR", "claim TEXT", "confidence VARCHAR"):
         try:
@@ -439,7 +835,9 @@ def _migrate(con: Any) -> None:
         except duckdb.CatalogException:
             pass
     con.execute("INSERT INTO corpus_schema VALUES (1, current_timestamp) ON CONFLICT DO NOTHING")
-    if current >= SCHEMA_VERSION:
+    if current >= target:
+        if current >= 9:
+            _ensure_text_lines_view(con)
         return
     con.execute("BEGIN TRANSACTION")
     try:
@@ -464,11 +862,136 @@ def _migrate(con: Any) -> None:
         for statement in _SCHEMA_V7:
             con.execute(statement)
         con.execute("INSERT INTO corpus_schema VALUES (7, current_timestamp) ON CONFLICT DO NOTHING")
+        for statement in _SCHEMA_V8:
+            con.execute(statement)
+        con.execute("INSERT INTO corpus_schema VALUES (8, current_timestamp) ON CONFLICT DO NOTHING")
+        if target >= 9 and current < 9:
+            _apply_v9(con)
+        if target >= 10 and current < 10:
+            _apply_v10(con)
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
         raise
+    if target >= 9:
+        _ensure_text_lines_view(con)
 
+
+def text_lines(text: str) -> list[str]:
+    """Lines of a text exactly as ``patch.addressed_units`` gives them (``[L#] `` removed).
+
+    Unaddressed (legacy) text is split the same way: one trailing newline dropped, then "\n".
+    """
+    try:
+        return addressed_units(text)
+    except Exception:  # legacy raw text has no [L#] addresses
+        return text.removesuffix("\n").split("\n") if text else []
+
+
+def store_publication_text(
+    con: Any, publication_id: str, revision_id: str, role: str, source: str,
+    legacy_key: str | None, text: str, provenance: dict[str, Any] | None = None, *, replace: bool = True,
+) -> bool:
+    """Store one pipeline text (v9) as lines in the caller's transaction; True if written.
+
+    The ONLY writer of text storage.  ``role`` must be 'primary' and ``source`` 'pipeline';
+    ``legacy_key`` must be None (legacy text is read from the replica, never copied).
+    An existing (publication_id, revision_id) text is replaced, or kept with ``replace=False``.
+    """
+    if role != "primary" or source != "pipeline" or legacy_key is not None:
+        raise ValueError("only primary pipeline texts are stored; legacy text is read from legacy_papers")
+    key = [publication_id, revision_id]
+    if con.execute("SELECT 1 FROM publication_texts WHERE publication_id = ? AND revision_id = ?", key).fetchone():
+        if not replace:
+            return False
+        con.execute("DELETE FROM publication_lines WHERE publication_id = ? AND revision_id = ?", key)
+        con.execute("DELETE FROM publication_texts WHERE publication_id = ? AND revision_id = ?", key)
+    lines = text_lines(text)
+    con.execute(
+        """INSERT INTO publication_texts(publication_id, revision_id, source, n_lines, sha256, provenance)
+           VALUES (?, ?, ?, ?, ?, CAST(? AS JSON))""",
+        [publication_id, revision_id, source, len(lines), sha256(text.encode()).hexdigest(), _json(provenance or {})],
+    )
+    _batched(con, "INSERT INTO publication_lines(publication_id, revision_id, line_no, text)", "(?, ?, ?, ?)",
+             [[publication_id, revision_id, n, line] for n, line in enumerate(lines, 1)])
+    return True
+
+
+def _legacy_raw_text(con: Any, publication_id: str) -> str | None:
+    """Legacy text of ``legacy_pub_<id>``: its own legacy_papers.raw_text; else the archive row named by
+    manifest.legacy_text_from; else the archive row with the same id (a split-off publication)."""
+    if not publication_id.startswith("legacy_pub_"):
+        return None
+    tables = {r[0] for r in con.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_name IN ('legacy_papers', 'legacy_papers_archive')").fetchall()}
+    paper_id = publication_id.removeprefix("legacy_pub_")
+    if "legacy_papers" in tables:
+        row = con.execute("SELECT raw_text FROM legacy_papers WHERE paper_id = ?", [paper_id]).fetchone()
+        if row and row[0] and str(row[0]).strip():
+            return row[0]
+    if "legacy_papers_archive" not in tables:
+        return None
+    pointer = con.execute("SELECT json_extract_string(manifest, '$.legacy_text_from') FROM publications WHERE publication_id = ?",
+                          [publication_id]).fetchone()
+    for archive_id in ([pointer[0]] if pointer and pointer[0] else []) + [paper_id]:
+        row = con.execute("SELECT raw_text FROM legacy_papers_archive WHERE paper_id = ?", [archive_id]).fetchone()
+        if row and row[0] and str(row[0]).strip():
+            return row[0]
+    return None
+
+
+def publication_text_info(con: Any, publication_id: str, *, revision_id: str | None = None,
+                          role: str = "primary") -> dict[str, Any] | None:
+    """Which text ``read_publication_lines`` serves: {revision_id, source, n_lines}, or None.
+
+    Stored pipeline text first (the given revision, else the representative one, else the
+    latest); then, for ``legacy_pub_<id>``, the legacy_papers replica.  None before v9.
+    """
+    if role != "primary" or schema_version(con) < 9:
+        return None
+    row = con.execute(
+        """SELECT t.revision_id, t.source, t.n_lines FROM publication_texts t
+           LEFT JOIN publications p USING(publication_id)
+           WHERE t.publication_id = ? AND (? IS NULL OR t.revision_id = ?)
+             -- a pub whose representative is a legacy revision (e.g. after a re-run undo) reads its legacy text,
+             -- never a retired pipeline revision's
+             AND (? IS NOT NULL OR p.representative_revision_id IS NULL
+                  OR NOT starts_with(p.representative_revision_id, 'legacy:') OR t.revision_id = p.representative_revision_id)
+           ORDER BY (t.revision_id = p.representative_revision_id) DESC, t.created_at DESC LIMIT 1""",
+        [publication_id, revision_id, revision_id, revision_id],
+    ).fetchone()
+    if row is not None:
+        return dict(zip(("revision_id", "source", "n_lines"), row))
+    legacy_ok = revision_id is None or revision_id.startswith("legacy:")
+    raw = _legacy_raw_text(con, publication_id) if legacy_ok else None
+    if raw is None:
+        return None
+    rep = con.execute("SELECT representative_revision_id FROM publications WHERE publication_id = ?",
+                      [publication_id]).fetchone()
+    rev = revision_id or (rep[0] if rep else None)
+    return {"revision_id": rev, "source": "legacy_papers", "n_lines": len(text_lines(raw))}
+
+
+def read_publication_lines(
+    con: Any, publication_id: str, start: int | None = None, end: int | None = None, *,
+    revision_id: str | None = None, role: str = "primary",
+) -> list[tuple[int, str]]:
+    """``[(line_no, raw line)]`` for lines start..end (1-based, inclusive); [] when there is no text.
+
+    The ONLY reader of text storage: a BETWEEN over ``publication_lines``, or the legacy replica.
+    """
+    info = publication_text_info(con, publication_id, revision_id=revision_id, role=role)
+    if info is None:
+        return []
+    lo, hi = start or 1, end or info["n_lines"]
+    if info["source"] == "legacy_papers":
+        lines = text_lines(_legacy_raw_text(con, publication_id) or "")
+        return [(n, lines[n - 1]) for n in range(max(lo, 1), min(hi, len(lines)) + 1)]
+    return [tuple(r) for r in con.execute(
+        """SELECT line_no, text FROM publication_lines
+           WHERE publication_id = ? AND revision_id = ? AND line_no BETWEEN ? AND ? ORDER BY line_no""",
+        [publication_id, info["revision_id"], lo, hi],
+    ).fetchall()]
 
 def add_reference_link(
     con: Any,
@@ -560,6 +1083,26 @@ def _batched(con: Any, insert_sql: str, row_template: str, rows: list[list[Any]]
             insert_sql + " VALUES " + ", ".join([row_template] * len(chunk)),
             [value for row in chunk for value in row],
         )
+
+
+def _with_sidecar_identifiers(
+    own: tuple[dict[str, str], str], revision_dir: Path
+) -> tuple[dict[str, str], str]:
+    """Add the arXiv and S2 ids of an ``arxiv_fetch`` sidecar (``source.meta.json``) to the own identifiers."""
+    found, source = own
+    path = revision_dir / "source.meta.json"
+    if not path.is_file():
+        return own
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return own
+    extra: dict[str, str] = {}
+    if arxiv := ids.normalize_arxiv(meta.get("arxiv_id")):
+        extra["arxiv"] = arxiv
+    if meta.get("s2_id"):
+        extra["s2"] = str(meta["s2_id"])
+    return {**extra, **found}, source
 
 
 def classify_publication_identifiers(
@@ -698,7 +1241,7 @@ def write_author_rows(
     """Insert one publication's author and affiliation rows; no-op (False) if it already has authors."""
     if con.execute("SELECT 1 FROM publication_authors WHERE publication_id = ? LIMIT 1", [publication_id]).fetchone():
         return False
-    _batched(con, "INSERT INTO publication_authors", "(?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON))", authors)
+    _batched(con, "INSERT INTO publication_authors(publication_id, position, printed_name, family_key, given, initials, orcid, email, affil_keys)", "(?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON))", authors)
     _batched(con, "INSERT INTO publication_affiliations", "(?, ?, ?, ?)", affiliations)
     return bool(authors)
 
@@ -810,6 +1353,13 @@ def assert_link_invariants(con: Any) -> None:
         raise LinkInvariantError("link invariants violated: " + json.dumps(violations, sort_keys=True))
 
 
+class _DryRun(Exception):
+    """Rolls back a dry-run removal after its exact counts were computed."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result = result
+
+
 class CorpusStore:
     """Own a corpus database at an explicit path, separate from workflow state."""
 
@@ -839,6 +1389,50 @@ class CorpusStore:
                     raise
                 finally:
                     con.close()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def upgrade_schema(self, backup_dir: Path, target: int = SCHEMA_VERSION, dry_run: bool = False) -> dict[str, Any]:
+        """Explicit upgrade of an existing corpus to ``target`` (the only path to v9 and v10).
+
+        Under the writer file lock: checkpoint, copy the file to
+        ``backup_dir/corpus-<UTC ts>-before-v<target>.duckdb``, then migrate in one
+        transaction.  Idempotent: at ``target`` already it returns without a backup.
+        ``dry_run`` only reports the planned statements.
+        """
+        if target != SCHEMA_VERSION:
+            raise ValueError(f"only target v{SCHEMA_VERSION} is supported")
+        if not self.path.is_file():
+            raise FileNotFoundError(f"corpus database does not exist: {self.path}")
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        with lock_path.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                con = duckdb.connect(str(self.path), read_only=dry_run)
+                try:
+                    before = schema_version(con)
+                    if before >= target:
+                        return {"from": before, "to": before, "upgraded": False, "backup": None, "planned": []}
+                    planned = ([] if before >= 9 else _schema_v9_plan()) + _schema_v10_plan()
+                    if dry_run:
+                        return {"from": before, "to": target, "upgraded": False, "backup": None, "planned": planned}
+                    con.execute("CHECKPOINT")
+                finally:
+                    con.close()
+                backup_dir = Path(backup_dir)
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                backup = backup_dir / f"corpus-{stamp}-before-v{target}.duckdb"
+                shutil.copy2(self.path, backup)
+                con = duckdb.connect(str(self.path))
+                try:
+                    con.execute("SET TimeZone = 'UTC'")
+                    _migrate(con, target=target)
+                    con.execute("CHECKPOINT")
+                    after = schema_version(con)
+                finally:
+                    con.close()
+                return {"from": before, "to": after, "upgraded": True, "backup": str(backup), "planned": planned}
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
@@ -875,6 +1469,7 @@ class CorpusStore:
         artifact_root: Path,
         revision_id: str,
         on_duplicate: str | None = None,
+        target_publication_id: str | None = None,
     ) -> dict[str, Any]:
         """Publish one ready workflow revision from immutable artifacts.
 
@@ -887,6 +1482,13 @@ class CorpusStore:
         or reference row).  A self-match to an *owned* publication blocks
         unless ``on_duplicate`` is ``'skip'`` (nothing is written) or
         ``'separate'`` (publish and record a ``same_work`` relation).
+
+        With ``target_publication_id`` (schema >= 10) the revision becomes a NEW
+        revision of that existing publication: scoped rows are written under it,
+        the representative switches to the new revision (previous one kept in
+        ``publication_revisions.previous_state``), and the unscoped identity rows
+        (metadata, authors, keys, identifiers) are left alone.  A duplicate match
+        to any other publication raises whatever ``on_duplicate`` says.
         """
         if Path(revision_id).name != revision_id:
             raise ValueError("revision_id must be a bare identifier")
@@ -911,8 +1513,7 @@ class CorpusStore:
         match_document = matches.get("document", {})
         if match_document.get("revision_id") != revision_id or match_document.get("stage") != "matching":
             raise ValueError("matches.json does not identify this revision and stage")
-        workflow = duckdb.connect(str(workflow_db), read_only=True)
-        try:
+        with locked_connection(Path(workflow_db)) as workflow:
             row = workflow.execute(
                 "SELECT status, source_complete FROM revisions WHERE revision_id = ?",
                 [revision_id],
@@ -926,8 +1527,13 @@ class CorpusStore:
                    ORDER BY revision_id, item_id""",
                 ["rev:" + revision_id, revision_id],
             ).fetchall()
-        finally:
-            workflow.close()
+            # ``rev:<id>`` targets resolve to the publication that revision publishes as (its target in re-run mode).
+            rev_targets = {
+                r[0]: r[1]
+                for r in workflow.execute(
+                    "SELECT revision_id, target_publication_id FROM revisions WHERE target_publication_id IS NOT NULL"
+                ).fetchall()
+            }
         if row is None:
             raise ValueError("unknown workflow revision")
         status, source_complete = row
@@ -964,9 +1570,17 @@ class CorpusStore:
         citations = artifacts["citations.json"]
         self._fill_missing_contexts(citations, structure, revision_dir)
         metadata = structure.get("metadata", {})
-        publication_id = "pub_" + revision_id
+        target_mode = target_publication_id is not None
+        publication_id = target_publication_id if target_mode else "pub_" + revision_id
         provenance = {"kind": "workflow_artifact", "revision_id": revision_id}
+        if target_mode:
+            provenance["origin"] = "legacy_rerun"
         with self._connection() as con:
+            if target_mode:
+                if schema_version(con) < 10:
+                    raise ValueError("target_publication_id needs schema v10")
+                if con.execute("SELECT 1 FROM publications WHERE publication_id = ?", [publication_id]).fetchone() is None:
+                    raise ValueError(f"unknown target publication: {publication_id}")
             existing = con.execute(
                 "SELECT artifact_sha256 FROM publication_revisions WHERE revision_id = ?",
                 [revision_id],
@@ -975,11 +1589,16 @@ class CorpusStore:
                 if existing[0] != artifact_digest:
                     raise ValueError("revision was already finalized from different artifacts")
                 return {"publication_id": publication_id, "state": "already_finalized"}
-            duplicate_of = self._duplicate_target(con, matches)
+            duplicate_of = self._duplicate_target(con, matches, ignore=publication_id if target_mode else None, rev_targets=rev_targets)
+            if duplicate_of is not None and target_mode:
+                raise ValueError(
+                    f"revision {revision_id} is a duplicate of publication {duplicate_of}, not the target {publication_id}; "
+                    "a person must decide (target mode never publishes a separate publication)"
+                )
             if duplicate_of is not None:
                 if on_duplicate is None:
                     raise ValueError(
-                        f"revision {revision_id} is a duplicate of owned publication {duplicate_of}; "
+                        f"revision {revision_id} is a duplicate of {'owned' if self._owned(con, duplicate_of) else 'legacy'} publication {duplicate_of}; "
                         "finalize again with on_duplicate='skip' (publish nothing) or "
                         "on_duplicate='separate' (publish as a separate publication related as same_work)"
                     )
@@ -989,36 +1608,64 @@ class CorpusStore:
                         "state": "skipped_duplicate",
                         "duplicate_of": duplicate_of,
                     }
-            con.execute(
-                "INSERT INTO publications VALUES (?, ?, ?, CAST(? AS JSON), ?, ?, CAST(? AS JSON), current_timestamp, current_timestamp)",
-                [publication_id, revision_id, metadata.get("title"), _json(metadata.get("authors", [])), metadata.get("year"), status, _json(manifest)],
-            )
-            if front_matter is not None and front_matter.get("authors"):
+            previous_state = None
+            if target_mode:
+                previous_state = self._switch_representative(con, publication_id, revision_id, manifest)
+            else:
+                con.execute(
+                    "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, ?, CAST(? AS JSON), current_timestamp, current_timestamp)",
+                    [publication_id, revision_id, metadata.get("title"), _json(metadata.get("authors", [])), metadata.get("year"), "finalized", _json(manifest)],
+                )
+            if target_mode:
+                pass  # legacy metadata, authors, keys and identifiers stay as they are
+            elif front_matter is not None and front_matter.get("authors"):
                 author_rows, affiliation_rows = author_rows_from_front_matter(publication_id, front_matter)
             else:
                 author_rows, affiliation_rows = author_rows_from_names(publication_id, metadata.get("authors")), []
                 if front_matter is not None:
                     affiliation_rows = author_rows_from_front_matter(publication_id, front_matter)[1]
-            write_author_rows(con, publication_id, author_rows, affiliation_rows)
+            if not target_mode:
+                write_author_rows(con, publication_id, author_rows, affiliation_rows)
             con.execute(
-                "INSERT INTO publication_revisions VALUES (?, ?, ?, ?, ?, CAST(? AS JSON), current_timestamp)",
-                [publication_id, revision_id, status, source_complete, artifact_digest, _json(provenance)],
+                "INSERT INTO publication_revisions(publication_id, revision_id, workflow_status, source_complete, artifact_sha256, provenance, finalized_at"
+                + (", status, previous_state" if target_mode else "") + ") VALUES (?, ?, ?, ?, ?, CAST(? AS JSON), current_timestamp"
+                + (", 'active', CAST(? AS JSON)" if target_mode else "") + ")",
+                [publication_id, revision_id, status, source_complete, artifact_digest, _json(provenance),
+                 *([_json(previous_state)] if target_mode else [])],
             )
-            for ordinal, item in enumerate(structure.get("sections", []), 1):
-                con.execute(
-                    "INSERT INTO sections VALUES (?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON))",
-                    [item["section_id"], publication_id, ordinal, item.get("heading"), item.get("role"), _json(item.get("source_units")), _json(provenance)],
-                )
+            section_items = structure.get("sections", [])
+            section_ids = {item["section_id"] for item in section_items}
+            hierarchy = schema_version(con) >= 9
+            scoped = schema_version(con) >= 10
+            rev_col, rev_val = (", revision_id", ", ?") if scoped else ("", "")
+            for position, item in enumerate(section_items, 1):
+                columns = "section_id, publication_id, ordinal, heading, role, source_units, provenance"
+                values = "?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON)"
+                params: list[Any] = [item["section_id"], publication_id, _section_ordinal(section_items, position),
+                                     item.get("heading"), item.get("role"), _json(item.get("source_units")), _json(provenance)]
+                if hierarchy:
+                    # Record ids are the corpus section_ids verbatim (no remapping anywhere in finalize),
+                    # so the parent maps to itself; a parent outside this revision is a structure bug.
+                    parent = item.get("parent")
+                    if parent is not None and parent not in section_ids:
+                        raise ValueError("section parent references unknown section")
+                    columns += ", level, parent_section_id"
+                    values += ", ?, ?"
+                    params += [item.get("level"), parent]
+                if scoped:
+                    columns += ", revision_id"
+                    values += ", ?"
+                    params.append(revision_id)
+                con.execute(f"INSERT INTO sections({columns}) VALUES ({values})", params)
             reference_ids = set()
             reference_by_handle: dict[str, str] = {}
             for item in bibliography.get("references", []):
                 reference_ids.add(item["reference_id"])
                 reference_by_handle[item["handle"]] = item["reference_id"]
                 con.execute(
-                "INSERT INTO bibliography_references VALUES (?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON), ?, CAST(? AS JSON))",
-                    [item["reference_id"], publication_id, item["handle"], item.get("printed_text"), _json(item.get("fields", {})), _json(item.get("source_units")), item.get("status", "indexed"), _json(provenance)],
+                f"INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance{rev_col}) VALUES (?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON), ?, CAST(? AS JSON){rev_val})",
+                    [item["reference_id"], publication_id, item["handle"], item.get("printed_text"), _json(item.get("fields", {})), _json(item.get("source_units")), item.get("status", "indexed"), _json(provenance), *([revision_id] if scoped else [])],
                 )
-            section_ids = {item["section_id"] for item in structure.get("sections", [])}
             for item in citations.get("occurrences", []):
                 if item.get("section_id") is not None and item["section_id"] not in section_ids:
                     raise ValueError("citation occurrence references unknown section")
@@ -1029,16 +1676,16 @@ class CorpusStore:
                 for handle in item.get("handles", []):
                     reference_id = reference_by_handle.get(handle)
                     if reference_id is None:
-                        reference_id = _id("unresolved_reference", publication_id, handle)
+                        reference_id = _id("unresolved_reference", publication_id, revision_id, handle)
                         if reference_id not in reference_ids:
                             reference_ids.add(reference_id)
-                            con.execute("INSERT INTO bibliography_references VALUES (?, ?, ?, NULL, CAST(? AS JSON), NULL, 'unresolved', CAST(? AS JSON))", [reference_id, publication_id, handle, _json({}), _json(provenance)])
+                            con.execute(f"INSERT INTO bibliography_references(reference_id, publication_id, handle, printed_text, fields, source_units, status, provenance{rev_col}) VALUES (?, ?, ?, NULL, CAST(? AS JSON), NULL, 'unresolved', CAST(? AS JSON){rev_val})", [reference_id, publication_id, handle, _json({}), _json(provenance), *([revision_id] if scoped else [])])
                     con.execute(
                         "INSERT INTO occurrence_references VALUES (?, ?, ?, ?)",
                         [item["occurrence_id"], reference_id, handle, item["status"]],
                     )
-            self._insert_contexts(con, artifacts["citation_contexts.json"], citations, provenance)
-            self._insert_summaries(con, artifacts["summaries.json"], publication_id, structure, provenance)
+            self._insert_contexts(con, artifacts["citation_contexts.json"], citations, provenance, revision_id)
+            self._insert_summaries(con, artifacts["summaries.json"], publication_id, structure, provenance, revision_id)
             link_report = self._commit_links(
                 con,
                 revision_id=revision_id,
@@ -1048,17 +1695,28 @@ class CorpusStore:
                     if front_matter is not None and front_matter.get("authors")
                     else metadata
                 ),
-                own_identifiers=own_identifiers_for(
-                    structure,
-                    (revision_dir / "normalized.txt").read_text(encoding="utf-8")
-                    if (revision_dir / "normalized.txt").is_file() else None,
+                own_identifiers=_with_sidecar_identifiers(
+                    own_identifiers_for(
+                        structure,
+                        (revision_dir / "normalized.txt").read_text(encoding="utf-8")
+                        if (revision_dir / "normalized.txt").is_file() else None,
+                    ),
+                    revision_dir,
                 ),
                 bibliography=bibliography,
                 matches=matches,
                 waiting=waiting,
                 duplicate_of=duplicate_of if on_duplicate == "separate" else None,
                 artifact_digest=artifact_digest,
+                target_mode=target_mode,
+                rev_targets=rev_targets,
             )
+            normalized = revision_dir / "normalized.txt"
+            if schema_version(con) >= 9 and normalized.is_file():
+                store_publication_text(
+                    con, publication_id, revision_id, "primary", "pipeline", None,
+                    normalized.read_text(encoding="utf-8"), {**provenance, "artifact": "normalized.txt"},
+                )
             assert_link_invariants(con)
         return {
             "publication_id": publication_id,
@@ -1067,6 +1725,184 @@ class CorpusStore:
             "citation_occurrences": len(citations.get("occurrences", [])),
             "links": link_report,
         }
+
+    def remove_publication(
+        self,
+        publication_id: str,
+        reason: str,
+        *,
+        dry_run: bool = True,
+        repoint_to: str | None = None,
+        backup: bool = True,
+    ) -> dict[str, Any]:
+        """Remove an owned publication that was finalized by mistake (destructive).
+
+        Deletes every row finalize wrote for it (own references, occurrences,
+        contexts, summaries, identifiers, keys, authors, relations, S2 rows,
+        own outbound links).  Rows of *other* papers that point at it
+        (reference links, S2 citer links) are repointed to ``repoint_to``
+        (link-only, never a merge) or, without it, deleted; the references
+        themselves stay.  ``dry_run`` runs the same statements and rolls back,
+        so counts are exact.  A real run backs up the database file first,
+        appends a ``publication_removals`` audit row and is one transaction.
+        """
+        if not reason or not reason.strip():
+            raise ValueError("reason is required")
+        if publication_id.startswith("legacy_pub_"):
+            raise ValueError("legacy publications cannot be removed")
+        if repoint_to == publication_id:
+            raise ValueError("repoint_to must differ from publication_id")
+        backup_path: Path | None = None
+        try:
+            with self._connection() as con:
+                row = con.execute(
+                    "SELECT representative_revision_id, state FROM publications WHERE publication_id = ?", [publication_id]
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"unknown publication: {publication_id}")
+                revision_id, state = row
+                if state == "s2_stub" or not self._owned(con, publication_id):
+                    raise ValueError(f"{publication_id} is not an owned finalized publication (legacy or S2 stub)")
+                if repoint_to is not None and con.execute(
+                    "SELECT 1 FROM publications WHERE publication_id = ?", [repoint_to]
+                ).fetchone() is None:
+                    raise ValueError(f"unknown repoint_to publication: {repoint_to}")
+                if not dry_run and backup and self.path.is_file():
+                    con.execute("COMMIT")
+                    con.execute("CHECKPOINT")
+                    backup_dir = self.path.parent / "backups"
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                    backup_path = backup_dir / f"{self.path.stem}-{stamp}-before-remove-{publication_id}{self.path.suffix}"
+                    shutil.copy2(self.path, backup_path)
+                    con.execute("BEGIN TRANSACTION")
+                con.execute(
+                    """CREATE TABLE IF NOT EXISTS publication_removals (
+                        publication_id VARCHAR NOT NULL, revision_id VARCHAR, reason VARCHAR NOT NULL,
+                        removed_at TIMESTAMP NOT NULL DEFAULT current_timestamp,
+                        counts_json JSON, repoint_to VARCHAR)"""
+                )
+                counts: dict[str, int] = {}
+                refs = "SELECT reference_id FROM bibliography_references WHERE publication_id = ?"
+                # Inbound first: other papers' links that point at this publication.
+                inbound = {
+                    "reference_links": con.execute(
+                        f"SELECT COUNT(*) FROM reference_links WHERE publication_id = ? AND reference_id NOT IN ({refs})",
+                        [publication_id, publication_id],
+                    ).fetchone()[0],
+                    "s2_citer_links": con.execute(
+                        "SELECT COUNT(*) FROM s2_citer_links WHERE publication_id = ?", [publication_id]
+                    ).fetchone()[0],
+                }
+                sample = [
+                    {"reference_id": r[0], "citing_publication_id": r[1], "status": r[2]}
+                    for r in con.execute(
+                        f"""SELECT l.reference_id, b.publication_id, l.status FROM reference_links l
+                            JOIN bibliography_references b USING(reference_id)
+                            WHERE l.publication_id = ? AND l.reference_id NOT IN ({refs}) ORDER BY 1 LIMIT 50""",
+                        [publication_id, publication_id],
+                    ).fetchall()
+                ]
+                if repoint_to is not None:
+                    con.execute(
+                        f"UPDATE reference_links SET publication_id = ? WHERE publication_id = ? AND reference_id NOT IN ({refs})",
+                        [repoint_to, publication_id, publication_id],
+                    )
+                    con.execute("UPDATE s2_citer_links SET publication_id = ? WHERE publication_id = ?", [repoint_to, publication_id])
+                else:
+                    con.execute(
+                        f"DELETE FROM reference_links WHERE publication_id = ? AND reference_id NOT IN ({refs})",
+                        [publication_id, publication_id],
+                    )
+                    con.execute("DELETE FROM s2_citer_links WHERE publication_id = ?", [publication_id])
+                occs = "SELECT occurrence_id FROM citation_occurrences WHERE publication_id = ?"
+                secs = "SELECT section_id FROM sections WHERE publication_id = ?"
+                steps = [
+                    ("citation_relationships", f"occurrence_id IN ({occs})", 1),
+                    ("citation_contexts", f"occurrence_id IN ({occs})", 1),
+                    ("occurrence_references", f"occurrence_id IN ({occs})", 1),
+                    ("citation_occurrences", "publication_id = ?", 1),
+                    ("section_summaries", f"section_id IN ({secs})", 1),
+                    ("sections", "publication_id = ?", 1),
+                    ("document_summaries", "publication_id = ?", 1),
+                    ("analysis_records", "publication_id = ?", 1),
+                    ("reference_links", f"reference_id IN ({refs})", 1),
+                    ("reference_keys", "publication_id = ?", 1),
+                    ("s2_records", f"(subject_kind = 'publication' AND subject_id = ?) OR (subject_kind = 'reference' AND subject_id IN ({refs}))", 2),
+                    ("bibliography_references", "publication_id = ?", 1),
+                    ("s2_citing", "cited_publication_id = ?", 1),
+                    ("publication_relations", "publication_id = ? OR related_publication_id = ?", 2),
+                    ("publication_identifiers", "publication_id = ?", 1),
+                    ("publication_keys", "publication_id = ?", 1),
+                    ("publication_authors", "publication_id = ?", 1),
+                    ("publication_affiliations", "publication_id = ?", 1),
+                    ("publication_revisions", "publication_id = ?", 1),
+                    ("publications", "publication_id = ?", 1),
+                ]
+                if schema_version(con) >= 9:
+                    steps.insert(0, ("section_texts", f"section_id IN ({secs})", 1))
+                    steps.insert(0, ("publication_texts", "publication_id = ?", 1))
+                    steps.insert(0, ("publication_lines", "publication_id = ?", 1))
+                for table, where, n in steps:
+                    counts[table] = con.execute(f"DELETE FROM {table} WHERE {where}", [publication_id] * n).fetchone()[0]
+                counts["link_batches"] = con.execute(
+                    """DELETE FROM link_batches WHERE revision_id = ?
+                       AND batch_id NOT IN (SELECT batch_id FROM reference_links WHERE batch_id IS NOT NULL)
+                       AND batch_id NOT IN (SELECT batch_id FROM s2_citer_links WHERE batch_id IS NOT NULL)""",
+                    [revision_id],
+                ).fetchone()[0]
+                counts = {k: v for k, v in counts.items() if v}
+                result = {
+                    "publication_id": publication_id,
+                    "revision_id": revision_id,
+                    "dry_run": dry_run,
+                    "delete_counts": counts,
+                    "inbound_links": {
+                        **inbound,
+                        "action": f"repoint to {repoint_to}" if repoint_to else "delete (references stay, unlinked)",
+                        "sample": sample,
+                    },
+                    "repoint_to": repoint_to,
+                    "backup": str(backup_path) if backup_path else None,
+                }
+                if dry_run:
+                    raise _DryRun(result)
+                con.execute(
+                    "INSERT INTO publication_removals(publication_id, revision_id, reason, counts_json, repoint_to) VALUES (?, ?, ?, CAST(? AS JSON), ?)",
+                    [publication_id, revision_id, reason.strip(), _json({"deleted": counts, "inbound": inbound}), repoint_to],
+                )
+                assert_link_invariants(con)
+        except _DryRun as dry:
+            return dry.result
+        return result
+
+    def apply_identity_batch(self, decisions: list[dict[str, Any]], *, batch_id: str, dry_run: bool = False) -> dict[str, Any]:
+        """Apply identity-review decision records (link-only) in one writer transaction.
+
+        Thin wrapper around ``identity_review.apply_batch``; needs schema v9.  Returns counts per kind
+        (relations, reviews, new_pubs, identifiers_moved, links_repointed, links_flagged, skipped_noop, ...).
+        ``dry_run`` runs the same statements and rolls back.
+        """
+        from . import identity_review
+
+        return self._identity_batch(lambda con: identity_review.apply_batch(con, decisions, batch_id=batch_id, dry_run=dry_run))
+
+    def undo_identity_batch(self, batch_id: str, *, dry_run: bool = False) -> dict[str, Any]:
+        """Supersede everything one identity-review batch wrote (new publications become ``retired``)."""
+        from . import identity_review
+
+        return self._identity_batch(lambda con: identity_review.undo_batch(con, batch_id, dry_run=dry_run))
+
+    def _identity_batch(self, work: Any) -> dict[str, Any]:
+        from . import identity_review
+
+        try:
+            with self._connection() as con:
+                if schema_version(con) < 9:
+                    raise ValueError("identity review needs corpus schema v9 (run upgrade_schema first)")
+                return work(con)
+        except identity_review.DryRun as stop:
+            return stop.result
 
     @staticmethod
     def _owned(con: Any, publication_id: str) -> bool:
@@ -1083,18 +1919,57 @@ class CorpusStore:
             [publication_id],
         ).fetchone() is not None
 
-    def _duplicate_target(self, con: Any, matches: dict[str, Any]) -> str | None:
-        """Owned publication the paper itself was matched to, else None."""
+    def _duplicate_target(
+        self, con: Any, matches: dict[str, Any], ignore: str | None = None, rev_targets: dict[str, str] | None = None
+    ) -> str | None:
+        """Existing publication (owned or legacy) the paper itself was matched to, else None (``ignore`` is skipped)."""
         for item in matches.get("decisions", []):
             if item.get("direction") != "self" or item.get("decision") != "match":
                 continue
             target = str(item.get("target_id") or "")
             if target.startswith("rev:"):
-                target = "pub_" + target[4:]
+                target = _rev_publication(target, rev_targets)
+            if target == ignore:
+                continue
             exists = con.execute("SELECT 1 FROM publications WHERE publication_id = ?", [target]).fetchone()
-            if exists is not None and self._owned(con, target):
+            if exists is not None:
                 return target
         return None
+
+    @staticmethod
+    def _switch_representative(con: Any, publication_id: str, revision_id: str, manifest: Any) -> dict[str, Any]:
+        """Point the publication at a new revision; return the snapshot undo restores.
+
+        Also makes sure the history is complete (a ``legacy`` row for the current
+        revision when ``publication_revisions`` has none).  Nothing is deleted.
+        """
+        old_rev, old_state, old_manifest = con.execute(
+            "SELECT representative_revision_id, state, CAST(manifest AS VARCHAR) FROM publications WHERE publication_id = ?",
+            [publication_id],
+        ).fetchone()
+        snapshot = {"representative_revision_id": old_rev, "state": old_state, "manifest": json.loads(old_manifest)}
+        if con.execute(
+            "SELECT 1 FROM publication_revisions WHERE publication_id = ? AND revision_id = ?", [publication_id, old_rev]
+        ).fetchone() is None:
+            con.execute(
+                "INSERT INTO publication_revisions(publication_id, revision_id, workflow_status, source_complete, artifact_sha256, provenance, finalized_at, status) "
+                "VALUES (?, ?, 'legacy_imported', NULL, '', CAST(? AS JSON), current_timestamp, 'active')",
+                [publication_id, old_rev, _json({"kind": "legacy", "origin": "legacy"})],
+            )
+        con.execute(
+            "UPDATE publications SET representative_revision_id = ?, state = 'finalized', manifest = CAST(? AS JSON), finalized_at = current_timestamp "
+            "WHERE publication_id = ?",
+            [revision_id, _json(manifest), publication_id],
+        )
+        return snapshot
+
+    def undo_target_revision(self, con: Any, publication_id: str, revision_id: str) -> dict[str, Any]:
+        """Switch a publication back from a ``legacy_rerun`` revision and retire that revision.
+
+        Caller supplies the connection and transaction.  Deletes nothing: scoped rows
+        and links stay.  A second call on a retired revision is a no-op.
+        """
+        return undo_target_revision(con, publication_id, revision_id)
 
     @staticmethod
     def _method(origin: str, signals: Any) -> str:
@@ -1122,15 +1997,20 @@ class CorpusStore:
         waiting: list[Any],
         duplicate_of: str | None,
         artifact_digest: str,
+        target_mode: bool = False,
+        rev_targets: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Identifier, key and link rows for a freshly written publication (caller's transaction)."""
         provenance = {"kind": "finalize", "revision_id": revision_id}
         found_identifiers, identifier_source = own_identifiers
-        identifiers = write_publication_identifiers(
-            con, publication_id, found_identifiers, identifier_source,
-            {**provenance, "identifier_source": identifier_source},
-        )
-        write_publication_keys(con, publication_id, metadata.get("title"), metadata.get("authors") or [], metadata.get("year"))
+        if target_mode:  # the publication's own identifiers and keys stay as they are
+            identifiers = {"conflicts": [], "skipped": "target_mode"}
+        else:
+            identifiers = write_publication_identifiers(
+                con, publication_id, found_identifiers, identifier_source,
+                {**provenance, "identifier_source": identifier_source},
+            )
+            write_publication_keys(con, publication_id, metadata.get("title"), metadata.get("authors") or [], metadata.get("year"))
         batch_id = _id("batch", revision_id, artifact_digest)
         merged: dict[str, dict[str, Any]] = {}
         key_rows = []
@@ -1167,6 +2047,13 @@ class CorpusStore:
                 ).fetchone()
                 if row is not None and row[0] != publication_id:
                     hits.setdefault(row[0], scheme)
+            if not hits:  # s2_stub ids live in s2_records; a real publication wins
+                for stub, found in matching.stub_identifier_hits(
+                    con, dois=[ids.normalize_doi(fields.get("doi"))] if fields.get("doi") else [],
+                    arxivs=[ids.normalize_arxiv(fields.get("arxiv"))] if fields.get("arxiv") else [],
+                ).items():
+                    if stub != publication_id:
+                        hits.setdefault(stub, next(iter(found)))
             return next(iter(hits.items())) if len(hits) == 1 else None
 
         for item in matches.get("decisions", []):
@@ -1179,7 +2066,7 @@ class CorpusStore:
             if item.get("decision") == "match":
                 target = str(item.get("target_id") or "")
                 if target.startswith("rev:"):
-                    pending = "pub_" + target[4:]
+                    pending = _rev_publication(target, rev_targets)
                     present = con.execute("SELECT 1 FROM publications WHERE publication_id = ?", [pending]).fetchone()
                     if present is None:
                         deferred.append({"reference_id": reference_id, "target_id": target})
@@ -1210,11 +2097,21 @@ class CorpusStore:
             link(reference_id, publication_id, self._method(origin, signals), origin, confidence, score)
             resolved_waiting += 1
 
-        if duplicate_of is not None:
-            con.execute(
-                "INSERT INTO publication_relations VALUES (?, ?, 'same_work', ?, CAST(? AS JSON))",
-                [publication_id, duplicate_of, batch_id, _json({**provenance, "reason": "on_duplicate=separate"})],
-            )
+        if duplicate_of is not None and not target_mode:
+            values = [publication_id, duplicate_of, batch_id, _json({**provenance, "reason": "on_duplicate=separate"})]
+            if schema_version(con) >= 9:
+                con.execute(
+                    "INSERT INTO publication_relations(publication_id, related_publication_id, kind, batch_id, provenance, "
+                    "relation_id, status, origin, accepted_key) VALUES (?, ?, 'same_work', ?, CAST(? AS JSON), ?, 'accepted', 'auto', ?)",
+                    values + [_id("rel", publication_id, duplicate_of, "same_work", batch_id or ""),
+                              f"{publication_id}|{duplicate_of}|same_work"],
+                )
+            else:
+                con.execute(
+                    "INSERT INTO publication_relations(publication_id, related_publication_id, kind, batch_id, provenance) "
+                    "VALUES (?, ?, 'same_work', ?, CAST(? AS JSON))",
+                    values,
+                )
         counts = {
             "created": created, "by_method": by_method, "by_origin": by_origin,
             "resolved_deferred": resolved_waiting, "deferred": len(deferred),
@@ -1252,7 +2149,7 @@ class CorpusStore:
         for item in missing:
             item["context"] = cut_context(lines, item, structure)
 
-    def _insert_contexts(self, con: Any, document: Any, citations: dict[str, Any], provenance: dict[str, Any]) -> None:
+    def _insert_contexts(self, con: Any, document: Any, citations: dict[str, Any], provenance: dict[str, Any], revision_id: str | None = None) -> None:
         if document is None:
             return
         occurrences = {item["occurrence_id"]: item for item in citations.get("occurrences", [])}
@@ -1263,37 +2160,43 @@ class CorpusStore:
             context = item.get("context") or occurrences[occurrence_id].get("context") or {}
             judged = ("purpose", "stance", "claim", "confidence")
             details = {key: value for key, value in item.items() if key not in {"context", "provenance", *judged}}
+            scoped = revision_id is not None and schema_version(con) >= 10
             con.execute(
-                "INSERT INTO citation_contexts(occurrence_id, before_context, current_context, after_context, provenance, details, purpose, stance, claim, confidence) "
-                "VALUES (?, CAST(? AS JSON), CAST(? AS JSON), CAST(? AS JSON), CAST(? AS JSON), CAST(? AS JSON), ?, ?, ?, ?)",
-                [occurrence_id, _json(context.get("before")), _json(context.get("current")), _json(context.get("after")), _json(item.get("provenance", provenance)), _json(details), *(item.get(key) for key in judged)],
+                "INSERT INTO citation_contexts(occurrence_id, before_context, current_context, after_context, provenance, details, purpose, stance, claim, confidence"
+                + (", revision_id" if scoped else "") + ") "
+                "VALUES (?, CAST(? AS JSON), CAST(? AS JSON), CAST(? AS JSON), CAST(? AS JSON), CAST(? AS JSON), ?, ?, ?, ?" + (", ?" if scoped else "") + ")",
+                [occurrence_id, _json(context.get("before")), _json(context.get("current")), _json(context.get("after")), _json(item.get("provenance", provenance)), _json(details), *(item.get(key) for key in judged), *([revision_id] if scoped else [])],
             )
 
-    def _insert_summaries(self, con: Any, document: Any, publication_id: str, structure: dict[str, Any], provenance: dict[str, Any]) -> None:
+    def _insert_summaries(self, con: Any, document: Any, publication_id: str, structure: dict[str, Any], provenance: dict[str, Any], revision_id: str | None = None) -> None:
         if document is None:
             return
+        scoped = revision_id is not None and schema_version(con) >= 10
         paper = document.get("paper")
         if paper is not None:
             con.execute(
-                "INSERT INTO document_summaries VALUES (?, ?, CAST(? AS JSON), ?, CAST(? AS JSON))",
-                [publication_id, paper.get("summary"), _json(paper.get("evidence", [])), paper.get("status", "unknown"), _json(paper.get("provenance", provenance))],
+                "INSERT INTO document_summaries(publication_id, summary, evidence, status, provenance" + (", revision_id" if scoped else "") + ") VALUES (?, ?, CAST(? AS JSON), ?, CAST(? AS JSON)" + (", ?" if scoped else "") + ")",
+                [publication_id, paper.get("summary"), _json(paper.get("evidence", [])), paper.get("status", "unknown"), _json(paper.get("provenance", provenance)), *([revision_id] if scoped else [])],
             )
         known = {item["section_id"] for item in structure.get("sections", [])}
         for item in document.get("sections", []):
             if item.get("section_id") not in known:
                 raise ValueError("summary references unknown section")
             con.execute(
-                "INSERT INTO section_summaries VALUES (?, ?, CAST(? AS JSON), ?, CAST(? AS JSON))",
-                [item["section_id"], item.get("summary"), _json(item.get("evidence", [])), item.get("status", "unknown"), _json(item.get("provenance", provenance))],
+                "INSERT INTO section_summaries(section_id, summary, evidence, status, provenance" + (", revision_id" if scoped else "") + ") VALUES (?, ?, CAST(? AS JSON), ?, CAST(? AS JSON)" + (", ?" if scoped else "") + ")",
+                [item["section_id"], item.get("summary"), _json(item.get("evidence", [])), item.get("status", "unknown"), _json(item.get("provenance", provenance)), *([revision_id] if scoped else [])],
             )
 
     def publication(self, publication_id: str) -> dict[str, Any] | None:
         con = self._open_read()
         try:
-            row = con.execute("SELECT publication_id, representative_revision_id, title, authors, year, state, manifest FROM publications WHERE publication_id = ?", [publication_id]).fetchone()
+            have = {r[0] for r in con.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'publications'").fetchall()}
+            extra = [c for c in ("venue", "abstract") if c in have]
+            row = con.execute("SELECT publication_id, representative_revision_id, title, authors, year, state, manifest"
+                              + "".join(f", {c}" for c in extra) + " FROM publications WHERE publication_id = ?", [publication_id]).fetchone()
             if row is None:
                 return None
-            item = dict(zip(("publication_id", "revision_id", "title", "authors", "year", "state", "manifest"), row, strict=True))
+            item = dict(zip(("publication_id", "revision_id", "title", "authors", "year", "state", "manifest", *extra), row, strict=True))
             item["authors"] = self._loads(item["authors"])
             item["manifest"] = self._loads(item["manifest"])
             return item
@@ -1304,7 +2207,7 @@ class CorpusStore:
     def _drop_nulls(item: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key, value in item.items() if value is not None}
 
-    def search_columnar(self, queries: str | list[str], limit: int = 25) -> dict[str, Any]:
+    def search_columnar(self, queries: str | list[str], limit: int = 25, exclude_states: list[str] | None = None) -> dict[str, Any]:
         """Compact search: ``columns``/``rows`` for the union of one or more substring terms."""
         terms = [queries] if isinstance(queries, str) else list(queries)
         terms = [t.strip() for t in terms if isinstance(t, str) and t.strip()]
@@ -1322,6 +2225,9 @@ class CorpusStore:
             if self._has_table(con, "s2_citer_links"):  # stubs without an accepted identification are hidden
                 hidden = (" AND NOT (state = 's2_stub' AND NOT EXISTS (SELECT 1 FROM s2_citer_links k "
                           "WHERE k.publication_id = publications.publication_id AND k.status = 'accepted'))")
+            if exclude_states:
+                hidden += " AND state NOT IN (SELECT unnest(?))"
+                params.append(list(exclude_states))
             where = f"FROM publications WHERE ({clause}){hidden}"
             total = con.execute(f"SELECT COUNT(*) {where}", params).fetchone()[0]
             rows = con.execute(
@@ -1372,14 +2278,18 @@ class CorpusStore:
             "purpose": purpose, "stance": stance, "claim": claim, "confidence": confidence,
         }
 
-    def citations_for(self, publication_id: str) -> list[dict[str, Any]]:
+    def citations_for(self, publication_id: str, revision: str | None = None) -> list[dict[str, Any]]:
         """Citation occurrences, each with its references and their accepted link target (or ``None``).
 
-        A v1 corpus (no link tables) yields ``None`` targets rather than an error.
+        A v1 corpus (no link tables) yields ``None`` targets rather than an error.  At schema v10 only
+        the representative revision's rows (or ``revision``'s) are read.
         """
         con = self._open_read()
         try:
-            rows = con.execute("SELECT occurrence_id, visible_text, source_units, start_offset, end_offset, section_id, resolution_state FROM citation_occurrences WHERE publication_id = ? ORDER BY occurrence_id", [publication_id]).fetchall()
+            version = schema_version(con)
+            oscope, oparams = revision_scope_sql(version, "o", revision=revision)
+            xscope, xparams = revision_scope_sql(version, "x", "o.publication_id", revision=revision)
+            rows = con.execute(f"SELECT occurrence_id, visible_text, source_units, start_offset, end_offset, section_id, resolution_state FROM citation_occurrences o WHERE publication_id = ? AND {oscope} ORDER BY occurrence_id", [publication_id, *oparams]).fetchall()
             if self._has_links(con):
                 targets = con.execute(
                     """SELECT orf.occurrence_id, orf.reference_id, orf.handle, orf.resolution_state,
@@ -1387,17 +2297,18 @@ class CorpusStore:
                        FROM occurrence_references orf
                        JOIN citation_occurrences o ON o.occurrence_id = orf.occurrence_id
                        LEFT JOIN reference_links l ON l.reference_id = orf.reference_id AND l.status = 'accepted'
-                       WHERE o.publication_id = ?
-                       ORDER BY orf.occurrence_id, orf.handle""", [publication_id]).fetchall()
+                       WHERE o.publication_id = ? AND """ + oscope + """
+                       ORDER BY orf.occurrence_id, orf.handle""", [publication_id, *oparams]).fetchall()
             else:
                 targets = con.execute(
                     """SELECT orf.occurrence_id, orf.reference_id, orf.handle, orf.resolution_state,
                               NULL, NULL, NULL, NULL, NULL
                        FROM occurrence_references orf
                        JOIN citation_occurrences o ON o.occurrence_id = orf.occurrence_id
-                       WHERE o.publication_id = ?
-                       ORDER BY orf.occurrence_id, orf.handle""", [publication_id]).fetchall()
-            judgments = {row[0]: self._judgment(row) for row in self._context_rows(con, "o.publication_id = ?", [publication_id])}
+                       WHERE o.publication_id = ? AND """ + oscope + """
+                       ORDER BY orf.occurrence_id, orf.handle""", [publication_id, *oparams]).fetchall()
+            judgments = {row[0]: self._judgment(row) for row in self._context_rows(
+                con, f"o.publication_id = ? AND {oscope} AND {xscope}", [publication_id, *oparams, *xparams])}
         finally:
             con.close()
         by_occurrence: dict[str, list[dict[str, Any]]] = {}
@@ -1417,10 +2328,14 @@ class CorpusStore:
             result.append(self._drop_nulls(item))
         return result
 
-    def references_for(self, publication_id: str) -> list[dict[str, Any]]:
-        """The publication's bibliography; ``link`` is the accepted link target or ``None``."""
+    def references_for(self, publication_id: str, revision: str | None = None) -> list[dict[str, Any]]:
+        """The publication's bibliography; ``link`` is the accepted link target or ``None``.
+        At schema v10 only the representative revision's rows (or ``revision``'s) are read."""
         con = self._open_read()
         try:
+            version = schema_version(con)
+            rscope, rparams = revision_scope_sql(version, "r", revision=revision)
+            xscope = revision_scope_sql(version, "x", "o.publication_id", revision=revision)
             has_links = self._has_links(con)
             select = """SELECT r.reference_id, r.handle, r.printed_text, r.fields, r.status,
                                l.link_id, l.publication_id, p.title, l.method, l.origin, l.confidence, l.score
@@ -1431,8 +2346,9 @@ class CorpusStore:
             else:
                 select = select.replace("l.link_id, l.publication_id, p.title, l.method, l.origin, l.confidence, l.score",
                                         "NULL, NULL, NULL, NULL, NULL, NULL, NULL")
-            rows = con.execute(select + "WHERE r.publication_id = ? ORDER BY length(r.handle), r.handle", [publication_id]).fetchall()
-            mentions = self._mentions(con, "r.publication_id = ?", [publication_id])
+            rows = con.execute(select + f"WHERE r.publication_id = ? AND {rscope} ORDER BY length(r.handle), r.handle",
+                               [publication_id, *rparams]).fetchall()
+            mentions = self._mentions(con, f"r.publication_id = ? AND {rscope}", [publication_id, *rparams], xscope)
         finally:
             con.close()
         result = []
@@ -1450,14 +2366,18 @@ class CorpusStore:
             result.append(self._drop_nulls(item))
         return result
 
-    def _mentions(self, con: Any, where: str, params: list[Any]) -> dict[str, list[dict[str, Any]]]:
+    def _mentions(self, con: Any, where: str, params: list[Any],
+                  ctx_scope: tuple[str, list[Any]] = ("TRUE", [])) -> dict[str, list[dict[str, Any]]]:
         """Per reference_id: its in-text occurrences with context and purpose/stance/claim where stored."""
         rows = con.execute(
             "SELECT orf.reference_id, o.occurrence_id FROM occurrence_references orf "
             "JOIN citation_occurrences o ON o.occurrence_id = orf.occurrence_id "
             "JOIN bibliography_references r ON r.reference_id = orf.reference_id "
             "WHERE " + where + " ORDER BY orf.reference_id, o.occurrence_id", params).fetchall()
-        judgments = {row[0]: self._judgment(row) for row in self._context_rows(con, "o.occurrence_id IN (SELECT o2.occurrence_id FROM citation_occurrences o2 JOIN occurrence_references f ON f.occurrence_id = o2.occurrence_id JOIN bibliography_references r ON r.reference_id = f.reference_id WHERE " + where + ")", params)}
+        ctx_where = "o.occurrence_id IN (SELECT o2.occurrence_id FROM citation_occurrences o2 JOIN occurrence_references f ON f.occurrence_id = o2.occurrence_id JOIN bibliography_references r ON r.reference_id = f.reference_id WHERE " + where + ")"
+        if ctx_scope[0] != "TRUE":  # v10: only contexts of the scoped revision (citation_contexts x)
+            ctx_where += " AND " + ctx_scope[0]
+        judgments = {row[0]: self._judgment(row) for row in self._context_rows(con, ctx_where, [*params, *ctx_scope[1]])}
         empty = {"context": None, "purpose": None, "stance": None, "claim": None, "confidence": None}
         result: dict[str, list[dict[str, Any]]] = {}
         for reference_id, occurrence_id in rows:
@@ -1497,13 +2417,16 @@ class CorpusStore:
         counts: dict[str, dict[str, int]] = {"purpose": {}, "stance": {}}
         if not self._has_judgments(con):
             return counts
+        rscope = revision_scope_sql(schema_version(con), "r")[0]
+        scoped, scope_where = ("", "") if rscope == "TRUE" else (
+            "\n               JOIN bibliography_references r ON r.reference_id = l.reference_id", " AND " + rscope)
         rows = con.execute(
             """SELECT x.purpose, x.stance, COUNT(*)
                FROM reference_links l
                JOIN occurrence_references orf ON orf.reference_id = l.reference_id
                JOIN citation_occurrences o ON o.occurrence_id = orf.occurrence_id
-               JOIN citation_contexts x ON x.occurrence_id = o.occurrence_id
-               WHERE l.publication_id = ? AND l.status = 'accepted'
+               JOIN citation_contexts x ON x.occurrence_id = o.occurrence_id""" + scoped + """
+               WHERE l.publication_id = ? AND l.status = 'accepted'""" + scope_where + """
                GROUP BY x.purpose, x.stance""", [publication_id]).fetchall()
         for purpose, stance, count in rows:
             if purpose is not None:
@@ -1545,6 +2468,7 @@ class CorpusStore:
     def rank(
         self, seeds: list[str] | None = None, limit: int = 50, reverse: bool = False,
         include_s2: bool = True, exclude_seeds: bool = True, states: list[str] | None = None,
+        exclude_states: list[str] | None = None,
     ) -> dict[str, Any]:
         """PageRank over the citation graph (citing -> cited, DISTINCT pairs, unweighted).
 
@@ -1621,11 +2545,12 @@ class CorpusStore:
         finally:
             con.close()
         wanted = set(states) if states else None
+        unwanted = set(exclude_states or ())
         rows = []
         total = 0
         for i in order:
             meta = info.get(ids[i], (None, None, None, None))
-            if r[i] <= 0.0 or (wanted is not None and meta[0] not in wanted):
+            if r[i] <= 0.0 or (wanted is not None and meta[0] not in wanted) or meta[0] in unwanted:
                 continue
             total += 1
             if len(rows) < limit:
@@ -1635,7 +2560,8 @@ class CorpusStore:
                 "source": "printed+s2" if include_s2 else "printed", "reverse": reverse, "seeds": seeds,
                 "total": total, "truncated": total > len(rows)}
 
-    def related(self, seeds: list[str], method: str = "cocited", limit: int = 50, include_s2: bool = True) -> dict[str, Any]:
+    def related(self, seeds: list[str], method: str = "cocited", limit: int = 50, include_s2: bool = True,
+                exclude_states: list[str] | None = None) -> dict[str, Any]:
         """Papers sharing links with ALL ``seeds``: ``cocited`` (cited by the same papers that cite a seed)
         or ``coupling`` (citing the same works a seed cites).  ``shared`` counts the shared linking papers
         (cocited) or shared cited works (coupling) per candidate; ``seeds`` lists which seeds it relates to."""
@@ -1676,6 +2602,9 @@ class CorpusStore:
                         shared[x] = shared.get(x, 0) + 1
                         which.setdefault(x, set()).update(hit)
             order = sorted(shared, key=lambda x: (-shared[x], x))
+            if exclude_states:
+                allinfo = self._pub_rows(con, order)
+                order = [x for x in order if allinfo.get(x, (None,))[0] not in set(exclude_states)]
             info = self._pub_rows(con, order[:limit])
         finally:
             con.close()
@@ -1712,7 +2641,12 @@ class CorpusStore:
         try:
             if not self._has_links(con):
                 return {"publication_id": publication_id, "total": 0, "truncated": False, "citing": []}
-            total = con.execute("SELECT COUNT(*) FROM reference_links WHERE publication_id = ? AND status = 'accepted'", [publication_id]).fetchone()[0]
+            rscope, _ = revision_scope_sql(schema_version(con), "r")
+            total = con.execute(
+                "SELECT COUNT(*) FROM reference_links l JOIN bibliography_references r ON r.reference_id = l.reference_id "
+                f"WHERE l.publication_id = ? AND l.status = 'accepted' AND {rscope}", [publication_id]).fetchone()[0] \
+                if rscope != "TRUE" else \
+                con.execute("SELECT COUNT(*) FROM reference_links WHERE publication_id = ? AND status = 'accepted'", [publication_id]).fetchone()[0]
             rows = con.execute(
                 """SELECT r.publication_id, c.title, c.year, r.reference_id, r.handle,
                           l.method, l.origin, l.confidence, l.score,
@@ -1720,7 +2654,7 @@ class CorpusStore:
                    FROM reference_links l
                    JOIN bibliography_references r ON r.reference_id = l.reference_id
                    LEFT JOIN publications c ON c.publication_id = r.publication_id
-                   WHERE l.publication_id = ? AND l.status = 'accepted'
+                   WHERE l.publication_id = ? AND l.status = 'accepted' AND """ + rscope + """
                    ORDER BY r.publication_id, r.reference_id LIMIT ? OFFSET ?""", [publication_id, limit, offset]).fetchall()
             mentions = self._citing_mentions(con, [row[3] for row in rows], include_contexts)
             counts = self._judged_counts(con, publication_id)
@@ -1730,7 +2664,8 @@ class CorpusStore:
                            JOIN publications p ON p.publication_id = k.publication_id
                            WHERE c.cited_publication_id = ? AND k.publication_id <> ?
                              AND NOT EXISTS (SELECT 1 FROM reference_links l JOIN bibliography_references r ON r.reference_id = l.reference_id
-                                             WHERE l.status = 'accepted' AND l.publication_id = ? AND r.publication_id = k.publication_id)"""
+                                             WHERE l.status = 'accepted' AND l.publication_id = ? AND r.publication_id = k.publication_id
+                                               AND """ + rscope + ")"
                 scope = [publication_id, publication_id, publication_id]
                 s2_total = con.execute(f"SELECT COUNT(DISTINCT k.publication_id) {where}", scope).fetchone()[0]
                 room = limit - len(rows)
@@ -1771,11 +2706,17 @@ class CorpusStore:
             result["total_s2_only"] = s2_total
         return result
 
-    def summaries_for(self, publication_id: str) -> dict[str, Any]:
+    def summaries_for(self, publication_id: str, revision: str | None = None) -> dict[str, Any]:
         con = self._open_read()
         try:
-            paper = con.execute("SELECT summary, evidence, status, provenance FROM document_summaries WHERE publication_id = ?", [publication_id]).fetchone()
-            sections = con.execute("SELECT s.section_id, s.heading, x.summary, x.evidence, x.status, x.provenance FROM sections s LEFT JOIN section_summaries x USING(section_id) WHERE s.publication_id = ? ORDER BY s.ordinal", [publication_id]).fetchall()
+            version = schema_version(con)
+            dscope, dparams = revision_scope_sql(version, "d", revision=revision)
+            sscope, sparams = revision_scope_sql(version, "s", revision=revision)
+            paper = con.execute(f"SELECT summary, evidence, status, provenance FROM document_summaries d WHERE publication_id = ? AND {dscope}",
+                                [publication_id, *dparams]).fetchone()
+            level = "s.level" if version >= 9 else "NULL"
+            sections = con.execute(f"SELECT s.section_id, s.heading, x.summary, x.evidence, x.status, x.provenance, {level} FROM sections s LEFT JOIN section_summaries x ON x.section_id = s.section_id AND {revision_scope_sql(version, 'x', 's.publication_id', revision=revision)[0]} WHERE s.publication_id = ? AND {sscope} ORDER BY s.ordinal",
+                                   [*revision_scope_sql(version, 'x', 's.publication_id', revision=revision)[1], publication_id, *sparams]).fetchall()
         finally:
             con.close()
         paper_out = None
@@ -1785,8 +2726,8 @@ class CorpusStore:
             "paper": paper_out,
             "sections": [
                 {"section_id": sid, "heading": heading, "summary": summary,
-                 "evidence": self._loads(evidence), "status": status, "provenance": self._loads(prov)}
-                for sid, heading, summary, evidence, status, prov in sections
+                 "evidence": self._loads(evidence), "status": status, "provenance": self._loads(prov), "level": level}
+                for sid, heading, summary, evidence, status, prov, level in sections
             ],
         }
 
@@ -2060,13 +3001,19 @@ class CorpusStore:
                   "stubs_created": 0, "stubs_reused": 0, "to_existing": 0, "to_stub": 0}
         with self._connection() as con:
             citers = con.execute(
-                "SELECT s2_id, any_value(title), any_value(year), CAST(any_value(authors) AS VARCHAR), any_value(doi) "
+                "SELECT s2_id, any_value(title), any_value(year), CAST(any_value(authors) AS VARCHAR), any_value(doi), "
+                "any_value(json_extract_string(external_ids, '$.ArXiv')) "
                 "FROM s2_citing" + flt + " GROUP BY s2_id ORDER BY s2_id", params).fetchall()
             states = dict(con.execute("SELECT publication_id, state FROM publications").fetchall())
             doi_map: dict[str, list[str]] = {}
             for value, pid in con.execute("SELECT value, publication_id FROM publication_identifiers WHERE scheme = 'doi'").fetchall():
                 doi_map.setdefault(value, []).append(pid)
+            arxiv_map: dict[str, list[str]] = {}
             s2_map: dict[str, list[str]] = {}
+            for scheme, value, pid in con.execute(
+                "SELECT i.scheme, i.value, i.publication_id FROM publication_identifiers i JOIN publications p USING(publication_id) "
+                "WHERE i.scheme IN ('arxiv', 's2') AND p.state <> 's2_stub'").fetchall():
+                (arxiv_map if scheme == "arxiv" else s2_map).setdefault(value, []).append(pid)
             for sid, pid in con.execute(
                 "SELECT s2_id, subject_id FROM s2_records WHERE subject_kind = 'publication' AND status = 'found' AND s2_id IS NOT NULL AND subject_id NOT IN (SELECT publication_id FROM publications WHERE state = 's2_stub')"
             ).fetchall():
@@ -2086,15 +3033,17 @@ class CorpusStore:
             def prefer(pids: list[str]) -> str:
                 return sorted(set(pids), key=lambda x: (states.get(x) == "legacy_stub", x))[0]
 
-            for s2_id, title, year, authors_json, doi in citers:
+            for s2_id, title, year, authors_json, doi, arxiv_raw in citers:
                 counts["citers"] += 1
                 names = [a.get("name") if isinstance(a, dict) else a for a in self._loads(authors_json) or []]
                 work = {"title": title, "year": year, "authors": names}
                 found: tuple[str, str, str, float | None] | None = None
                 if doi and doi_map.get(doi):
                     found = (prefer(doi_map[doi]), "doi", "exact", None)
-                elif s2_map.get(s2_id):
-                    found = (prefer(s2_map[s2_id]), "s2_id", "exact", None)
+                elif (arxiv := ids.normalize_arxiv(arxiv_raw)) and arxiv_map.get(arxiv):
+                    found = (prefer(arxiv_map[arxiv]), "s2_id", "exact", None)  # method 's2_id' = any exact id (CHECK has no 'arxiv')
+                elif s2_map.get(s2_id) or s2_map.get(s2_id.lower()):
+                    found = (prefer(s2_map.get(s2_id) or s2_map[s2_id.lower()]), "s2_id", "exact", None)
                 else:
                     key = ids.title_key(title)
                     agreeing = [c for c in title_map.get(key, []) if works_agree(work, {"title": c[1], "authors": self._loads(c[2]) or [], "year": c[3]})] if key else []
@@ -2116,7 +3065,7 @@ class CorpusStore:
                         counts["stubs_reused"] += 1
                     else:
                         con.execute(
-                            "INSERT INTO publications VALUES (?, ?, ?, CAST(? AS JSON), ?, 's2_stub', CAST(? AS JSON), current_timestamp, current_timestamp)",
+                            "INSERT INTO publications(publication_id, representative_revision_id, title, authors, year, state, manifest, created_at, finalized_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, 's2_stub', CAST(? AS JSON), current_timestamp, current_timestamp)",
                             [stub, "s2rev_" + s2_id, title, _json(names), ids.year_value(year),
                              _json({"source": "s2", "s2_id": s2_id, "doi": doi})])
                         states[stub] = "s2_stub"
@@ -2275,11 +3224,13 @@ class CorpusStore:
         try:
             if not self._has_s2(con):
                 return None
+            wanted = ("s2_id", "citation_count", "oa_pdf_url", "external_ids", "match_method", "status", "fetched_at",
+                      "citing_unresolvable", "is_open_access", "oa_status", "venue", "publication_date",
+                      "publication_types", "fields_of_study", "reference_count", "abstract", "s2_url")
+            have = {r[0] for r in con.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 's2_records'").fetchall()}
+            select = ", ".join(c if c in have else f"NULL AS {c}" for c in wanted)  # older schemas lack some columns
             record = con.execute(
-                """SELECT s2_id, citation_count, oa_pdf_url, external_ids, match_method, status, fetched_at,
-                          citing_unresolvable, is_open_access, oa_status, venue, publication_date, publication_types,
-                          fields_of_study, reference_count, abstract, s2_url
-                   FROM s2_records WHERE subject_kind = 'publication' AND subject_id = ?""", [publication_id]).fetchone()
+                f"SELECT {select} FROM s2_records WHERE subject_kind = 'publication' AND subject_id = ?", [publication_id]).fetchone()
             total = con.execute("SELECT COUNT(*) FROM s2_citing WHERE cited_publication_id = ?", [publication_id]).fetchone()[0]
             if record is None and not total:
                 return None

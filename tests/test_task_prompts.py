@@ -27,15 +27,15 @@ def test_bibliography_index_prompt_forbids_repeating_existing_markers() -> None:
     assert "`</pc-bibliography>`" in prompt
     assert "`<pc-heading>`" in prompt
     assert "`</pc-bib>` right after the entry's last printed character" in prompt
-    assert "Each read must fit" in prompt
+    assert "next=N" in prompt
 
 
-def test_summary_prompt_states_the_single_range_read_rule() -> None:
+def test_summary_prompt_describes_the_merged_range_read() -> None:
     prompt = _prompt("summaries")
 
-    assert "Each read must fit entirely" in prompt
-    assert "inside one allowed range" in prompt
+    assert "may span the gaps between allowed ranges" in prompt
     assert "invalid_line_range" in prompt
+    assert "Never re-read" in prompt
     assert "(Vale, 2021)" in prompt
     assert "never copy them" in prompt
 
@@ -43,5 +43,5 @@ def test_summary_prompt_states_the_single_range_read_rule() -> None:
 def test_other_stage_prompts_carry_the_read_and_marker_rules() -> None:
     for stage, phase in (("citations", "main"), ("bibliography", "enrich")):
         prompt = _prompt(stage, phase)
-        assert "Each read must fit" in prompt
+        assert "next=N" in prompt
         assert "never" in prompt and "repeat a" in prompt
