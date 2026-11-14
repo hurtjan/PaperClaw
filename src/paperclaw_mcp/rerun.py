@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import sha256
+from .task_rules import ValidationError
 
 FAMILIES = ("structure", "front_matter", "bibliography", "citations", "enrichment", "matching")
 _ACCEPTED = ("accepted", "accepted_with_warnings")
@@ -54,8 +55,6 @@ _MATCH_FILES = ("matches.json",)
 
 
 def _bad(message: str) -> Exception:
-    from .service import ValidationError
-
     return ValidationError(message)
 
 
