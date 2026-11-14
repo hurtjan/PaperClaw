@@ -4,7 +4,7 @@
 > layout, glossary, databases and rules see `ARCHITECTURE.md`; where the two disagree, the code and
 > `ARCHITECTURE.md` are right. Known wrong statements below: the corpus schema is v10, not v8;
 > there are three worker profiles (mini, standard, strong), not two; the coordinator server has
-> about 30 tools, not 8; the query server exposes only `guide`, `run` and `start`; the task reply
+> 24 tools, not 8; the query server exposes only `guide`, `run` and `start`; the task reply
 > cap defaults to 45,000 characters, not 16,000; the test counts are old; the "repository" section
 > describes the package before `service.py` was split and `ingest_store.py` was added.
 
