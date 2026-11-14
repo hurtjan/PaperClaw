@@ -1,5 +1,9 @@
 # PaperClaw MCP — Project Direction
 
+> **Historical (marked 2026-11-14).** This describes the direction at the time of the staged
+> rewrite and has not been kept up. Its tool lists and "deferred" items are out of date. For the
+> current layout see `ARCHITECTURE.md`.
+
 > **Status:** Intended scope aligned to the implemented staged-ingestion rewrite.
 > Source and observed MCP behavior take precedence. End-to-end stdio and Docling
 > runtime verification of this rewrite remains pending.

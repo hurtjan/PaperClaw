@@ -30,10 +30,25 @@ its artifacts are projected into the corpus database, which is what queries read
 | offer | a ready task shown to the coordinator is marked offered for a short window so it is not handed out twice |
 | finalize | publish a revision's accepted artifacts into the corpus |
 | target revision | a revision that re-processes an existing publication instead of creating a new one (legacy re-run) |
-| host dispatch | the coordinating session starts the worker agents itself |
-| server dispatch | the coordinator server starts headless workers and reports digests |
-| autopilot | a server-dispatched run that continues alone and stops only at a **hold** (one revision needs a person) or a pause |
+| host dispatch | the coordinating session starts the worker agents itself; kept for debugging, tests and hosts without server dispatch |
+| server dispatch | the coordinator server starts headless workers itself and reports digests |
+| autopilot | the standard way to run: a server-dispatched run that continues alone and stops only at a **hold** (one revision needs a person) or a pause; the session can still inspect, steer and debug it |
 | isolation waiver | permission, for the synthetic test root only, to run without per-worker isolation |
+
+## Hosts and workers
+
+Claude Code is the host in active use. The Codex and oh-my-pi configurations
+(`.codex/`, `.omp/`) are kept in step but are not actively supported at the moment; they may be
+again. The worker instructions are identical on all three hosts; only the model differs.
+
+| Worker profile | Claude Code | Codex / oh-my-pi | Used for |
+|---|---|---|---|
+| `paperclaw-worker-mini` | Haiku, low effort | gpt-6-luna, low | front matter, structure, bibliography, citations |
+| `paperclaw-worker-standard` | Haiku, medium effort | gpt-6-luna, medium | citation contexts, summaries, matching, identity review |
+| `paperclaw-worker-strong` | Sonnet, low effort | gpt-6-luna, high | the last retry of any task; under autopilot, any task after one content failure |
+
+Which profile a task gets is decided by the server (`task_rules._worker_agent_for`, autopilot
+policy), never by the coordinator.
 
 ## A paper's way through the system
 
