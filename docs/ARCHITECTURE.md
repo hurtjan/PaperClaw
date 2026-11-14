@@ -81,7 +81,7 @@ The step numbers are part of the digest format, so they are not renumbered.
 
 | Case | Caught at | What happens |
 |---|---|---|
-| the same file again | import | skipped silently; its SHA-256 is already in `sources` |
+| the same file again | import | skipped silently; its SHA-256 is already in `sources` or in the corpus provenance |
 | another file of a publication in the corpus, or of one that exists only as a stub (`s2_stub`, legacy stub) | matching, then finalize | the paper is matched against the corpus like one of its own references (the self match); autopilot holds the revision; finalize refuses with "is a duplicate of" until `on_duplicate` is `skip` (publish nothing) or `separate` (new publication plus a `same_work` relation) |
 | duplicates nobody noticed | identity review run | pairs are judged by workers; applying the batch writes `same_work` / `not_same_work` relations |
 
@@ -158,19 +158,29 @@ modules and `matching`/`identifiers` import no database code. `ingest_store` imp
 The ingestion database is working state. The corpus is the product; an autopilot run backs it
 up before it is allowed to finalize on its own.
 
-The ingestion database is disposable once its revisions are finalized: everything that
-describes a paper is in the corpus by then. Deleting it earlier loses the revisions that are not
-finalized yet (finalize needs their status, match decisions and artifacts). Deleting it at any
-time loses what exists nowhere else:
+Finalize writes where a paper came from into the corpus, as `publication_revisions.provenance`:
+the source file (SHA-256, name, size, extractor, pages), the run, the package version and git
+commit, per stage the tasks, attempts, prompt hashes and worker profiles, and the model and
+effort of each profile. Import reads the source hashes from the corpus as well, so a file that
+was published is not imported again even when the ingestion database is new.
 
-- the source hashes, so a file that was already ingested would be imported again;
-- attempts, rejected submissions, prompt and input hashes, run history, escalations;
-- match candidates that were not chosen and declined decisions (the latter remain in the
-  `matches.json` artifact);
-- review comments, finalize outcomes such as `skipped_duplicate`, and identity-review decisions
-  that were not applied.
+Finalize then clears the paper's bulky working rows from the ingestion database
+(`ingest_store.slim_finalized_revision`): match candidates, assignments and decisions, except
+the self match and forward matches to a revision that is not finalized yet (`rev:` targets),
+and the text of submissions and accepted task content. Run, revision, task, source and comment
+rows stay; they are small and the run still reads them. A failed clean-up is logged and
+reported as `cleanup_error`; the paper is published regardless.
 
-The corpus records where a row came from only as the revision id.
+The ingestion database is therefore disposable once its revisions are finalized. Deleting it
+earlier loses the revisions that are not finalized yet (finalize needs their status, match
+decisions and artifacts). Deleting it at any time loses what exists nowhere else:
+
+- rejected submissions and their diagnostics, run history, escalations;
+- review comments, finalize outcomes such as `skipped_duplicate` (and with them the source hash
+  of a skipped file), and identity-review decisions that were not applied.
+
+Papers finalized before provenance existed carry only the revision id (and `origin` for
+legacy imports); their source hashes are in the ingestion database only.
 
 ### Locks
 

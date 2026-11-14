@@ -60,7 +60,7 @@ server's `guide` first.
 env -u PAPERCLAW_PROJECT_ROOT -u PAPERCLAW_CORPUS_DATABASE uv run pytest -q
 ```
 
-About 930 tests, 6–10 minutes, roughly 4 GB of temporary files per full run. Run one full suite
+About 915 tests, 6–10 minutes, roughly 4 GB of temporary files per full run. Run one full suite
 at a time. Tests marked `live` start real headless workers and are deselected by default.
 
 Run tests without the two `PAPERCLAW_*` variables. `tests/conftest.py` removes them for each
