@@ -109,7 +109,7 @@ def _bodies(name: str) -> dict[str, str]:
 
 
 def _service_worker_agents() -> set[str]:
-    source = (ROOT / "src" / "paperclaw_mcp" / "service.py").read_text()
+    source = (ROOT / "src" / "paperclaw_mcp" / "task_rules.py").read_text()
     return set(re.findall(r'"(paperclaw-worker-[a-z0-9-]+)"', source))
 
 
@@ -135,7 +135,7 @@ def test_agent_name_field_matches_file_name(name: str) -> None:
 
 def test_every_service_worker_agent_has_a_profile_on_every_host() -> None:
     returned = _service_worker_agents()
-    assert returned, "no worker_agent literals found in service.py"
+    assert returned, "no worker_agent literals found in task_rules.py"
     for directory, suffix in ((CODEX_DIR, ".toml"), (OMP_DIR, ".md"), (CLAUDE_DIR, ".md")):
         for name in returned:
             assert (directory / f"{name}{suffix}").is_file(), f"{name} missing in {directory}"
@@ -151,7 +151,7 @@ def test_no_host_defines_a_profile_the_server_cannot_return() -> None:
         defined = {p.stem for p in directory.glob(pattern)} - NON_WORKER_AGENTS
         assert defined == returned, (
             f"{label} profiles {sorted(defined)} differ from the worker_agent names "
-            f"service.py returns {sorted(returned)}"
+            f"task_rules.py returns {sorted(returned)}"
         )
 
 
