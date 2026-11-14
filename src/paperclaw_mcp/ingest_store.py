@@ -221,6 +221,28 @@ def source_of_revision(database: Any, revision_id: str) -> tuple[Any, ...] | Non
     ).fetchone()
 
 
+def provenance_rows(
+    database: Any, revision_id: str
+) -> tuple[tuple[Any, ...] | None, list[tuple[Any, ...]]]:
+    """What finalize records in the corpus about where a revision came from:
+    (sha256, source_name, byte_count, extractor, extractor_version, page_count, run_id) and, per task,
+    (stage, state, attempts, prompt_sha256, worker_profile)."""
+    head = database.execute(
+        """SELECT s.sha256, s.source_name, s.byte_count, r.extractor, r.extractor_version, r.page_count,
+                  (SELECT min(rt.run_id) FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
+                   WHERE t.revision_id = r.revision_id)
+           FROM revisions r JOIN sources s ON s.source_id = r.source_id
+           WHERE r.revision_id = ?""",
+        [revision_id],
+    ).fetchone()
+    tasks = database.execute(
+        """SELECT stage, state, attempts, prompt_sha256, worker_profile
+           FROM tasks WHERE revision_id = ? ORDER BY created_at, task_id""",
+        [revision_id],
+    ).fetchall()
+    return head, tasks
+
+
 def mark_source_archived(
     database: Any, relative_path: str, archived_at: Any, source_id: str
 ) -> None:
@@ -555,10 +577,13 @@ def cap_lease(database: Any, cap: Any, task_id: str) -> None:
     )
 
 
-def mark_offered(database: Any, offered_at: Any, task_id: str) -> None:
+def mark_offered(
+    database: Any, offered_at: Any, task_id: str, worker_profile: str | None = None
+) -> None:
+    """Mark the task offered; `worker_profile` is the profile the offer names (kept for provenance)."""
     database.execute(
-        "UPDATE tasks SET offered_at = ? WHERE task_id = ?",
-        [offered_at, task_id],
+        "UPDATE tasks SET offered_at = ?, worker_profile = COALESCE(?, worker_profile) WHERE task_id = ?",
+        [offered_at, worker_profile, task_id],
     )
 
 

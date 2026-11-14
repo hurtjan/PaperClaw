@@ -425,8 +425,13 @@ class RunFlowMixin:
             rows, profiles = self.ap_filter_ready(database, rows)  # autopilot: holds, pause, caps
             if limit is not None:
                 rows = rows[: max(limit, 0)]
+            agents = {
+                row[1]: profiles.get(row[1])
+                or _worker_agent_for(self._stage_kind(row[3]), row[6], row[7])
+                for row in rows
+            }
             for row in rows:
-                ingest_store.mark_offered(database, now, row[1])
+                ingest_store.mark_offered(database, now, row[1], agents[row[1]])
             subs: dict[str, int] = {}
             if with_counts and rows:  # the dispatcher's launch-time counters, in this same connection
                 subs = ingest_store.submission_counts(database, [row[1] for row in rows])
@@ -438,8 +443,7 @@ class RunFlowMixin:
                 "revision_id": row[2],
                 "stage": self._stage_kind(row[3]),
                 "phase": row[4],
-                "worker_agent": profiles.get(row[1])
-                or _worker_agent_for(self._stage_kind(row[3]), row[6], row[7]),
+                "worker_agent": agents[row[1]],
                 "worker_instruction": self._worker_instruction(
                     row[1], row[0], bool(row[5])
                 ),

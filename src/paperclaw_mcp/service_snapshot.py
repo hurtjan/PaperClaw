@@ -443,7 +443,7 @@ class SnapshotMixin:
         """Write the derived run state (not when peeking) and mark new ready tasks offered (only when offering)."""
         if offer:
             for item in new_ready:
-                ingest_store.mark_offered(database, now, item["task_id"])
+                ingest_store.mark_offered(database, now, item["task_id"], item.get("worker_agent"))
         if state != run[0] and not peek:
             ingest_store.set_run_state(database, run_id, state)
 

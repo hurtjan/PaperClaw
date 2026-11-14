@@ -319,12 +319,17 @@ class ImportMixin:
                 continue
             seen.add(digest)
             entries.append((source.name, digest, len(content), mtime_ns))
+        published = self._corpus().source_hashes() if entries else set()
         with self._database() as database:
             # A resume retries earlier failures by re-reading the inbox.
             ingest_store.delete_failed_imports(database, run_id)
             active = ingest_store.active_import_hashes(database, run_id)
             for name, digest, size, mtime in entries:
-                if digest in active or ingest_store.source_hash_known(database, digest):
+                if (
+                    digest in active
+                    or digest in published
+                    or ingest_store.source_hash_known(database, digest)
+                ):
                     continue
                 ingest_store.insert_import(
                     database, self._identifier("imp"), run_id, name, digest, size, mtime

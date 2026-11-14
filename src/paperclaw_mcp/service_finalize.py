@@ -10,6 +10,8 @@ from typing import Any
 
 from .artifacts import sha256
 from . import ingest_store
+from .dispatch import read_profile
+from .service_common import software_version
 from .task_rules import (
     ValidationError,
 )
@@ -78,6 +80,7 @@ class FinalizeMixin:
             artifact_root=self.settings.artifacts,
             revision_id=revision_id,
             on_duplicate=on_duplicate,
+            provenance_extra=self._provenance(revision_id),
             **extra,
         )
         if result["state"] == "skipped_duplicate":
@@ -103,6 +106,41 @@ class FinalizeMixin:
             "ingestion_state": "completed",
             "publication_state": result["state"],
             "source_archive": self._archive_source(revision_id),
+        }
+
+    def _provenance(self, revision_id: str) -> dict[str, Any]:
+        """Where the revision came from, for the corpus: source file, run, software version,
+        per stage the attempts, prompt hashes and worker profiles, and the model each profile names."""
+        with self._database() as database:
+            head, tasks = ingest_store.provenance_rows(database, revision_id)
+        if head is None:
+            return {}
+        stages: dict[str, dict[str, Any]] = {}
+        for stage, state, attempts, prompt_hash, profile in tasks:
+            entry = stages.setdefault(
+                self._stage_kind(stage),
+                {"tasks": 0, "attempts": 0, "states": {}, "prompt_sha256": [], "workers": {}},
+            )
+            entry["tasks"] += 1
+            entry["attempts"] += int(attempts or 0)
+            entry["states"][state] = entry["states"].get(state, 0) + 1
+            if prompt_hash and prompt_hash not in entry["prompt_sha256"]:
+                entry["prompt_sha256"].append(prompt_hash)
+            if profile:
+                entry["workers"][profile] = entry["workers"].get(profile, 0) + 1
+        models = {}
+        for profile in sorted({name for entry in stages.values() for name in entry["workers"]}):
+            meta = read_profile(profile, self.settings.root)[0]
+            models[profile] = {"model": meta.get("model"), "effort": meta.get("effort")}
+        return {
+            "source": {
+                "sha256": head[0], "name": head[1], "bytes": head[2],
+                "extractor": head[3], "extractor_version": head[4], "pages": head[5],
+            },
+            "run_id": head[6],
+            "software": software_version(),
+            "stages": stages,
+            "models": models,
         }
 
     def _close_holds_on_finalize(self, revision_id: str) -> None:

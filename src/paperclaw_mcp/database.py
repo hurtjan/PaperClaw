@@ -340,6 +340,7 @@ def _migrate(connection: duckdb.DuckDBPyConnection) -> None:
         "issues": "JSON",
         "offered_at": "TIMESTAMP",
         "format_version": "INTEGER",
+        "worker_profile": "VARCHAR",
     }
     for name, kind in columns.items():
         if name not in task_columns:

@@ -170,6 +170,28 @@ def _cookbook(waiver: bool) -> dict[str, str]:
 _ATTEMPT_COUNTED = datetime(1970, 1, 1)
 
 
+@lru_cache(maxsize=1)
+def software_version() -> dict[str, Any]:
+    """Package version and, when the code runs from a git checkout, its commit (for provenance)."""
+    import subprocess
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        package = version("paperclaw-mcp")
+    except PackageNotFoundError:
+        package = None
+    commit = None
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        commit = done.stdout.strip() or None if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"package": "paperclaw-mcp", "version": package, "commit": commit}
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 

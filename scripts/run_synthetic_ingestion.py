@@ -8,6 +8,7 @@ prove restricted worker dispatch. See docs/LIVE_INGESTION_E2E.md for that path.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tempfile
@@ -359,6 +360,21 @@ def _drive_fixture(fixture: Fixture, root: Path) -> dict[str, Any]:
         context_count = con.execute("SELECT COUNT(*) FROM citation_contexts WHERE occurrence_id IN (SELECT occurrence_id FROM citation_occurrences WHERE publication_id = ?)", [publication_id]).fetchone()[0]
     if context_count != actual["occurrence_count"] or summary_readback["paper"] is None:
         raise RuntimeError(f"{fixture.stem} corpus context or summary readback mismatch")
+    # The corpus alone must say where the paper came from, and import must recognise the file from it.
+    with duckdb.connect(str(settings.corpus_database), read_only=True) as con:
+        provenance = json.loads(con.execute("SELECT CAST(provenance AS VARCHAR) FROM publication_revisions WHERE revision_id = ?", [revision_id]).fetchone()[0])
+    source = provenance.get("source") or {}
+    if (source.get("sha256") != hashlib.sha256(b"synthetic-fixture").hexdigest() or source.get("name") != "fixture.pdf"
+            or provenance.get("run_id") != run["run_id"] or not (provenance.get("software") or {}).get("version")
+            or not {"structure", "summaries"} <= set(provenance.get("stages") or {})
+            or not all(stage["workers"] for stage in provenance["stages"].values())
+            or not all(item.get("model") for item in (provenance.get("models") or {}).values()) or not provenance.get("models")):
+        raise RuntimeError(f"{fixture.stem} corpus provenance incomplete: {provenance}")
+    settings.database.unlink()
+    (settings.inbox / "again.pdf").write_bytes(b"synthetic-fixture")
+    again = IngestService(settings).ingest()
+    if again["imported"]:
+        raise RuntimeError(f"{fixture.stem} a file already in the corpus was imported again: {again}")
     return {"fixture": fixture.stem, "revision_id": revision_id, "accepted_stages": accepted_stages, "references": len(citations["references"]), "citations": actual, "contexts": len(contexts["contexts"]), "section_summaries": len(summaries["sections"]), "malformed_structured_retry": malformed_checked, "finalization": finalized["state"]}
 
 

@@ -1450,6 +1450,21 @@ class CorpusStore:
         finally:
             con.close()
 
+    def source_hashes(self) -> set[str]:
+        """SHA-256 of every source file a published revision came from (import skips these).
+        Empty when the corpus does not exist yet."""
+        if not self.path.is_file():
+            return set()
+        with self._read_connection() as con:
+            if not con.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_name = 'publication_revisions'"
+            ).fetchone():
+                return set()
+            rows = con.execute(
+                "SELECT DISTINCT json_extract_string(provenance, '$.source.sha256') FROM publication_revisions"
+            ).fetchall()
+        return {row[0] for row in rows if row[0]}
+
     def _open_read(self) -> duckdb.DuckDBPyConnection:
         if not self.path.is_file():
             raise FileNotFoundError(f"corpus database does not exist: {self.path}")
@@ -1471,8 +1486,12 @@ class CorpusStore:
         revision_id: str,
         on_duplicate: str | None = None,
         target_publication_id: str | None = None,
+        provenance_extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Publish one ready workflow revision from immutable artifacts.
+
+        ``provenance_extra`` (source file, run, software, stages, models) is stored with
+        the revision in ``publication_revisions.provenance``.
 
         The workflow connection is read-only.  Re-running the same revision is
         safe only when its artifact digest is unchanged.
@@ -1573,7 +1592,7 @@ class CorpusStore:
         metadata = structure.get("metadata", {})
         target_mode = target_publication_id is not None
         publication_id = target_publication_id if target_mode else "pub_" + revision_id
-        provenance = {"kind": "workflow_artifact", "revision_id": revision_id}
+        provenance = {**(provenance_extra or {}), "kind": "workflow_artifact", "revision_id": revision_id}
         if target_mode:
             provenance["origin"] = "legacy_rerun"
         with self._connection() as con:
