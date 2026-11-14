@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import re
 
 from .diagnostics import Diagnostic, ProposalValidationError, reject
+from .units import unit_id
 
 ELEMENT_NAMES = (
     "title",
@@ -212,7 +213,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
                 Diagnostic(
                     "malformed_pc_marker",
                     "Use a supported, well-formed PaperClaw XML-like marker.",
-                    units=(f"L{index + 1}",),
+                    units=(unit_id(index),),
                     received=marker,
                 )
             )
@@ -232,7 +233,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
                         Diagnostic(
                             item.code,
                             item.message,
-                            units=(f"L{index + 1}",),
+                            units=(unit_id(index),),
                             received=match.group(0),
                         )
                         for item in exc.diagnostics
@@ -256,7 +257,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
                     Diagnostic(
                         "mismatched_pc_marker",
                         f"Closing </pc-{closing}> does not match the active element.",
-                        units=(f"L{index + 1}",),
+                        units=(unit_id(index),),
                         received=match.group(0),
                     )
                 )
@@ -281,7 +282,7 @@ def parse_elements(lines: list[str]) -> list[Element]:
         Diagnostic(
             "unclosed_pc_marker",
             f"Add the missing </pc-{name}> closing marker.",
-            units=(f"L{first + 1}",),
+            units=(unit_id(first),),
         )
         for name, _, first, _, _, _ in stack
     )

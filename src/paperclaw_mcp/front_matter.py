@@ -14,12 +14,11 @@ from typing import Any
 
 from .diagnostics import Concerns, Diagnostic, ProposalValidationError
 from .identifiers import family_key, fold, split_author_name
-from .markup import (
-    ensure_preserved,
-    parse_elements,
-    reject_disallowed_markers,
-)
-from .patch import addressed_units, apply_fragments, render_addressed
+from .markup import Element, parse_elements
+from .patch import addressed_units, render_addressed
+from .stage import apply_stage, document_header
+from .structure import reference_start
+from .units import unit_id, unit_ids, unit_index
 
 MAX_FRONT_LINES = 60
 MIN_FRONT_LINES = 12
@@ -52,8 +51,6 @@ def front_matter_range(
     """
     total = len(addressed_units(structure_text))
     last = min(total, MAX_FRONT_LINES)
-    for region in structure_records.get("bibliographies") or []:
-        last = min(last, int(region["start_unit"][1:]) - 1)
     for section in structure_records.get("sections") or []:
         if section.get("role") in {
             "abstract",
@@ -65,11 +62,12 @@ def front_matter_range(
             continue
         units = section.get("source_units") or []
         if units:
-            last = min(last, int(units[0][1:]) - 1)
+            last = min(last, unit_index(units[0]))
             break
     last = max(last, min(MIN_FRONT_LINES, total))
-    for region in structure_records.get("bibliographies") or []:
-        last = min(last, int(region["start_unit"][1:]) - 1)
+    start = reference_start(structure_records)
+    if start is not None:
+        last = min(last, start)
     return (1, last) if last >= 1 else None
 
 
@@ -88,15 +86,11 @@ def front_matter_scope(
         return []
     units = addressed_units(structure_text)
     total = len(units)
-    reference_start = total + 1
-    for region in structure_records.get("bibliographies") or []:
-        reference_start = min(reference_start, int(region["start_unit"][1:]))
-    for section in structure_records.get("sections") or []:
-        section_units = section.get("source_units") or []
-        if section.get("role") in {"references", "bibliography"} and section_units:
-            reference_start = min(reference_start, int(section_units[0][1:]))
     ranges = [primary]
-    stop = min(total, MAX_FOOTNOTE_LINE, reference_start - 1)
+    stop = min(total, MAX_FOOTNOTE_LINE)
+    start = reference_start(structure_records, with_sections=True)
+    if start is not None:
+        stop = min(stop, start)
     for number in range(primary[1] + 1, stop + 1):
         text = units[number - 1]
         if not (
@@ -116,105 +110,107 @@ def _keys(value: str | None) -> list[str]:
     return [item for item in _KEY_SPLIT.split(value or "") if item]
 
 
-def accept_front_matter(
-    addressed: str,
-    content: str,
-    revision_id: str,
-    *,
-    strict: bool = True,
-    waived: frozenset[str] = frozenset(),
-) -> tuple[str, dict[str, Any], dict[str, int]]:
-    """Validate worker fragments over ``normalized.txt`` and build the records.
+class _Problems:
+    """Per-element problems: errors when strict, otherwise dropped with a warning."""
 
-    ``strict`` (the final check) enforces cross references and, unless waived,
-    at least one author. Per-fragment and fallback validation (``strict=False``)
-    drops dangling keys with a warning instead of rejecting.
-    """
-    concerns = Concerns(waived)
-    before = addressed_units(addressed)
-    after = apply_fragments(content, before, allow_empty=True)
-    ensure_preserved(before, after)
-    reject_disallowed_markers(
-        before,
-        after,
-        allowed=_ALLOWED,
-        code="marker_not_allowed_in_front_matter",
-        message="The front-matter stage may add only author, affiliation, orcid and email markers.",
-    )
-    elements = parse_elements(after)
-    warnings: list[dict[str, Any]] = []
-    errors: list[Diagnostic] = []
+    def __init__(self, strict: bool) -> None:
+        self.strict = strict
+        self.errors: list[Diagnostic] = []
+        self.warnings: list[dict[str, Any]] = []
 
-    def problem(code: str, message: str, element: Any) -> None:
-        unit = f"L{element.first + 1}"
-        if strict:
-            errors.append(Diagnostic(code, message, units=(unit,), received=element.text))
+    def add(self, code: str, message: str, element: Element) -> None:
+        unit = unit_id(element.first)
+        if self.strict:
+            self.errors.append(
+                Diagnostic(code, message, units=(unit,), received=element.text)
+            )
         else:
-            warnings.append({"code": code, "message": message, "units": [unit]})
+            self.warnings.append({"code": code, "message": message, "units": [unit]})
 
-    authors, affils, extras = [], [], []
+
+def _split_elements(
+    elements: list[Element], problems: _Problems
+) -> tuple[list[Element], list[Element], list[Element]]:
+    authors: list[Element] = []
+    affils: list[Element] = []
+    extras: list[Element] = []
     for element in elements:
         if element.name not in _ALLOWED:
             continue
         if element.parent is not None and not (
             element.name in {"orcid", "email"} and element.parent == "author"
         ):
-            problem(
+            problems.add(
                 "invalid_front_matter_nesting",
                 "Front-matter markers cannot be nested, except orcid and email inside an author.",
                 element,
             )
             continue
-        (authors if element.name == "author" else affils if element.name == "affil" else extras).append(element)
+        group = authors if element.name == "author" else affils if element.name == "affil" else extras
+        group.append(element)
+    return authors, affils, extras
 
-    affil_records: list[dict[str, Any]] = []
+
+def _affiliation_records(
+    affils: list[Element], problems: _Problems
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     for element in affils:
         printed = fold(element.text)
         key = element.attributes.get("key")
         if not printed:
-            problem("empty_front_matter_marker", "A marked affiliation must contain printed text.", element)
+            problems.add("empty_front_matter_marker", "A marked affiliation must contain printed text.", element)
             continue
         if key is not None and not _KEY.fullmatch(key):
-            problem("invalid_affiliation_key", "An affiliation key is the printed label only (digits, letters, *, a dagger ...).", element)
+            problems.add("invalid_affiliation_key", "An affiliation key is the printed label only (digits, letters, *, a dagger ...).", element)
             key = None
         if key is None:
             if len(affils) > 1:
                 # Affiliations printed without a key (e.g. "(Harvard)" in the
                 # author line) get a server-assigned key u<N> in document
                 # order; authors may refer to it in affils="u1,u2".
-                key = f"u{len(affil_records) + 1}"
+                key = f"u{len(records) + 1}"
                 while key in seen_keys:
                     key += "x"
-                warnings.append(
+                problems.warnings.append(
                     {
                         "code": "affiliation_key_assigned",
                         "message": f"Unkeyed affiliation given server key '{key}'.",
-                        "units": [f"L{element.first + 1}"],
+                        "units": [unit_id(element.first)],
                     }
                 )
             else:
                 key = ""
         if key in seen_keys:
-            problem("duplicate_affiliation_key", f"Affiliation key '{key}' is used twice.", element)
+            problems.add("duplicate_affiliation_key", f"Affiliation key '{key}' is used twice.", element)
             continue
         seen_keys.add(key)
-        affil_records.append(
+        records.append(
             {
                 "key": key,
                 "printed": printed,
-                "source_units": [f"L{index + 1}" for index in range(element.first, element.last + 1)],
+                "source_units": list(unit_ids(element.first, element.last)),
             }
         )
-    only_unkeyed = len(affil_records) == 1 and affil_records[0]["key"] == ""
+    return records
 
-    author_records: list[dict[str, Any]] = []
+
+def _author_records(
+    authors: list[Element],
+    affil_records: list[dict[str, Any]],
+    problems: _Problems,
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Author records, and the record of each author element keyed by ``id(element)``."""
+    known_keys = {record["key"] for record in affil_records}
+    only_unkeyed = len(affil_records) == 1 and affil_records[0]["key"] == ""
+    records: list[dict[str, Any]] = []
     by_author: dict[int, dict[str, Any]] = {}
     for element in authors:
         printed = fold(element.text)
         parts = split_author_name(printed)
         if not parts["family"]:
-            problem("empty_front_matter_marker", "A marked author must contain a printed name.", element)
+            problems.add("empty_front_matter_marker", "A marked author must contain a printed name.", element)
             continue
         requested = _keys(element.attributes.get("affils"))
         if only_unkeyed and not requested:
@@ -222,17 +218,17 @@ def accept_front_matter(
         else:
             keys = []
             for key in requested:
-                if key in seen_keys:
+                if key in known_keys:
                     if key not in keys:
                         keys.append(key)
                 else:
-                    problem(
+                    problems.add(
                         "unknown_affiliation_key",
                         f"Author refers to affiliation key '{key}' but no <pc-affil key=\"{key}\"> is marked.",
                         element,
                     )
         record = {
-            "position": len(author_records) + 1,
+            "position": len(records) + 1,
             "printed": printed,
             "family": parts["family"],
             "given": parts["given"],
@@ -241,11 +237,20 @@ def accept_front_matter(
             "orcid": None,
             "email": None,
             "affil_keys": keys,
-            "source_units": [f"L{index + 1}" for index in range(element.first, element.last + 1)],
+            "source_units": list(unit_ids(element.first, element.last)),
         }
-        author_records.append(record)
+        records.append(record)
         by_author[id(element)] = record
+    return records, by_author
 
+
+def _attach_extras(
+    extras: list[Element],
+    authors: list[Element],
+    by_author: dict[int, dict[str, Any]],
+    problems: _Problems,
+) -> None:
+    """Set orcid / email on the author record each marker sits in or follows."""
     for element in extras:
         start = (element.first, element.open_start)
         end = (element.last, element.close_end)
@@ -263,36 +268,62 @@ def accept_front_matter(
             owner = earlier[-1] if earlier else None
         record = by_author.get(id(owner)) if owner is not None else None
         if record is None:
-            problem("orphan_front_matter_marker", "An orcid or email marker must follow, or sit inside, an author marker.", element)
+            problems.add("orphan_front_matter_marker", "An orcid or email marker must follow, or sit inside, an author marker.", element)
             continue
         text = fold(element.text)
         if element.name == "orcid":
             match = _ORCID.search(text)
             if match is None:
-                problem("invalid_orcid", "An orcid marker must contain a printed ORCID iD (0000-0000-0000-0000).", element)
+                problems.add("invalid_orcid", "An orcid marker must contain a printed ORCID iD (0000-0000-0000-0000).", element)
                 continue
             record["orcid"] = match.group(1).upper()
         else:
             if not text:
-                problem("empty_front_matter_marker", "A marked email must contain printed text.", element)
+                problems.add("empty_front_matter_marker", "A marked email must contain printed text.", element)
                 continue
             record["email"] = text
 
-    if errors:
-        raise ProposalValidationError(*errors)
+
+def accept_front_matter(
+    addressed: str,
+    content: str,
+    revision_id: str,
+    *,
+    strict: bool = True,
+    waived: frozenset[str] = frozenset(),
+) -> tuple[str, dict[str, Any], dict[str, int]]:
+    """Validate worker fragments over ``normalized.txt`` and build the records.
+
+    ``strict`` (the final check) enforces cross references and, unless waived,
+    at least one author. Per-fragment and fallback validation (``strict=False``)
+    drops dangling keys with a warning instead of rejecting.
+    """
+    concerns = Concerns(waived)
+    _, after = apply_stage(
+        addressed,
+        content,
+        allowed=_ALLOWED,
+        code="marker_not_allowed_in_front_matter",
+        message="The front-matter stage may add only author, affiliation, orcid and email markers.",
+        allow_whitespace_variance=False,
+    )
+    problems = _Problems(strict)
+    authors, affils, extras = _split_elements(parse_elements(after), problems)
+    affil_records = _affiliation_records(affils, problems)
+    author_records, by_author = _author_records(authors, affil_records, problems)
+    _attach_extras(extras, authors, by_author, problems)
+
+    if problems.errors:
+        raise ProposalValidationError(*problems.errors)
     if not author_records and strict:
         concerns.flag(
             "missing_front_matter_authors",
             "No printed author is marked. Mark every printed author name; confirm only if the paper prints none.",
         )
-    warnings.extend(concerns.settle())
+    warnings = [*problems.warnings, *concerns.settle()]
 
     records = {
-        "document": {
-            "revision_id": revision_id,
-            "stage": "front_matter",
-            "status": "complete",
-        },
+        "document": document_header(revision_id, "front_matter"),
         "authors": author_records,
         "affiliations": affil_records,
         "warnings": warnings,

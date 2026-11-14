@@ -5,17 +5,12 @@ import unicodedata
 from typing import Any
 
 from .diagnostics import Concerns, reject
-from .markup import (
-    TOKEN,
-    Element,
-    ensure_preserved,
-    marker_attributes,
-    parse_elements,
-    reject_disallowed_markers,
-    strip_markers,
-)
-from .identifiers import merge_fields
-from .patch import addressed_units, apply_fragments, render_addressed
+from .markup import TOKEN, Element, marker_attributes, parse_elements, strip_markers
+from .identifiers import is_plain_year, merge_fields
+from .patch import render_addressed
+from .stage import apply_stage, coverage_concerns, document_header
+from .structure import region_content
+from .units import unit_id, unit_ids
 
 _FIELD_NAMES = {
     "label": "printed_label",
@@ -30,7 +25,7 @@ _FIELD_NAMES = {
     "arxiv": "arxiv",
 }
 _EMPTY_ENRICHMENT_MIN_ENTRIES = 5
-_HANDLE = re.compile(r"bib_[a-z0-9][a-z0-9_:-]*")
+HANDLE = re.compile(r"bib_[a-z0-9][a-z0-9_:-]*")
 _NUMERIC_LABEL = re.compile(
     r"^\s*(?:[-*]\s*)?(?:\[(?P<bracket>\d+)\]|(?P<plain>\d+)[.)])"
 )
@@ -45,7 +40,7 @@ def _numeric_label(printed: str) -> re.Match[str] | None:
     if match is None:
         return None
     plain = match.group("plain")
-    if plain is not None and 1800 <= int(plain) <= 2199:
+    if plain is not None and is_plain_year(plain):
         return None
     return match
 
@@ -111,7 +106,7 @@ def _validate_entry_shapes(
                 "author": "each entry must start with an author name",
             }.get(bibliography_type, "each entry must be complete")
             + "; these entries do not.",
-            units=tuple(f"L{entry.first + 1}" for entry in invalid),
+            units=tuple(unit_id(entry.first) for entry in invalid),
         )
 
     entries_by_unit: dict[int, list[Element]] = {}
@@ -119,7 +114,7 @@ def _validate_entry_shapes(
         if entry.first == entry.last:
             entries_by_unit.setdefault(entry.first, []).append(entry)
     ambiguous = [
-        f"L{unit + 1}"
+        unit_id(unit)
         for unit, same_line in entries_by_unit.items()
         if len(same_line) > 1
         and bibliography_type in {"title", "unknown"}
@@ -159,7 +154,7 @@ def _candidate_handle(
             return f"bib_{title}"
 
     proposed = entry.attributes.get("id", "")
-    if _HANDLE.fullmatch(proposed):
+    if HANDLE.fullmatch(proposed):
         return proposed
     return f"bib_{ordinal}"
 
@@ -206,15 +201,11 @@ def _region_for(
     structure_records: dict[str, Any],
     entry: Element,
 ) -> dict[str, Any] | None:
-    unit = entry.first + 1
     for region in structure_records["bibliographies"]:
-        first = int(region["content_start"][1:])
-        last = int(region["content_end"][1:])
-        if first <= unit <= last and entry.last + 1 <= last:
+        first, last = region_content(region)
+        if first <= entry.first <= last and entry.last <= last:
             return region
     return None
-
-
 
 
 def _unmarked_units(
@@ -239,11 +230,10 @@ def _unmarked_units(
 
     missing: list[str] = []
     for region in structure_records["bibliographies"]:
-        first = int(region["content_start"][1:]) - 1
-        last = int(region["content_end"][1:]) - 1
+        first, last = region_content(region)
         for index in range(first, last + 1):
             if strip_markers(residual[index]).strip():
-                missing.append(f"L{index + 1}")
+                missing.append(unit_id(index))
     return tuple(missing)
 
 
@@ -258,6 +248,62 @@ def _without_region_wrappers(content: str) -> str:
     return TOKEN.sub(replace, content)
 
 
+def _single_or_mixed(values: set[str]) -> str:
+    return next(iter(values)) if len(values) == 1 else "mixed"
+
+
+def _resolved_region_type(declared: str, observed: str) -> str:
+    if declared == "unknown":
+        return observed
+    if declared != "mixed" and observed not in {"unknown", declared}:
+        return "mixed"
+    return declared
+
+
+def _check_entry_regions(
+    entries: list[Element], structure_records: dict[str, Any]
+) -> dict[int, dict[str, Any]]:
+    """The region of each entry, keyed by ``id(entry)``; rejects strays."""
+    region_of: dict[int, dict[str, Any]] = {}
+    for entry in entries:
+        if entry.parent != "bibliography":
+            reject(
+                "bibliography_entry_outside_region",
+                "A bibliography entry must be inside a marked bibliography region.",
+                units=(unit_id(entry.first),),
+            )
+        region = _region_for(structure_records, entry)
+        if region is None:
+            reject(
+                "bibliography_entry_outside_scope",
+                "A bibliography entry crosses its marked bibliography range.",
+                units=(unit_id(entry.first), unit_id(entry.last)),
+            )
+        region_of[id(entry)] = region
+    return region_of
+
+
+def _region_types(
+    entries: list[Element],
+    region_of: dict[int, dict[str, Any]],
+    structure_records: dict[str, Any],
+    concerns: Concerns,
+) -> dict[str, str]:
+    """Resolved type per region id; each region is typed on its own, so a paper
+    may combine, say, numeric chapter notes with an author-year reference list."""
+    types: dict[str, str] = {}
+    for region in structure_records["bibliographies"]:
+        region_entries = [
+            entry for entry in entries if region_of[id(entry)] is region
+        ]
+        resolved = _resolved_region_type(
+            region.get("type", "unknown"), _observed_type(region_entries)
+        )
+        _validate_entry_shapes(region_entries, resolved, concerns)
+        types[region["region_id"]] = resolved
+    return types
+
+
 def accept_bibliography_index(
     addressed_structure: str,
     structure_records: dict[str, Any],
@@ -267,20 +313,10 @@ def accept_bibliography_index(
     require_coverage: bool = True,
     waived: frozenset[str] = frozenset(),
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
-    concerns = Concerns(
-        waived if require_coverage else waived | {"unmarked_bibliography_text"}
-    )
-    before = addressed_units(addressed_structure)
-    after = apply_fragments(
+    concerns = coverage_concerns(waived, require_coverage, "unmarked_bibliography_text")
+    _, after = apply_stage(
+        addressed_structure,
         _without_region_wrappers(content),
-        before,
-        allow_empty=True,
-        allow_whitespace_variance=True,
-    )
-    ensure_preserved(before, after)
-    reject_disallowed_markers(
-        before,
-        after,
         allowed={"bib"},
         code="marker_not_allowed_in_bibliography_index",
         message="Bibliography indexing may add only <pc-bib> entry markers.",
@@ -288,22 +324,7 @@ def accept_bibliography_index(
 
     elements = parse_elements(after)
     entries = [element for element in elements if element.name == "bib"]
-    for entry in entries:
-        if entry.parent != "bibliography":
-            reject(
-                "bibliography_entry_outside_region",
-                "A bibliography entry must be inside a marked bibliography region.",
-                units=(f"L{entry.first + 1}",),
-            )
-        if _region_for(structure_records, entry) is None:
-            reject(
-                "bibliography_entry_outside_scope",
-                "A bibliography entry crosses its marked bibliography range.",
-                units=(
-                    f"L{entry.first + 1}",
-                    f"L{entry.last + 1}",
-                ),
-            )
+    region_of = _check_entry_regions(entries, structure_records)
 
     missing = _unmarked_units(after, structure_records, elements)
     if missing:
@@ -313,45 +334,18 @@ def accept_bibliography_index(
             units=missing,
         )
 
-    # Each region is typed on its own, so a paper may combine, say, numeric
-    # chapter notes with an author-year reference list.
-    region_types: dict[str, str] = {}
-    for region in structure_records["bibliographies"]:
-        region_entries = [
-            entry
-            for entry in entries
-            if _region_for(structure_records, entry) is region
-        ]
-        region_declared = region.get("type", "unknown")
-        region_observed = _observed_type(region_entries)
-        region_resolved = (
-            region_observed if region_declared == "unknown" else region_declared
-        )
-        if region_declared not in {"unknown", "mixed"} and region_observed not in {
-            "unknown",
-            region_declared,
-        }:
-            region_resolved = "mixed"
-        _validate_entry_shapes(region_entries, region_resolved, concerns)
-        region_types[region["region_id"]] = region_resolved
-
-    declared_types = {
-        region.get("type", "unknown")
-        for region in structure_records["bibliographies"]
-    }
-    declared = declared_types.pop() if len(declared_types) == 1 else "mixed"
+    region_types = _region_types(entries, region_of, structure_records, concerns)
+    declared = _single_or_mixed(
+        {region.get("type", "unknown") for region in structure_records["bibliographies"]}
+    )
     observed = _observed_type(entries)
-    resolved_types = set(region_types.values())
-    resolved = resolved_types.pop() if len(resolved_types) == 1 else "mixed"
+    resolved = _single_or_mixed(set(region_types.values()))
 
     ordered = sorted(entries, key=lambda item: (item.first, item.open_start))
     handles = _canonical_handles(
         ordered,
         [
-            region_types.get(
-                (_region_for(structure_records, entry) or {}).get("region_id", ""),
-                resolved,
-            )
+            region_types.get(region_of[id(entry)]["region_id"], resolved)
             for entry in ordered
         ],
     )
@@ -366,27 +360,22 @@ def accept_bibliography_index(
             "reference_id": f"ref_{revision_id}_{ordinal}",
             "handle": handle,
             "printed_text": entry.text,
-            "source_units": [
-                f"L{index + 1}"
-                for index in range(entry.first, entry.last + 1)
-            ],
-            "region_id": (_region_for(structure_records, entry) or {}).get(
-                "region_id"
-            ),
+            "source_units": list(unit_ids(entry.first, entry.last)),
+            "region_id": region_of[id(source)]["region_id"],
             "fields": {},
             "status": "indexed",
         }
-        for ordinal, (entry, handle) in enumerate(
-            zip(canonical_entries, handles, strict=True),
+        for ordinal, (source, entry, handle) in enumerate(
+            zip(ordered, canonical_entries, handles, strict=True),
             1,
         )
     ]
     records = {
-        "document": {
-            "revision_id": revision_id,
-            "stage": "bibliography_index",
-            "status": "complete" if not missing else "complete_with_warnings",
-        },
+        "document": document_header(
+            revision_id,
+            "bibliography_index",
+            "complete" if not missing else "complete_with_warnings",
+        ),
         "bibliography_type": {
             "declared": declared,
             "observed": observed,
@@ -433,21 +422,13 @@ def accept_bibliography_enrichment(
     content: str,
     revision_id: str,
 ) -> tuple[str, dict[str, Any], dict[str, int]]:
-    before = addressed_units(addressed_indexed)
     known_handles = {
         reference["handle"] for reference in indexed_records["references"]
     }
     enrichment = _without_submitted_entry_wrappers(content, known_handles)
-    after = apply_fragments(
+    before, after = apply_stage(
+        addressed_indexed,
         enrichment,
-        before,
-        allow_empty=True,
-        allow_whitespace_variance=True,
-    )
-    ensure_preserved(before, after)
-    reject_disallowed_markers(
-        before,
-        after,
         allowed=set(_FIELD_NAMES),
         code="marker_not_allowed_in_bibliography_enrichment",
         message="Bibliography enrichment may add only optional metadata field markers.",
@@ -477,7 +458,7 @@ def accept_bibliography_enrichment(
             reject(
                 "field_outside_bibliography",
                 "Bibliography metadata fields must be directly inside <pc-bib>.",
-                units=(f"L{field.first + 1}",),
+                units=(unit_id(field.first),),
             )
 
     prior = {
@@ -492,7 +473,7 @@ def accept_bibliography_enrichment(
             reject(
                 "unknown_bibliography_id",
                 "Enrichment cannot add or rename bibliography IDs.",
-                units=(f"L{entry.first + 1}",),
+                units=(unit_id(entry.first),),
             )
         entry_fields: dict[str, list[str]] = {
             field_name: [] for field_name in _FIELD_NAMES.values()
@@ -542,11 +523,7 @@ def accept_bibliography_enrichment(
         )
     records = {
         **indexed_records,
-        "document": {
-            "revision_id": revision_id,
-            "stage": "bibliography",
-            "status": "complete",
-        },
+        "document": document_header(revision_id, "bibliography"),
         "references": references,
         "warnings": warnings,
     }
