@@ -33,7 +33,7 @@ from .bibliography import (
 )
 from .citations import accept_citation_contexts, accept_citations
 from .config import Settings, env_value
-from . import matching
+from . import ingest_store, matching
 from .corpus import CorpusStore, schema_version
 from .database import locked_connection
 from .debug import append_trace
@@ -56,7 +56,6 @@ from .synthetic import (
     synthetic_inbox_violation,
 )
 from .task_rules import (
-    _READY_PREDICATE,
     _STANDARD_TIER_KINDS,
     ValidationError,
     _worker_agent_for,
@@ -332,9 +331,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             try:
                 with self._database() as database:
                     self._reset_stale_imports(database, None)
-                    queued = database.execute(
-                        "SELECT count(*) FROM run_imports WHERE state = 'queued'"
-                    ).fetchone()[0]
+                    queued = ingest_store.count_queued_imports(database)
                 if queued:
                     self._ensure_converter()
             except Exception:
@@ -345,9 +342,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @staticmethod
     def _format_of(database: Any, task_id: str) -> int:
-        row = database.execute(
-            "SELECT format_version FROM tasks WHERE task_id = ?", [task_id]
-        ).fetchone()
+        row = ingest_store.task_format_row(database, task_id)
         return int(row[0]) if row and row[0] else 1
 
     def _corpus(self) -> CorpusStore:
@@ -360,30 +355,17 @@ class IngestService(ServerModeMixin, RerunMixin):
     def _task_id(self, database: Any) -> str:
         while True:
             task_id = "t_" + _random_id(6)
-            if (
-                database.execute(
-                    "SELECT 1 FROM tasks WHERE task_id = ?", [task_id]
-                ).fetchone()
-                is None
-            ):
+            if not ingest_store.task_exists(database, task_id):
                 return task_id
 
     def _trace_targets(self, arguments: dict[str, Any]) -> list[tuple[str | None, Any]]:
         with self._database() as database:
             if arguments.get("run_id") is not None:
-                rows = database.execute(
-                    "SELECT run_id, debug FROM ingest_runs WHERE run_id = ?",
-                    [arguments["run_id"]],
-                ).fetchall()
+                rows = ingest_store.trace_run_by_id(database, arguments["run_id"])
             elif "task_id" in arguments:
-                rows = database.execute(
-                    "SELECT r.run_id, r.debug FROM ingest_runs r JOIN run_tasks rt ON rt.run_id = r.run_id WHERE rt.task_id = ?",
-                    [arguments["task_id"]],
-                ).fetchall()
+                rows = ingest_store.trace_runs_of_task(database, arguments["task_id"])
             else:
-                rows = database.execute(
-                    "SELECT run_id, debug FROM ingest_runs WHERE state <> 'completed'"
-                ).fetchall()
+                rows = ingest_store.trace_runs_open(database)
         targets = [
             (run_id, self.settings.run_debug_trace(run_id))
             for run_id, enabled in rows
@@ -718,14 +700,8 @@ class IngestService(ServerModeMixin, RerunMixin):
         if state.startswith("accepted"):
             names.append("accepted_at")
             marks.append("current_timestamp")
-        database.execute(
-            f"INSERT INTO tasks({', '.join(names)}) VALUES ({', '.join(marks)})",
-            list(row.values()),
-        )
-        database.execute(
-            "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-            [run_id, row["task_id"]],
-        )
+        ingest_store.insert_task_row(database, names, marks, list(row.values()))
+        ingest_store.link_task_to_run(database, run_id, row["task_id"])
         return row["task_id"]
 
     def _create_bibliography_task(
@@ -988,13 +964,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         citations: dict[str, Any],
     ) -> list[str]:
         created: list[str] = []
-        citation_rows = database.execute(
-            """SELECT task_id, scope_ranges
-               FROM tasks
-               WHERE revision_id = ? AND stage LIKE 'citations:%'
-               ORDER BY scope_start, stage""",
-            [revision_id],
-        ).fetchall()
+        citation_rows = ingest_store.citation_task_scopes(database, revision_id)
         all_ranges: list[dict[str, int]] = []
         context_ordinal = 0
         for citation_task_id, scope_value in citation_rows:
@@ -1187,67 +1157,34 @@ class IngestService(ServerModeMixin, RerunMixin):
             entries.append((source.name, digest, len(content), mtime_ns))
         with self._database() as database:
             # A resume retries earlier failures by re-reading the inbox.
-            database.execute(
-                "DELETE FROM run_imports WHERE run_id = ? AND state = 'failed'",
-                [run_id],
-            )
-            active = {
-                row[0]
-                for row in database.execute(
-                    "SELECT sha256 FROM run_imports WHERE run_id = ? AND state IN ('queued', 'converting')",
-                    [run_id],
-                ).fetchall()
-            }
+            ingest_store.delete_failed_imports(database, run_id)
+            active = ingest_store.active_import_hashes(database, run_id)
             for name, digest, size, mtime in entries:
-                if digest in active or database.execute(
-                    "SELECT 1 FROM sources WHERE sha256 = ?", [digest]
-                ).fetchone() is not None:
+                if digest in active or ingest_store.source_hash_known(database, digest):
                     continue
-                database.execute(
-                    "INSERT INTO run_imports(import_id, run_id, source_name, sha256, byte_count, mtime_ns) VALUES (?, ?, ?, ?, ?, ?)",
-                    [self._identifier("imp"), run_id, name, digest, size, mtime],
+                ingest_store.insert_import(
+                    database, self._identifier("imp"), run_id, name, digest, size, mtime
                 )
             self._finish_scan(database, run_id)
 
     @staticmethod
     def _finish_scan(database: Any, run_id: str) -> None:
         """Mark the scan complete once no file is queued or converting."""
-        pending, failed = database.execute(
-            """SELECT count(*) FILTER (WHERE state IN ('queued', 'converting')),
-                      count(*) FILTER (WHERE state = 'failed')
-               FROM run_imports WHERE run_id = ?""",
-            [run_id],
-        ).fetchone()
+        pending, failed = ingest_store.import_counts(database, run_id)
         if pending:
             return
         if failed:
-            error = database.execute(
-                "SELECT error FROM run_imports WHERE run_id = ? AND state = 'failed' ORDER BY updated_at, import_id LIMIT 1",
-                [run_id],
-            ).fetchone()[0]
-            database.execute(
-                "UPDATE ingest_runs SET scan_complete = false, last_error = ?, updated_at = current_timestamp WHERE run_id = ?",
-                [error.split(":", 1)[0], run_id],
-            )
+            error = ingest_store.first_failed_import_error(database, run_id)
+            ingest_store.mark_scan_incomplete(database, run_id, error.split(":", 1)[0])
         else:
-            database.execute(
-                "UPDATE ingest_runs SET scan_complete = true, last_error = NULL, updated_at = current_timestamp WHERE run_id = ?",
-                [run_id],
-            )
+            ingest_store.mark_scan_complete(database, run_id)
 
     def _claim_import(self, run_id: str | None) -> tuple[Any, ...] | None:
         with self._database() as database:
-            row = database.execute(
-                """SELECT i.import_id, i.run_id, i.source_name, i.sha256, r.isolation_waiver
-                   FROM run_imports i JOIN ingest_runs r ON r.run_id = i.run_id
-                   WHERE i.state = 'queued' AND (? IS NULL OR i.run_id = ?)
-                   ORDER BY i.created_at, i.source_name, i.import_id LIMIT 1""",
-                [run_id, run_id],
-            ).fetchone()
+            row = ingest_store.next_queued_import(database, run_id)
             if row is not None:
-                database.execute(
-                    "UPDATE run_imports SET state = 'converting', claimed_by = ?, claimed_at = ?, updated_at = current_timestamp WHERE import_id = ?",
-                    [self._owner, _utcnow(), row[0]],
+                ingest_store.mark_import_converting(
+                    database, self._owner, _utcnow(), row[0]
                 )
             return row
 
@@ -1276,16 +1213,8 @@ class IngestService(ServerModeMixin, RerunMixin):
                 )
             )
             with self._database() as database:
-                if (
-                    database.execute(
-                        "SELECT source_id FROM sources WHERE sha256 = ?", [digest]
-                    ).fetchone()
-                    is not None
-                ):
-                    database.execute(
-                        "UPDATE run_imports SET state = 'skipped', updated_at = current_timestamp WHERE import_id = ? AND state = 'converting'",
-                        [import_id],
-                    )
+                if ingest_store.source_id_by_hash(database, digest) is not None:
+                    ingest_store.mark_import_skipped(database, import_id)
                     self._finish_scan(database, run_id)
                     return None
                 self._write_import(
@@ -1296,9 +1225,8 @@ class IngestService(ServerModeMixin, RerunMixin):
         except Exception as exc:
             try:
                 with self._database() as database:
-                    database.execute(
-                        "UPDATE run_imports SET state = 'failed', error = ?, updated_at = current_timestamp WHERE import_id = ?",
-                        [f"{type(exc).__name__}: {exc}", import_id],
+                    ingest_store.mark_import_failed(
+                        database, f"{type(exc).__name__}: {exc}", import_id
                     )
                     self._finish_scan(database, run_id)
             except Exception:
@@ -1330,22 +1258,15 @@ class IngestService(ServerModeMixin, RerunMixin):
         if sidecar is not None:
             self.store.write_once_text(revision_id, "source.meta.json", sidecar)
         self.store.write_once_text(revision_id, "normalized.txt", normalized)
-        database.execute(
-            "INSERT INTO sources(source_id, sha256, source_name, byte_count) VALUES (?, ?, ?, ?)",
-            [source_id, digest, name, len(content)],
-        )
-        database.execute(
-            "INSERT INTO revisions(revision_id, source_id, ingest_id, extractor, extractor_version, page_count, source_complete, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                revision_id,
-                source_id,
-                ingest_id,
-                extracted.extractor,
-                extracted.extractor_version,
-                extracted.page_count,
-                True,
-                "processing",
-            ],
+        ingest_store.insert_source(database, source_id, digest, name, len(content))
+        ingest_store.insert_revision(
+            database,
+            revision_id,
+            source_id,
+            ingest_id,
+            extracted.extractor,
+            extracted.extractor_version,
+            extracted.page_count,
         )
         self._insert_task(
             database,
@@ -1354,10 +1275,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             "structure",
             input_sha256=sha256(normalized.encode()),
         )
-        database.execute(
-            "UPDATE run_imports SET state = 'imported', revision_id = ?, updated_at = current_timestamp WHERE import_id = ?",
-            [revision_id, import_id],
-        )
+        ingest_store.mark_import_imported(database, revision_id, import_id)
 
     def _drain_imports(self, run_id: str) -> None:
         """Synchronous mode: convert this run's queue; the first failure raises."""
@@ -1365,10 +1283,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             error = self._process_import(row)
             if error is not None:
                 with self._database() as database:
-                    database.execute(
-                        "DELETE FROM run_imports WHERE run_id = ? AND state = 'queued'",
-                        [run_id],
-                    )
+                    ingest_store.delete_queued_imports(database, run_id)
                 raise error
 
     def _ensure_converter(self) -> None:
@@ -1435,13 +1350,8 @@ class IngestService(ServerModeMixin, RerunMixin):
             self._background_imports and thread is not None and thread.is_alive()
         )
         cutoff = _utcnow() - timedelta(seconds=_IMPORT_CLAIM_TIMEOUT_SECONDS)
-        query = "SELECT import_id, claimed_by, claimed_at FROM run_imports WHERE state = 'converting'"
-        params: list[Any] = []
-        if run_id is not None:
-            query += " AND run_id = ?"
-            params.append(run_id)
         stale: list[str] = []
-        for import_id, owner, claimed_at in database.execute(query, params).fetchall():
+        for import_id, owner, claimed_at in ingest_store.converting_imports(database, run_id):
             if owner is None or claimed_at is None or claimed_at < cutoff:
                 stale.append(import_id)
             elif owner == self._owner:
@@ -1456,10 +1366,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 if not self._pid_alive(pid):
                     stale.append(import_id)
         for import_id in stale:
-            database.execute(
-                "UPDATE run_imports SET state = 'queued', claimed_by = NULL, claimed_at = NULL, updated_at = current_timestamp WHERE import_id = ? AND state = 'converting'",
-                [import_id],
-            )
+            ingest_store.requeue_import(database, import_id)
         return len(stale)
 
     def _recover_imports(self, run_id: str) -> None:
@@ -1476,10 +1383,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             return
         with self._database() as database:
             self._reset_stale_imports(database, run_id)
-            queued = database.execute(
-                "SELECT count(*) FROM run_imports WHERE run_id = ? AND state = 'queued'",
-                [run_id],
-            ).fetchone()[0]
+            queued = ingest_store.count_queued_imports_of_run(database, run_id)
         if queued:
             self._ensure_converter()
 
@@ -1516,10 +1420,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
         def start() -> dict[str, Any]:
             with self._database() as database:
-                database.execute(
-                    "INSERT INTO ingest_runs(run_id, debug, isolation_waiver) VALUES (?, ?, ?)",
-                    [run_id, enabled, isolation_waiver],
-                )
+                ingest_store.insert_run(database, run_id, enabled, isolation_waiver)
                 if policy is not None:
                     self.ap_store_policy(database, run_id, policy)
             try:
@@ -1577,10 +1478,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     def _record_run_error(self, run_id: str, error: Exception) -> None:
         with self._database() as database:
-            database.execute(
-                "UPDATE ingest_runs SET state = 'blocked', last_error = ?, updated_at = current_timestamp WHERE run_id = ?",
-                [type(error).__name__, run_id],
-            )
+            ingest_store.block_run(database, run_id, type(error).__name__)
 
     @_traced
     def inbox_scan(self) -> list[dict[str, str]]:
@@ -1589,10 +1487,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @staticmethod
     def _require_run(database: Any, run_id: str) -> tuple[Any, ...]:
-        row = database.execute(
-            "SELECT state, debug, scan_complete, blocked_reason, last_error, created_at, isolation_waiver FROM ingest_runs WHERE run_id = ?",
-            [run_id],
-        ).fetchone()
+        row = ingest_store.run_row(database, run_id)
         if row is None:
             raise ValidationError("unknown run_id")
         return row
@@ -1663,22 +1558,16 @@ class IngestService(ServerModeMixin, RerunMixin):
         }
         if not revision_ids:
             return found
-        marks = ", ".join("?" * len(revision_ids))
-        for revision_id, task_id, value in database.execute(
-            f"""SELECT revision_id, task_id, issues FROM tasks
-                WHERE revision_id IN ({marks}) AND issues IS NOT NULL
-                ORDER BY created_at, task_id""",
-            revision_ids,
-        ).fetchall():
+        for revision_id, task_id, value in ingest_store.issue_rows_of_revisions(
+            database, revision_ids
+        ):
             found[revision_id][0].extend(
                 {"task_id": task_id, **issue} for issue in json.loads(value)
             )
         self._ensure_comments(database)
-        for revision_id, task_id, kind, comment in database.execute(
-            f"""SELECT revision_id, task_id, kind, comment FROM revision_comments
-                WHERE revision_id IN ({marks}) ORDER BY created_at, comment_id""",
-            revision_ids,
-        ).fetchall():
+        for revision_id, task_id, kind, comment in ingest_store.comment_rows_of_revisions(
+            database, revision_ids
+        ):
             found[revision_id][1].append(
                 {"task_id": task_id, "kind": kind, "comment": comment}
             )
@@ -1696,20 +1585,10 @@ class IngestService(ServerModeMixin, RerunMixin):
         now = _utcnow()
         # Load: the only reads; derive and render below work on these values.
         rows = self._snapshot_task_rows(database, run_id)
-        revisions = database.execute(
-            """SELECT DISTINCT r.source_id, r.ingest_id, r.revision_id, r.status
-               FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-               JOIN revisions r ON r.revision_id = t.revision_id WHERE rt.run_id = ?
-                 AND r.status <> 'superseded'
-               ORDER BY r.revision_id""",
-            [run_id],
-        ).fetchall()
+        revisions = ingest_store.live_revisions_of_run(database, run_id)
         imports, failed_files = self._load_imports(database, run_id)
         review_inputs = self._load_review_inputs(database, revisions)
-        worker_rows = database.execute(
-            "SELECT task_id, worker_id, outcome FROM run_workers WHERE run_id = ? ORDER BY created_at, association_id",
-            [run_id],
-        ).fetchall()
+        worker_rows = ingest_store.worker_outcomes_of_run(database, run_id)
         superseded = self._superseded_view(database, run_id)
         # Derive: plain data only, no database handle.
         counts, ready, tasks, recoverable, attention_tasks = self._scan_tasks(
@@ -1799,19 +1678,7 @@ class IngestService(ServerModeMixin, RerunMixin):
     @staticmethod
     def _snapshot_task_rows(database: Any, run_id: str) -> list[tuple[Any, ...]]:
         """Task rows of the run's live revisions; the last column is the ready rule."""
-        return database.execute(
-            f"""SELECT t.task_id, t.revision_id, t.stage, t.state, t.attempts,
-                      t.max_attempts, t.lease_expires_at,
-                      t.claim_token IS NOT NULL, t.phase,
-                      t.scope_start, t.scope_end, t.warning_count, t.offered_at,
-                      COALESCE({_READY_PREDICATE}, false)
-               FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-               JOIN revisions rev ON rev.revision_id = t.revision_id
-               LEFT JOIN tasks parent ON parent.task_id = t.dependency_task_id
-               WHERE rt.run_id = ? AND rev.status NOT IN ('not_a_paper', 'superseded')
-               ORDER BY (t.stage = 'front_matter'), t.created_at, t.task_id""",
-            [run_id],
-        ).fetchall()
+        return ingest_store.snapshot_task_rows(database, run_id)
 
     def _scan_tasks(
         self, rows: list[tuple[Any, ...]], run_id: str, waiver: bool, now: Any
@@ -1898,17 +1765,11 @@ class IngestService(ServerModeMixin, RerunMixin):
     ) -> tuple[dict[str, int], list[tuple[str, str]]]:
         """(import counts by state, failed (source_name, error) rows)."""
         imports = dict.fromkeys(("queued", "converting", "imported", "failed"), 0)
-        for import_state, import_count in database.execute(
-            "SELECT state, count(*) FROM run_imports WHERE run_id = ? GROUP BY state",
-            [run_id],
-        ).fetchall():
+        for import_state, import_count in ingest_store.import_state_counts(database, run_id):
             if import_state in imports:
                 imports[import_state] = import_count
         failed_files = (
-            database.execute(
-                "SELECT source_name, error FROM run_imports WHERE run_id = ? AND state = 'failed' ORDER BY source_name",
-                [run_id],
-            ).fetchall()
+            ingest_store.failed_import_files(database, run_id)
             if imports["failed"]
             else []
         )
@@ -2039,15 +1900,9 @@ class IngestService(ServerModeMixin, RerunMixin):
         """Write the derived run state (not when peeking) and mark new ready tasks offered (only when offering)."""
         if offer:
             for item in new_ready:
-                database.execute(
-                    "UPDATE tasks SET offered_at = ? WHERE task_id = ?",
-                    [now, item["task_id"]],
-                )
+                ingest_store.mark_offered(database, now, item["task_id"])
         if state != run[0] and not peek:
-            database.execute(
-                "UPDATE ingest_runs SET state = ?, updated_at = current_timestamp, finished_at = CASE WHEN ? = 'completed' THEN current_timestamp ELSE NULL END WHERE run_id = ?",
-                [state, state, run_id],
-            )
+            ingest_store.set_run_state(database, run_id, state)
 
     @staticmethod
     def _dispatch_policy(waiver: bool) -> dict[str, Any]:
@@ -2195,29 +2050,12 @@ class IngestService(ServerModeMixin, RerunMixin):
         with self._database() as database:
             ready = frozenset(
                 row[0]
-                for row in database.execute(
-                    f"""SELECT t.task_id
-                       FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-                       LEFT JOIN tasks parent ON parent.task_id = t.dependency_task_id
-                       WHERE rt.run_id = ? AND {_READY_PREDICATE}
-                         AND (t.offered_at IS NULL OR t.offered_at <= ?)""",
-                    [run_id, _utcnow() - timedelta(seconds=self.offer_seconds)],
-                ).fetchall()
+                for row in ingest_store.unoffered_ready_tasks(
+                    database, run_id, _utcnow() - timedelta(seconds=self.offer_seconds)
+                )
             )
-            imports = tuple(
-                database.execute(
-                    "SELECT state, count(*) FROM run_imports WHERE run_id = ? GROUP BY state ORDER BY state",
-                    [run_id],
-                ).fetchall()
-            )
-            tasks = tuple(
-                database.execute(
-                    """SELECT t.state, count(*) FROM run_tasks rt
-                       JOIN tasks t ON t.task_id = rt.task_id
-                       WHERE rt.run_id = ? GROUP BY t.state ORDER BY t.state""",
-                    [run_id],
-                ).fetchall()
-            )
+            imports = tuple(ingest_store.import_state_counts_sorted(database, run_id))
+            tasks = tuple(ingest_store.task_state_counts_sorted(database, run_id))
         return ready, imports, tasks
 
     def _await_change(self, run_id: str, wait_seconds: float) -> None:
@@ -2276,18 +2114,11 @@ class IngestService(ServerModeMixin, RerunMixin):
         with self._database() as database:
             if run_id is not None:
                 return self._snapshot(database, run_id, verbose, peek=True)
-            run_ids = [
-                row[0]
-                for row in database.execute(
-                    "SELECT run_id FROM ingest_runs WHERE state <> 'completed' ORDER BY created_at, run_id"
-                ).fetchall()
-            ]
+            run_ids = ingest_store.unfinished_run_ids(database)
             snapshots = [
                 self._snapshot(database, item, peek=True) for item in run_ids
             ]
-            completed = database.execute(
-                "SELECT count(*) FROM ingest_runs WHERE state = 'completed'"
-            ).fetchone()[0]
+            completed = ingest_store.completed_run_count(database)
             return {
                 "unfinished_runs": [
                     item for item in snapshots if item["state"] != "completed"
@@ -2323,11 +2154,13 @@ class IngestService(ServerModeMixin, RerunMixin):
         )
         if not dry_run:
             with self._database() as database:
-                database.execute("UPDATE revisions SET status = 'removed' WHERE revision_id = ?", [result["revision_id"]])
-                database.execute("DELETE FROM finalize_outcomes WHERE revision_id = ?", [result["revision_id"]])
-                database.execute(
-                    "INSERT INTO finalize_outcomes(revision_id, outcome, detail) VALUES (?, 'removed', CAST(? AS JSON))",
-                    [result["revision_id"], json.dumps({"publication_id": publication_id, "reason": reason, "repoint_to": repoint_to})],
+                ingest_store.set_revision_status(database, result["revision_id"], "removed")
+                ingest_store.delete_finalize_outcome(database, result["revision_id"])
+                ingest_store.insert_finalize_outcome(
+                    database,
+                    result["revision_id"],
+                    "removed",
+                    json.dumps({"publication_id": publication_id, "reason": reason, "repoint_to": repoint_to}),
                 )
         return result
 
@@ -2345,9 +2178,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         """
         self._refuse_superseded(revision_id)
         with self._database() as database:
-            row = database.execute(
-                "SELECT target_publication_id FROM revisions WHERE revision_id = ?", [revision_id]
-            ).fetchone()
+            row = ingest_store.target_publication_row(database, revision_id)
         extra: dict[str, Any] = {}
         if row and row[0]:
             # Step 5b target mode: duplicates with other pubs raise; never forced to 'separate'.
@@ -2363,12 +2194,12 @@ class IngestService(ServerModeMixin, RerunMixin):
         )
         if result["state"] == "skipped_duplicate":
             with self._database() as database:
-                database.execute(
-                    "DELETE FROM finalize_outcomes WHERE revision_id = ?", [revision_id]
-                )
-                database.execute(
-                    "INSERT INTO finalize_outcomes(revision_id, outcome, detail) VALUES (?, 'skipped_duplicate', CAST(? AS JSON))",
-                    [revision_id, json.dumps({"duplicate_of": result["duplicate_of"]})],
+                ingest_store.delete_finalize_outcome(database, revision_id)
+                ingest_store.insert_finalize_outcome(
+                    database,
+                    revision_id,
+                    "skipped_duplicate",
+                    json.dumps({"duplicate_of": result["duplicate_of"]}),
                 )
         hold_close: dict[str, Any] = {}
         if result["state"] != "skipped_duplicate":
@@ -2390,17 +2221,10 @@ class IngestService(ServerModeMixin, RerunMixin):
         """A published revision no longer counts as held in its autopilot run: resolve its open
         escalations ('finalized_manually') and mark it finalized for run_status. Run DB only."""
         with self._database() as database:
-            open_ = database.execute(
-                "SELECT escalation_id FROM run_escalations WHERE revision_id = ? AND scope = 'revision' AND resolved_at IS NULL",
-                [revision_id],
-            ).fetchall()
+            open_ = ingest_store.open_revision_escalations(database, revision_id)
             if not open_:
                 return
-            database.execute(
-                "UPDATE run_escalations SET resolved_at = ?, resolution = 'finalized_manually' "
-                "WHERE revision_id = ? AND scope = 'revision' AND resolved_at IS NULL",
-                [_utcnow(), revision_id],
-            )
+            ingest_store.resolve_revision_escalations(database, _utcnow(), revision_id)
             self._add_comment(database, revision_id, "auto_finalize_done", "finalized manually: published")
 
     def _archive_source(self, revision_id: str) -> dict[str, Any]:
@@ -2410,12 +2234,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         file that is gone or no longer matches the imported bytes stays put.
         """
         with self._database() as database:
-            row = database.execute(
-                """SELECT s.source_id, s.sha256, s.source_name, s.archived_path
-                   FROM sources s JOIN revisions r ON r.source_id = s.source_id
-                   WHERE r.revision_id = ?""",
-                [revision_id],
-            ).fetchone()
+            row = ingest_store.source_of_revision(database, revision_id)
             if row is None:
                 return {"state": "unknown_source"}
             source_id, digest, name, archived = row
@@ -2442,10 +2261,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 except OSError:
                     pass
             relative = str(target.relative_to(self.settings.root))
-            database.execute(
-                "UPDATE sources SET archived_path = ?, archived_at = ? WHERE source_id = ?",
-                [relative, _utcnow(), source_id],
-            )
+            ingest_store.mark_source_archived(database, relative, _utcnow(), source_id)
         return {"state": "archived", "path": relative}
 
     def s2_fetch(
@@ -2463,9 +2279,6 @@ class IngestService(ServerModeMixin, RerunMixin):
 
         return ArxivService(self.settings).fetch(ids, prefer, force)
 
-    # SET fragment that drops a task's claim, lease and offer (the old token is stale).
-    _CLAIM_CLEARED = "claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL, offered_at = NULL"
-
     def _end_attempt(
         self,
         database: Any,
@@ -2482,16 +2295,11 @@ class IngestService(ServerModeMixin, RerunMixin):
         the task becomes retry_required (aborted on the last attempt) and the
         claim, lease and offer are cleared so the old token is stale.
         """
-        marker = database.execute(
-            "SELECT offered_at FROM tasks WHERE task_id = ?", [task_id]
-        ).fetchone()
+        marker = ingest_store.offered_marker(database, task_id)
         counted = bool(marker and marker[0] == _ATTEMPT_COUNTED)
         attempt = attempts if counted else attempts + 1
         state = "aborted" if attempt >= maximum else "retry_required"
-        database.execute(
-            f"UPDATE tasks SET attempts = ?, state = ?, {self._CLAIM_CLEARED} WHERE task_id = ?",
-            [attempt, state, task_id],
-        )
+        ingest_store.clear_claim_with_attempts(database, attempt, state, task_id)
         if not counted:
             self._record_submission(
                 database,
@@ -2530,31 +2338,17 @@ class IngestService(ServerModeMixin, RerunMixin):
                 "not_a_paper may only be declined on the structure stage; use cannot_complete"
             )
         outcome = f"declined_{code}"
-        previous = database.execute(
-            "SELECT outcome FROM task_submissions WHERE task_id = ? ORDER BY created_at DESC, attempt DESC LIMIT 1",
-            [task_id],
-        ).fetchone()
+        previous = ingest_store.last_submission_outcome(database, task_id)
         if code == "not_a_paper" and previous is not None and previous[0] == outcome:
             # A second independent worker agrees: exclude the revision.
             attempt = attempts + 1
-            database.execute(
-                f"UPDATE tasks SET attempts = ?, state = 'excluded', {self._CLAIM_CLEARED} WHERE task_id = ?",
-                [attempt, task_id],
-            )
+            ingest_store.exclude_task_counting_attempt(database, attempt, task_id)
             self._record_submission(
                 database, task_id, attempt, reason, outcome,
                 [{"code": code, "reason": reason}],
             )
-            database.execute(
-                f"""UPDATE tasks SET state = 'excluded', {self._CLAIM_CLEARED}
-                    WHERE revision_id = ? AND task_id <> ?
-                      AND state NOT IN ('accepted', 'accepted_with_warnings')""",
-                [revision_id, task_id],
-            )
-            database.execute(
-                "UPDATE revisions SET status = 'not_a_paper' WHERE revision_id = ?",
-                [revision_id],
-            )
+            ingest_store.exclude_open_tasks_of_revision(database, revision_id, task_id)
+            ingest_store.set_revision_status(database, revision_id, "not_a_paper")
             state = "excluded"
         else:
             state, attempt = self._end_attempt(
@@ -2584,10 +2378,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         ``front_matter_not_completed`` is listed in the manifest. Returns the
         task's state afterwards (unchanged for a task that is not front matter).
         """
-        row = database.execute(
-            "SELECT revision_id, state, issues, warning_count FROM tasks WHERE task_id = ? AND stage = 'front_matter'",
-            [task_id],
-        ).fetchone()
+        row = ingest_store.front_matter_task_row(database, task_id)
         if row is None or row[1] in {"accepted", "accepted_with_warnings"}:
             return row[1] if row is not None else ""
         revision_id, _, issues, warning_count = row
@@ -2601,36 +2392,18 @@ class IngestService(ServerModeMixin, RerunMixin):
                 "resolution": "stage_skipped",
             },
         ]
-        database.execute(
-            f"""UPDATE tasks
-               SET state = 'accepted_with_warnings', accepted_at = current_timestamp,
-                   accepted_content = '', warning_count = ?, issues = CAST(? AS JSON),
-                   {self._CLAIM_CLEARED}
-               WHERE task_id = ?""",
-            [(warning_count or 0) + 1, json.dumps(merged), task_id],
+        ingest_store.close_front_matter_task(
+            database, (warning_count or 0) + 1, json.dumps(merged), task_id
         )
         self._complete_revision(database, revision_id)
         return "accepted_with_warnings"
 
     def _not_a_paper_reason(self, database: Any, revision_id: str) -> str | None:
-        row = database.execute(
-            """SELECT s.content FROM task_submissions s
-               JOIN tasks t ON t.task_id = s.task_id
-               WHERE t.revision_id = ? AND s.outcome = 'declined_not_a_paper'
-               ORDER BY s.created_at DESC, s.attempt DESC LIMIT 1""",
-            [revision_id],
-        ).fetchone()
+        row = ingest_store.not_a_paper_reason_row(database, revision_id)
         return row[0] if row else None
 
     def _recover(self, database: Any, run_id: str) -> list[str]:
-        rows = database.execute(
-            """SELECT t.task_id, t.attempts, t.max_attempts, t.claim_token IS NOT NULL
-               FROM tasks t
-               JOIN run_tasks rt ON rt.task_id = t.task_id
-               WHERE rt.run_id = ? AND t.state = 'running'
-                 AND (t.claim_token IS NULL OR t.lease_expires_at IS NULL OR t.lease_expires_at <= ?)""",
-            [run_id, _utcnow()],
-        ).fetchall()
+        rows = ingest_store.expired_running_tasks(database, run_id, _utcnow())
         for task_id, attempts, maximum, claimed in rows:
             if claimed:
                 # A live claim whose lease ran out: the worker died or stopped
@@ -2652,26 +2425,9 @@ class IngestService(ServerModeMixin, RerunMixin):
                 if attempts
                 else "pending"
             )
-            database.execute(
-                f"UPDATE tasks SET state = ?, {self._CLAIM_CLEARED} WHERE task_id = ?",
-                [state, task_id],
-            )
-        database.execute(
-            """UPDATE tasks SET state = 'pending' WHERE state = 'blocked'
-               AND task_id IN (
-                   SELECT child.task_id
-                   FROM tasks child
-                   JOIN tasks parent
-                     ON parent.task_id = child.dependency_task_id
-                   WHERE parent.state IN ('accepted', 'accepted_with_warnings')
-               )"""
-        )
-        abandoned = database.execute(
-            """SELECT t.task_id FROM tasks t
-               JOIN run_tasks rt ON rt.task_id = t.task_id
-               WHERE rt.run_id = ? AND t.stage = 'front_matter' AND t.state = 'aborted'""",
-            [run_id],
-        ).fetchall()
+            ingest_store.clear_claim_with_state(database, state, task_id)
+        ingest_store.unblock_ready_dependents(database)
+        abandoned = ingest_store.aborted_front_matter_tasks(database, run_id)
         for (task_id,) in abandoned:
             self._settle_front_matter(database, task_id)
         return [row[0] for row in rows]
@@ -2680,45 +2436,20 @@ class IngestService(ServerModeMixin, RerunMixin):
         self, database: Any, run_id: str, revision_id: str
     ) -> None:
         """Put an excluded not_a_paper revision back into the run (user's call)."""
-        row = database.execute(
-            """SELECT r.status FROM revisions r WHERE r.revision_id = ?
-               AND r.revision_id IN (
-                   SELECT t.revision_id FROM tasks t
-                   JOIN run_tasks rt ON rt.task_id = t.task_id
-                   WHERE rt.run_id = ?)""",
-            [revision_id, run_id],
-        ).fetchone()
+        row = ingest_store.revision_status_in_run(database, revision_id, run_id)
         if row is None or row[0] != "not_a_paper":
             raise ValidationError(
                 "reopen_revision must name a not_a_paper revision of this run"
             )
-        for (task_id,) in database.execute(
-            "SELECT task_id FROM tasks WHERE revision_id = ? AND state = 'excluded'",
-            [revision_id],
-        ).fetchall():
-            database.execute(
-                "UPDATE tasks SET state = 'pending', attempts = 0, offered_at = NULL WHERE task_id = ?",
-                [task_id],
-            )
+        for (task_id,) in ingest_store.excluded_tasks_of_revision(database, revision_id):
+            ingest_store.reopen_task(database, task_id)
             self._record_submission(database, task_id, 0, "", "reopened", [])
-        database.execute(
-            "UPDATE revisions SET status = 'processing' WHERE revision_id = ?",
-            [revision_id],
-        )
+        ingest_store.set_revision_status(database, revision_id, "processing")
 
     # ---- failed-task settling, revision comments, auto-finalize ----------
     @staticmethod
     def _ensure_comments(database: Any) -> None:
-        database.execute(
-            """CREATE TABLE IF NOT EXISTS revision_comments (
-                   comment_id VARCHAR PRIMARY KEY,
-                   revision_id VARCHAR NOT NULL,
-                   task_id VARCHAR,
-                   kind VARCHAR NOT NULL,
-                   comment VARCHAR NOT NULL,
-                   created_at TIMESTAMP NOT NULL DEFAULT current_timestamp
-               )"""
-        )
+        ingest_store.ensure_comments_table(database)
 
     def _add_comment(
         self,
@@ -2729,9 +2460,8 @@ class IngestService(ServerModeMixin, RerunMixin):
         task_id: str | None = None,
     ) -> None:
         self._ensure_comments(database)
-        database.execute(
-            "INSERT INTO revision_comments(comment_id, revision_id, task_id, kind, comment) VALUES (?, ?, ?, ?, ?)",
-            [self._identifier("cmt"), revision_id, task_id, kind, comment[:1000]],
+        ingest_store.insert_comment(
+            database, self._identifier("cmt"), revision_id, task_id, kind, comment[:1000]
         )
 
     def _settle_exhausted(self, run_id: str) -> list[str]:
@@ -2742,20 +2472,10 @@ class IngestService(ServerModeMixin, RerunMixin):
         (see _degrade), a ``failed: <reason>`` comment is stored on the
         revision and the revision then reaches ready-to-finalize."""
         with self._database() as database:
-            rows = database.execute(
-                """SELECT t.task_id, t.revision_id, t.stage, t.max_attempts
-                   FROM tasks t JOIN run_tasks rt ON rt.task_id = t.task_id
-                   WHERE rt.run_id = ? AND t.state = 'aborted'
-                     AND t.stage <> 'front_matter'
-                   ORDER BY t.created_at, t.task_id""",
-                [run_id],
-            ).fetchall()
+            rows = ingest_store.aborted_tasks_of_run(database, run_id)
             plans = []
             for task_id, revision_id, stage, maximum in rows:
-                last = database.execute(
-                    "SELECT outcome, diagnostics FROM task_submissions WHERE task_id = ? ORDER BY created_at DESC, attempt DESC LIMIT 1",
-                    [task_id],
-                ).fetchone()
+                last = ingest_store.last_submission_diagnostics(database, task_id)
                 if last is not None and last[0] == "settle_failed":
                     continue
                 reason = "max attempts exhausted"
@@ -2767,11 +2487,13 @@ class IngestService(ServerModeMixin, RerunMixin):
                             str(first[k]) for k in ("code", "reason") if first.get(k)
                         ) or reason
                 token = secrets.token_urlsafe(32)
-                database.execute(
-                    """UPDATE tasks SET state = 'running', attempts = ?, claim_token = ?,
-                           claimed_at = ?, lease_expires_at = ?
-                       WHERE task_id = ?""",
-                    [maximum - 1, token, _utcnow(), _utcnow() + timedelta(seconds=300), task_id],
+                ingest_store.lease_for_settling(
+                    database,
+                    maximum - 1,
+                    token,
+                    _utcnow(),
+                    _utcnow() + timedelta(seconds=300),
+                    task_id,
                 )
                 plans.append((task_id, revision_id, stage, token, reason))
         settled = []
@@ -2781,19 +2503,14 @@ class IngestService(ServerModeMixin, RerunMixin):
             except Exception as exc:  # leave the task visibly exhausted
                 reason = f"{reason} (settle error {type(exc).__name__})"
             with self._database() as database:
-                state = database.execute(
-                    "SELECT state FROM tasks WHERE task_id = ?", [task_id]
-                ).fetchone()[0]
+                state = ingest_store.task_state(database, task_id)
                 if state in {"accepted", "accepted_with_warnings", "pending"}:
                     self._add_comment(
                         database, revision_id, "failed", f"failed: {reason}", task_id
                     )
                     settled.append(task_id)
                 else:
-                    database.execute(
-                        "UPDATE tasks SET state = 'aborted', attempts = max_attempts, claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL WHERE task_id = ?",
-                        [task_id],
-                    )
+                    ingest_store.abort_exhausted_task(database, task_id)
                     self._record_submission(
                         database, task_id, self._attempts(database, task_id),
                         reason, "settle_failed", [{"code": "settle_failed", "reason": reason}],
@@ -2802,9 +2519,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @staticmethod
     def _attempts(database: Any, task_id: str) -> int:
-        return database.execute(
-            "SELECT attempts FROM tasks WHERE task_id = ?", [task_id]
-        ).fetchone()[0]
+        return ingest_store.task_attempts(database, task_id)
 
     def _settle_pass(self, run_id: str) -> bool:
         """Settle exhausted tasks, unblock dependants, auto-finalize; True if anything changed."""
@@ -2827,22 +2542,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             return []
         with self._database() as database:
             self._ensure_comments(database)
-            ready = [
-                row[0]
-                for row in database.execute(
-                    """SELECT DISTINCT r.revision_id FROM run_tasks rt
-                       JOIN tasks t ON t.task_id = rt.task_id
-                       JOIN revisions r ON r.revision_id = t.revision_id
-                       WHERE rt.run_id = ?
-                         AND r.status IN ('ready_to_finalize', 'ready_to_finalize_with_warnings')
-                         AND NOT EXISTS (SELECT 1 FROM revision_comments c
-                                         WHERE c.revision_id = r.revision_id
-                                           AND (c.kind LIKE 'auto_finalize%'
-                                                OR c.kind = 'needs_review'))
-                       ORDER BY r.revision_id""",
-                    [run_id],
-                ).fetchall()
-            ]
+            ready = ingest_store.revisions_ready_to_auto_finalize(database, run_id)
             if policy is not None:
                 ready = [r for r in ready if not self.ap_is_held(database, run_id, r)]
         results = []
@@ -2863,11 +2563,9 @@ class IngestService(ServerModeMixin, RerunMixin):
         (lock deferral still cooling down, or a fresh lock deferral)."""
         # No connection may be open across finalize_revision: it takes the project lock itself.
         with self._database() as database:
-            if database.execute(
-                "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred' "
-                "AND created_at > current_timestamp::TIMESTAMP - to_seconds(CAST(? AS DOUBLE))",
-                [revision_id, float(LOCK_RETRY_GATE_SECONDS)],
-            ).fetchone()[0]:
+            if ingest_store.recent_finalize_deferrals(
+                database, revision_id, float(LOCK_RETRY_GATE_SECONDS)
+            ):
                 return None  # lock deferral still cooling down; other callers cannot advance the counter
             reason, review_notes = self._review_verdict(database, revision_id, policy)
             if reason is not None:
@@ -2904,10 +2602,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             # corpus lock held by another process: leave the revision ready_to_finalize and let
             # the next tick retry (the tick interval is the backoff). The counter is the number
             # of open finalize_deferred comments on the revision (durable, reset by renaming).
-            n = database.execute(
-                "SELECT count(*) FROM revision_comments WHERE revision_id = ? AND kind = 'finalize_deferred'",
-                [revision_id],
-            ).fetchone()[0] + 1
+            n = ingest_store.finalize_deferral_count(database, revision_id) + 1
             if n < LOCK_RETRY_LIMIT:
                 self._add_comment(
                     database, revision_id, "finalize_deferred",
@@ -2922,10 +2617,7 @@ class IngestService(ServerModeMixin, RerunMixin):
     def _record_finalize_result(
         self, database: Any, revision_id: str, kind: str, text: str
     ) -> dict[str, str]:
-        database.execute(
-            "UPDATE revision_comments SET kind = 'finalize_deferred_closed' "
-            "WHERE revision_id = ? AND kind = 'finalize_deferred'", [revision_id],
-        )
+        ingest_store.close_finalize_deferrals(database, revision_id)
         self._add_comment(database, revision_id, kind, text)
         return {"revision_id": revision_id, "result": kind}
 
@@ -2933,10 +2625,7 @@ class IngestService(ServerModeMixin, RerunMixin):
     def _skipped_stages(database: Any, revision_id: str) -> list[str]:
         """Stages of the revision closed with a `stage_skipped` resolution."""
         found: list[str] = []
-        for (value,) in database.execute(
-            "SELECT issues FROM tasks WHERE revision_id = ? AND issues IS NOT NULL",
-            [revision_id],
-        ).fetchall():
+        for (value,) in ingest_store.issue_values_of_revision(database, revision_id):
             items = json.loads(value) if isinstance(value, str) else value
             for item in items or []:
                 if isinstance(item, dict) and item.get("resolution") == "stage_skipped":
@@ -2955,9 +2644,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         matches = self._match_review(database, revision_id)
         if matches is None:
             return None, []
-        row = database.execute(
-            "SELECT target_publication_id FROM revisions WHERE revision_id = ?", [revision_id]
-        ).fetchone()
+        row = ingest_store.target_publication_row(database, revision_id)
         target = row[0] if row else None
         own = matches["self"] or {}
         notes: list[str] = []
@@ -3129,16 +2816,11 @@ class IngestService(ServerModeMixin, RerunMixin):
         view="identity": the human queue of an identity review run (revision_id or run_id)."""
         with self._database() as database:
             if view == "identity":
-                row = database.execute(
-                    "SELECT revision_id FROM revisions WHERE status = 'maintenance' AND (revision_id = ? OR ingest_id = ?)",
-                    [revision_id, revision_id],
-                ).fetchone()
+                row = ingest_store.maintenance_revision_row(database, revision_id)
                 if row is None:
                     raise ValidationError("unknown identity review run or revision")
                 return self._identity_view(database, row[0])
-            row = database.execute(
-                "SELECT status FROM revisions WHERE revision_id = ?", [revision_id]
-            ).fetchone()
+            row = ingest_store.revision_status_row(database, revision_id)
             if row is None:
                 raise ValidationError("unknown revision_id")
             issues, comments = self._revision_issues_comments(database, revision_id)
@@ -3173,33 +2855,18 @@ class IngestService(ServerModeMixin, RerunMixin):
         continue/resume response (all with full_review or after a resume)."""
         review = result.get("review") or []
         with self._database() as database:
-            database.execute(
-                """CREATE TABLE IF NOT EXISTS run_review_fingerprints (
-                       run_id VARCHAR NOT NULL,
-                       revision_id VARCHAR NOT NULL,
-                       fingerprint VARCHAR NOT NULL,
-                       PRIMARY KEY (run_id, revision_id)
-                   )"""
-            )
-            previous = {
-                row[0]: row[1]
-                for row in database.execute(
-                    "SELECT revision_id, fingerprint FROM run_review_fingerprints WHERE run_id = ?",
-                    [run_id],
-                ).fetchall()
-            }
+            ingest_store.ensure_review_fingerprints_table(database)
+            previous = ingest_store.review_fingerprints(database, run_id)
             current = {
                 item["revision_id"]: hashlib.sha1(
                     json.dumps(item, sort_keys=True, default=str).encode()
                 ).hexdigest()
                 for item in review
             }
-            database.execute(
-                "DELETE FROM run_review_fingerprints WHERE run_id = ?", [run_id]
-            )
+            ingest_store.delete_review_fingerprints(database, run_id)
             if current:
-                database.executemany(
-                    "INSERT INTO run_review_fingerprints VALUES (?, ?, ?)",
+                ingest_store.insert_review_fingerprints(
+                    database,
                     [[run_id, revision_id, digest] for revision_id, digest in current.items()],
                 )
         everything = full_review or reset
@@ -3259,16 +2926,9 @@ class IngestService(ServerModeMixin, RerunMixin):
         run_id = out.get("run_id")
         if isinstance(nxt, dict) and run_id and "action" in nxt:
             with self._database() as database:
-                database.execute(
-                    "CREATE TABLE IF NOT EXISTS run_last_action (run_id VARCHAR PRIMARY KEY, action VARCHAR)"
-                )
-                row = database.execute(
-                    "SELECT action FROM run_last_action WHERE run_id = ?", [run_id]
-                ).fetchone()
-                database.execute(
-                    "INSERT OR REPLACE INTO run_last_action VALUES (?, ?)",
-                    [run_id, nxt["action"]],
-                )
+                ingest_store.ensure_last_action_table(database)
+                row = ingest_store.last_action_row(database, run_id)
+                ingest_store.set_last_action(database, run_id, nxt["action"])
             if not fresh and row and row[0] == nxt["action"]:
                 short = {"action": nxt["action"], "next_call": nxt.get("next_call")}
                 if nxt.get("terminal"):
@@ -3297,16 +2957,8 @@ class IngestService(ServerModeMixin, RerunMixin):
                 self._reopen_revision(database, run_id, reopen_revision)
             recovered = self._recover_and_plan(database, run_id, force_matching=True)
             # The coordinator may have lost what it was shown: re-offer.
-            database.execute(
-                """UPDATE tasks SET offered_at = NULL
-                   WHERE state IN ('pending', 'retry_required')
-                     AND task_id IN (SELECT task_id FROM run_tasks WHERE run_id = ?)""",
-                [run_id],
-            )
-            database.execute(
-                "UPDATE ingest_runs SET blocked_reason = NULL, updated_at = current_timestamp WHERE run_id = ?",
-                [run_id],
-            )
+            ingest_store.reoffer_open_tasks(database, run_id)
+            ingest_store.clear_run_block(database, run_id)
         if not run[2]:
             try:
                 self._recover_imports(run_id)
@@ -3358,25 +3010,14 @@ class IngestService(ServerModeMixin, RerunMixin):
                 raise ValidationError(
                     "invalid worker outcome: expected task_id, optional worker_id, and completed/failed/interrupted/lost/capability_unavailable/task_unavailable"
                 )
-            if (
-                database.execute(
-                    "SELECT 1 FROM run_tasks WHERE run_id = ? AND task_id = ?",
-                    [run_id, task_id],
-                ).fetchone()
-                is None
-            ):
+            if not ingest_store.task_in_run(database, run_id, task_id):
                 raise ValidationError("worker task does not belong to this run")
             duplicate = (
                 worker_id is not None
-                and database.execute(
-                    "SELECT 1 FROM run_workers WHERE run_id = ? AND task_id = ? AND worker_id = ?",
-                    [run_id, task_id, worker_id],
-                ).fetchone()
-                is not None
+                and ingest_store.worker_reported(database, run_id, task_id, worker_id)
             )
-            database.execute(
-                "INSERT INTO run_workers(association_id, run_id, task_id, worker_id, outcome) VALUES (?, ?, ?, ?, ?)",
-                [self._identifier("worker"), run_id, task_id, worker_id, outcome],
+            ingest_store.insert_worker_outcome(
+                database, self._identifier("worker"), run_id, task_id, worker_id, outcome
             )
             if outcome in _RELEASING_OUTCOMES and not duplicate:
                 # The coordinator reports a worker only after the host says
@@ -3388,10 +3029,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 # a still-running task is released (a repeated report from
                 # the same worker_id is ignored). The release counts as a
                 # used attempt so a worker that always stops cannot loop.
-                held = database.execute(
-                    "SELECT state, attempts, max_attempts FROM tasks WHERE task_id = ?",
-                    [task_id],
-                ).fetchone()
+                held = ingest_store.task_attempt_row(database, task_id)
                 if held is not None and held[0] == "running":
                     self._end_attempt(
                         database,
@@ -3408,15 +3046,9 @@ class IngestService(ServerModeMixin, RerunMixin):
             )
             if outcome in {"failed", "interrupted", "lost"}:
                 # The worker never claimed it: offer it again at once.
-                database.execute(
-                    "UPDATE tasks SET offered_at = NULL WHERE task_id = ? AND state IN ('pending', 'retry_required')",
-                    [task_id],
-                )
+                ingest_store.reoffer_task(database, task_id)
             if outcome == "capability_unavailable":
-                database.execute(
-                    "UPDATE ingest_runs SET blocked_reason = 'worker_capability_unavailable' WHERE run_id = ?",
-                    [run_id],
-                )
+                ingest_store.block_run_on_capability(database, run_id)
         return recorded, released
 
     def _recover_and_plan(
@@ -3452,9 +3084,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 database, run_id, worker_outcomes
             )
             recovered = self._recover_and_plan(database, run_id, force_matching=False)
-            total = database.execute(
-                "SELECT count(*) FROM run_workers WHERE run_id = ?", [run_id]
-            ).fetchone()[0]
+            total = ingest_store.worker_report_count(database, run_id)
         result = self._settle_and_snapshot(run_id)
         if wait_seconds > 0 and self._should_wait(result):
             self._await_change(run_id, wait_seconds)
@@ -3503,30 +3133,16 @@ class IngestService(ServerModeMixin, RerunMixin):
         `run_ids` restricts to those runs, `limit` caps (and marks) the first n."""
         with self._database() as database:
             now = _utcnow()
-            rows = database.execute(
-                f"""SELECT rt.run_id, t.task_id, t.revision_id, t.stage, t.phase,
-                          r.isolation_waiver, t.attempts, t.max_attempts
-                   FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-                   JOIN ingest_runs r ON r.run_id = rt.run_id
-                   LEFT JOIN tasks parent
-                     ON parent.task_id = t.dependency_task_id
-                   LEFT JOIN revisions rv ON rv.revision_id = t.revision_id
-                   WHERE {_READY_PREDICATE}
-                     AND (t.offered_at IS NULL OR t.offered_at <= ?)
-                   ORDER BY COALESCE(rv.created_at, t.created_at), t.revision_id,
-                            (t.stage = 'front_matter'), t.created_at, t.task_id""",
-                [now - timedelta(seconds=self.offer_seconds)],
-            ).fetchall()
+            rows = ingest_store.ready_tasks_not_offered_since(
+                database, now - timedelta(seconds=self.offer_seconds)
+            )
             if run_ids is not None:
                 rows = [row for row in rows if row[0] in run_ids]
             rows, profiles = self.ap_filter_ready(database, rows)  # autopilot: holds, pause, caps
             if limit is not None:
                 rows = rows[: max(limit, 0)]
             for row in rows:
-                database.execute(
-                    "UPDATE tasks SET offered_at = ? WHERE task_id = ?",
-                    [now, row[1]],
-                )
+                ingest_store.mark_offered(database, now, row[1])
         return [
             {
                 "run_id": row[0],
@@ -3547,12 +3163,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         if self.ap_policy(run_id) is not None:
             return self.ap_ready_count(run_id)
         with self._database() as database:
-            return database.execute(
-                f"""SELECT count(*) FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-                   LEFT JOIN tasks parent ON parent.task_id = t.dependency_task_id
-                   WHERE rt.run_id = ? AND {_READY_PREDICATE}""",
-                [run_id],
-            ).fetchone()[0]
+            return ingest_store.count_ready_tasks(database, run_id)
 
     @staticmethod
     def _worker_instruction(
@@ -3844,10 +3455,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @staticmethod
     def _task_row(database: Any, task_id: str, *columns: str) -> dict[str, Any] | None:
-        row = database.execute(
-            f"SELECT {', '.join(columns)} FROM tasks WHERE task_id = ?", [task_id]
-        ).fetchone()
-        return None if row is None else dict(zip(columns, row, strict=True))
+        return ingest_store.task_columns(database, task_id, *columns)
 
     def _task_source(
         self, revision_id: str, kind: str, input_artifact: str | None, scope_value: Any
@@ -3865,10 +3473,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         self, database: Any, task_id: str
     ) -> list[dict[str, Any]] | None:
         """Diagnostics of the last real attempt (not a release, decline or reopen)."""
-        row = database.execute(
-            "SELECT diagnostics FROM task_submissions WHERE task_id = ? AND outcome NOT IN ('released_on_report', 'declined_cannot_complete', 'declined_not_a_paper', 'reopened') ORDER BY attempt DESC, created_at DESC LIMIT 1",
-            [task_id],
-        ).fetchone()
+        row = ingest_store.last_attempt_diagnostics(database, task_id)
         return None if row is None else self._json_value(row[0])
 
     def _claim(
@@ -3882,9 +3487,8 @@ class IngestService(ServerModeMixin, RerunMixin):
             token = secrets.token_urlsafe(32)
             now = _utcnow()
             expires = now + timedelta(seconds=self.settings.task_lease_seconds)
-            database.execute(
-                "UPDATE tasks SET state = 'running', input_sha256 = ?, claim_token = ?, claimed_at = ?, lease_expires_at = ?, offered_at = NULL WHERE task_id = ?",
-                [sha256(input_text.encode()), token, now, expires, task_id],
+            ingest_store.claim_task(
+                database, sha256(input_text.encode()), token, now, expires, task_id
             )
         return {
             "claim_token": token,
@@ -4016,10 +3620,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                     },
                 }
             if task["dependency_task_id"] is not None:
-                parent = database.execute(
-                    "SELECT state FROM tasks WHERE task_id = ?",
-                    [task["dependency_task_id"]],
-                ).fetchone()
+                parent = ingest_store.task_state_row(database, task["dependency_task_id"])
                 if parent is None or parent[0] not in {
                     "accepted",
                     "accepted_with_warnings",
@@ -4136,10 +3737,7 @@ class IngestService(ServerModeMixin, RerunMixin):
     @_capped
     def renew_task_lease(self, task_id: str, claim_token: str) -> dict[str, Any]:
         with self._database() as database:
-            row = database.execute(
-                "SELECT state, claim_token, lease_expires_at, claimed_at FROM tasks WHERE task_id = ?",
-                [task_id],
-            ).fetchone()
+            row = ingest_store.claim_row(database, task_id)
             if row is None or not self._valid_claim(*row[:3], claim_token):
                 return self._stale_claim(task_id)
             now = _utcnow()
@@ -4151,10 +3749,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 else None
             )
             if cap is not None and now >= cap:
-                database.execute(
-                    "UPDATE tasks SET lease_expires_at = ? WHERE task_id = ? AND lease_expires_at > ?",
-                    [cap, task_id, cap],
-                )
+                ingest_store.cap_lease(database, cap, task_id)
                 return {
                     "error": "attempt_time_limit",
                     "task_id": task_id,
@@ -4169,10 +3764,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             capped = cap is not None and expires > cap
             if capped:
                 expires = cap
-            database.execute(
-                "UPDATE tasks SET lease_expires_at = ? WHERE task_id = ?",
-                [expires, task_id],
-            )
+            ingest_store.set_lease(database, expires, task_id)
             result = {
                 "task_id": task_id,
                 "lease_expires_at": _timestamp(expires),
@@ -4267,10 +3859,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             return content
         if not isinstance(payload, dict) or set(payload) != {"patch"}:
             return content
-        row = database.execute(
-            "SELECT content FROM task_submissions WHERE task_id = ? AND outcome = 'retry_required' ORDER BY attempt DESC, created_at DESC LIMIT 1",
-            [task_id],
-        ).fetchone()
+        row = ingest_store.last_rejected_content(database, task_id)
         if row is None:
             raise ValidationError(
                 "patch needs an earlier rejected submission; send the full "
@@ -4319,16 +3908,14 @@ class IngestService(ServerModeMixin, RerunMixin):
         outcome: str,
         diagnostics: list[dict[str, Any]],
     ) -> None:
-        database.execute(
-            "INSERT INTO task_submissions(submission_id, task_id, attempt, content, outcome, diagnostics, created_at) VALUES (?, ?, ?, ?, ?, CAST(? AS JSON), current_timestamp)",
-            [
-                self._identifier("sub"),
-                task_id,
-                attempt,
-                content,
-                outcome,
-                json.dumps(diagnostics),
-            ],
+        ingest_store.insert_submission(
+            database,
+            self._identifier("sub"),
+            task_id,
+            attempt,
+            content,
+            outcome,
+            json.dumps(diagnostics),
         )
 
     @staticmethod
@@ -4587,10 +4174,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             )
 
     def _run_id_for_task(self, database: Any, task_id: str) -> str:
-        row = database.execute(
-            "SELECT run_id FROM run_tasks WHERE task_id = ?",
-            [task_id],
-        ).fetchone()
+        row = ingest_store.run_of_task_row(database, task_id)
         if row is None:
             raise ValidationError("task is not attached to an ingest run")
         return row[0]
@@ -4633,10 +4217,7 @@ class IngestService(ServerModeMixin, RerunMixin):
     ) -> list[dict[str, Any]]:
         """Other, unpublished revisions whose structure is accepted: ``rev:<id>``."""
         targets: list[dict[str, Any]] = []
-        for (other,) in database.execute(
-            "SELECT revision_id FROM revisions WHERE revision_id <> ? ORDER BY revision_id",
-            [revision_id],
-        ).fetchall():
+        for (other,) in ingest_store.other_revision_ids(database, revision_id):
             if other in published:
                 continue
             path = self.store.revision_path(other, "structure.records.json")
@@ -4719,14 +4300,7 @@ class IngestService(ServerModeMixin, RerunMixin):
     def _target_revision(self, database: Any, publication_id: str, sha: str | None = None) -> str | None:
         """A live target revision of this pub, optionally with this text sha. Not live: removed, not_a_paper,
         recorded 'undone' in the run DB, or 'retired' in the corpus (the corpus decides, whatever the run DB says)."""
-        query = """SELECT r.revision_id FROM revisions r JOIN sources s ON s.source_id = r.source_id
-                   WHERE r.target_publication_id = ? AND r.status NOT IN ('removed', 'not_a_paper')
-                     AND r.revision_id NOT IN (SELECT revision_id FROM finalize_outcomes WHERE outcome = 'undone')"""
-        params: list[Any] = [publication_id]
-        if sha is not None:
-            query += " AND s.sha256 = ?"
-            params.append(sha)
-        ids = [r[0] for r in database.execute(query + " ORDER BY r.created_at DESC", params).fetchall()]
+        ids = ingest_store.live_target_revision_ids(database, publication_id, sha)
         if not ids:
             return None
         retired: set[str] = set()
@@ -4914,11 +4488,8 @@ class IngestService(ServerModeMixin, RerunMixin):
     ) -> None:
         """Candidate pair plus, for the auto queue, its automatic decision."""
         a, b = item["a"], item["b"]
-        database.execute(
-            """INSERT INTO identity_candidates(revision_id, pair_id, a, b, route,
-                   band, queue, features, flags, sides, high_impact, escalate_if_not_same)
-               VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON),
-                       CAST(? AS JSON), CAST(? AS JSON), ?)""",
+        ingest_store.insert_identity_candidate(
+            database,
             [
                 revision_id, item["pair_id"], self._identity_key(a), self._identity_key(b),
                 item["route"], item["band"], item["queue"],
@@ -4931,7 +4502,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         )
         auto = item.get("auto_decision")
         if item["queue"] == "auto" and auto:
-            self._store_identity_decision(
+            ingest_store.store_identity_decision(
                 database, revision_id, item["pair_id"], auto["decision"],
                 auto.get("confidence"), auto.get("reason"), "auto",
             )
@@ -4954,19 +4525,14 @@ class IngestService(ServerModeMixin, RerunMixin):
         ]
         with self._database() as database:
             source_id = "src_maint_identity_" + token
-            database.execute(
-                "INSERT INTO sources(source_id, sha256, source_name, byte_count) VALUES (?, ?, 'identity-review', 0)",
-                [source_id, sha256(revision_id.encode())],
+            ingest_store.insert_source(
+                database, source_id, sha256(revision_id.encode()), "identity-review", 0
             )
-            database.execute(
-                """INSERT INTO revisions(revision_id, source_id, ingest_id, extractor,
-                       extractor_version, page_count, source_complete, status)
-                   VALUES (?, ?, ?, 'identity_review', '1', 0, true, 'maintenance')""",
-                [revision_id, source_id, run_id],
+            ingest_store.insert_revision(
+                database, revision_id, source_id, run_id, "identity_review", "1", 0,
+                "maintenance",
             )
-            database.execute(
-                "INSERT INTO ingest_runs(run_id, scan_complete) VALUES (?, true)", [run_id]
-            )
+            ingest_store.insert_scan_complete_run(database, run_id)
             if policy is not None:
                 self.ap_store_policy(database, run_id, policy)
             for item in items:
@@ -4974,20 +4540,13 @@ class IngestService(ServerModeMixin, RerunMixin):
             for number, handles in enumerate(shards, 1):
                 stage = f"identity_review:{number:04d}"
                 task_id = self._task_id(database)
-                database.execute(
-                    """INSERT INTO tasks(task_id, revision_id, stage, state, max_attempts,
-                           phase, prompt_sha256)
-                       VALUES (?, ?, ?, 'pending', ?, 'main', ?)""",
-                    [task_id, revision_id, stage, _MAX_ATTEMPTS, prompt_sha],
+                ingest_store.insert_identity_task(
+                    database, task_id, revision_id, stage, _MAX_ATTEMPTS, prompt_sha
                 )
-                database.execute(
-                    "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)", [run_id, task_id]
-                )
+                ingest_store.link_task_to_run(database, run_id, task_id)
                 for ordinal, (handle, pair_id) in enumerate(handles.items()):
-                    database.execute(
-                        """INSERT INTO identity_assignments(revision_id, stage, pair_id, handle, ordinal)
-                           VALUES (?, ?, ?, ?, ?)""",
-                        [revision_id, stage, pair_id, handle, ordinal],
+                    ingest_store.insert_identity_assignment(
+                        database, revision_id, stage, pair_id, handle, ordinal
                     )
         return run_id, revision_id
 
@@ -5031,54 +4590,15 @@ class IngestService(ServerModeMixin, RerunMixin):
             reply["next"] = "host dispatch: ingest_status(run_id) lists ready tasks (stage identity_review)"
         return reply
 
-    @staticmethod
-    def _store_identity_decision(
-        database: Any, revision_id: str, pair_id: str, decision: str,
-        confidence: str | None, reason: str | None, origin: str, *, protect_manual: bool = False,
-    ) -> None:
-        """Insert or replace a pair's decision; `protect_manual` leaves a manual one alone."""
-        database.execute(
-            """INSERT INTO identity_decisions(revision_id, pair_id, decision, confidence,
-                   reason, origin) VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT (revision_id, pair_id) DO UPDATE SET decision = excluded.decision,
-                   confidence = excluded.confidence, reason = excluded.reason,
-                   origin = excluded.origin, created_at = now()"""
-            + (" WHERE identity_decisions.origin <> 'manual'" if protect_manual else ""),
-            [revision_id, pair_id, decision, confidence, reason, origin],
-        )
-
-    @staticmethod
-    def _identity_decided(database: Any, revision_id: str) -> dict[str, tuple[Any, ...]]:
-        """pair_id -> (decision, confidence, reason, origin) of the stored decisions."""
-        return {
-            row[0]: row[1:]
-            for row in database.execute(
-                "SELECT pair_id, decision, confidence, reason, origin FROM identity_decisions WHERE revision_id = ?",
-                [revision_id],
-            ).fetchall()
-        }
-
     def _identity_pairs(
         self, database: Any, revision_id: str, stage: str | None = None
     ) -> list[dict[str, Any]]:
         """Stored candidates as pair dicts (a/b sides, features, flags); a stage
         restricts to that shard in handle order and adds ``handle``."""
         if stage is None:
-            rows = database.execute(
-                """SELECT pair_id, a, b, route, band, queue, features, flags, sides,
-                          high_impact, escalate_if_not_same, NULL
-                   FROM identity_candidates WHERE revision_id = ? ORDER BY pair_id""",
-                [revision_id],
-            ).fetchall()
+            rows = ingest_store.identity_candidate_rows(database, revision_id)
         else:
-            rows = database.execute(
-                """SELECT c.pair_id, c.a, c.b, c.route, c.band, c.queue, c.features, c.flags,
-                          c.sides, c.high_impact, c.escalate_if_not_same, s.handle
-                   FROM identity_assignments s JOIN identity_candidates c
-                     ON c.revision_id = s.revision_id AND c.pair_id = s.pair_id
-                   WHERE s.revision_id = ? AND s.stage = ? ORDER BY s.ordinal""",
-                [revision_id, stage],
-            ).fetchall()
+            rows = ingest_store.identity_shard_rows(database, revision_id, stage)
         pairs = []
         for (pair_id, a, b, route, band, queue, features, flags, sides, impact, escalate, handle) in rows:
             sides = self._json_value(sides) or {}
@@ -5154,10 +4674,8 @@ class IngestService(ServerModeMixin, RerunMixin):
         degraded = False
         if diagnostics:
             if attempt < maximum:
-                database.execute(
-                    """UPDATE tasks SET attempts = ?, state = 'running', accepted_content = ?,
-                           last_error_key = 'identity_decisions', offered_at = ? WHERE task_id = ?""",
-                    [attempt, content, _ATTEMPT_COUNTED, task_id],
+                ingest_store.record_identity_retry(
+                    database, attempt, content, _ATTEMPT_COUNTED, task_id
                 )
                 self._record_submission(database, task_id, attempt, content, "retry_required", diagnostics)
                 return {
@@ -5183,15 +4701,12 @@ class IngestService(ServerModeMixin, RerunMixin):
                 record = ("unsure", None, None, "degraded")
             else:
                 record = (kept["decision"], kept["confidence"], kept["reason"], "worker")
-            self._store_identity_decision(
+            ingest_store.store_identity_decision(
                 database, revision_id, pair["pair_id"], *record, protect_manual=True
             )
         state = "accepted_with_warnings" if degraded else "accepted"
-        database.execute(
-            """UPDATE tasks SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                   accepted_content = ?, warning_count = ?, claim_token = NULL,
-                   claimed_at = NULL, lease_expires_at = NULL WHERE task_id = ?""",
-            [attempt, state, content, 1 if degraded else 0, task_id],
+        ingest_store.accept_identity_task(
+            database, attempt, state, content, 1 if degraded else 0, task_id
         )
         self._record_submission(database, task_id, attempt, content, state, diagnostics if degraded else [])
         return {
@@ -5202,10 +4717,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         }
 
     def _identity_revision(self, database: Any, run_id: str) -> str:
-        row = database.execute(
-            "SELECT revision_id FROM revisions WHERE ingest_id = ? AND status = 'maintenance'",
-            [run_id],
-        ).fetchone()
+        row = ingest_store.maintenance_revision_of_run(database, run_id)
         if row is None:
             raise ValidationError("unknown identity review run_id")
         return row[0]
@@ -5230,24 +4742,18 @@ class IngestService(ServerModeMixin, RerunMixin):
         else:
             confidence = reason = None
         with self._database() as database:
-            rows = database.execute(
-                """SELECT c.revision_id FROM identity_candidates c
-                   JOIN revisions r ON r.revision_id = c.revision_id
-                   WHERE c.pair_id = ? AND (? IS NULL OR r.ingest_id = ?)
-                   ORDER BY r.created_at DESC, r.revision_id DESC LIMIT 1""",
-                [pair_id, run_id, run_id],
-            ).fetchall()
+            rows = ingest_store.identity_revision_of_pair(database, pair_id, run_id)
             if not rows:
                 raise ValidationError("unknown pair_id")
             revision_id = rows[0][0]
-            self._store_identity_decision(
+            ingest_store.store_identity_decision(
                 database, revision_id, pair_id, decision, confidence, reason, "manual"
             )
         return {"pair_id": pair_id, "decision": decision, "origin": "manual"}
 
     def _identity_records(self, database: Any, revision_id: str) -> tuple[list[dict[str, Any]], list[str]]:
         """Decision records for apply plus the llm pairs still undecided."""
-        decided = self._identity_decided(database, revision_id)
+        decided = ingest_store.identity_decisions(database, revision_id)
         records: list[dict[str, Any]] = []
         undecided: list[str] = []
         for pair in self._identity_pairs(database, revision_id):
@@ -5284,10 +4790,9 @@ class IngestService(ServerModeMixin, RerunMixin):
         counts = self._corpus().apply_identity_batch(records, batch_id=batch_id, dry_run=dry_run)
         if not dry_run:
             with self._database() as database:
-                database.execute("DELETE FROM identity_batches WHERE batch_id = ?", [batch_id])
-                database.execute(
-                    "INSERT INTO identity_batches(batch_id, run_id, revision_id, state, result) VALUES (?, ?, ?, 'applied', CAST(? AS JSON))",
-                    [batch_id, run_id, revision_id, json.dumps(counts, default=str)],
+                ingest_store.delete_identity_batch(database, batch_id)
+                ingest_store.insert_applied_identity_batch(
+                    database, batch_id, run_id, revision_id, json.dumps(counts, default=str)
                 )
         return {"batch_id": batch_id, "dry_run": dry_run, "decisions": len(records), "counts": counts}
 
@@ -5296,14 +4801,12 @@ class IngestService(ServerModeMixin, RerunMixin):
         counts = self._corpus().undo_identity_batch(batch_id, dry_run=dry_run)
         if not dry_run:
             with self._database() as database:
-                database.execute(
-                    "UPDATE identity_batches SET state = 'undone' WHERE batch_id = ?", [batch_id]
-                )
+                ingest_store.mark_identity_batch_undone(database, batch_id)
         return {"batch_id": batch_id, "dry_run": dry_run, "counts": counts}
 
     def _identity_view(self, database: Any, revision_id: str) -> dict[str, Any]:
         """Human queue of one identity run, one compact line per pair."""
-        decided = self._identity_decided(database, revision_id)
+        decided = ingest_store.identity_decisions(database, revision_id)
         lines: list[str] = []
         counts: dict[str, int] = {}
         for pair in self._identity_pairs(database, revision_id):
@@ -5341,13 +4844,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         """Score references and the paper itself, write frozen offers and the
         auto/none decisions, and create ``matching:NNNN`` tasks for the review
         band. Returns ``planned`` or ``pending`` (corpus locked)."""
-        if (
-            database.execute(
-                "SELECT 1 FROM match_decisions WHERE revision_id = ? AND direction = 'self'",
-                [revision_id],
-            ).fetchone()
-            is not None
-        ):
+        if ingest_store.self_decision_exists(database, revision_id):
             return "planned"
         catalog = json.loads(
             self.store.read_text(revision_id, "bibliography.records.json")
@@ -5365,10 +4862,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             _LOG.warning(
                 "corpus unavailable for matching of %s: %s", revision_id, error
             )
-            database.execute(
-                "UPDATE revisions SET status = 'matching_pending' WHERE revision_id = ?",
-                [revision_id],
-            )
+            ingest_store.mark_matching_pending(database, revision_id)
             return "pending"
         index = matching.TargetIndex(
             [*corpus_targets, *self._run_targets(database, revision_id, published)]
@@ -5383,66 +4877,50 @@ class IngestService(ServerModeMixin, RerunMixin):
         )
         review: list[tuple[str, str, str, dict[str, Any]]] = []
         if own is None:
-            database.execute(
-                """INSERT INTO match_decisions(revision_id, direction, item_id,
-                       decision, origin, score, signals)
-                   VALUES (?, 'self', 'self', 'none', 'auto', 0, CAST('{}' AS JSON))""",
-                [revision_id],
-            )
+            ingest_store.insert_no_self_decision(database, revision_id)
         for direction, item_id, handle, record in items:
             result = matching.match_reference(record, index)
             for offer in result["offers"]:
                 stored = matching.stored_offer(offer)
-                database.execute(
-                    """INSERT INTO match_candidates(revision_id, direction,
-                           item_id, target_id, score, signals, target, rank)
-                       VALUES (?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON), ?)""",
-                    [
-                        revision_id,
-                        direction,
-                        item_id,
-                        stored["target_id"],
-                        stored["score"],
-                        json.dumps(stored["signals"]),
-                        json.dumps(
-                            {
-                                "title": offer["title"],
-                                "authors": offer["authors"],
-                                "year": offer["year"],
-                                "doi": offer["doi"],
-                            }
-                        ),
-                        stored["rank"],
-                    ],
+                ingest_store.insert_match_candidate(
+                    database,
+                    revision_id,
+                    direction,
+                    item_id,
+                    stored["target_id"],
+                    stored["score"],
+                    json.dumps(stored["signals"]),
+                    json.dumps(
+                        {
+                            "title": offer["title"],
+                            "authors": offer["authors"],
+                            "year": offer["year"],
+                            "doi": offer["doi"],
+                        }
+                    ),
+                    stored["rank"],
                 )
             if result["decision"] == "review":
                 review.append((direction, item_id, handle, record))
                 continue
             best = result["candidates"][0] if result["candidates"] else None
             auto = result["decision"] == "auto" and best is not None
-            database.execute(
-                """INSERT INTO match_decisions(revision_id, direction, item_id,
-                       decision, target_id, origin, confidence, score, signals)
-                   VALUES (?, ?, ?, ?, ?, 'auto', ?, ?, CAST(? AS JSON))""",
-                [
-                    revision_id,
-                    direction,
-                    item_id,
-                    "match" if auto else "none",
-                    best["target_id"] if auto else None,
-                    matching.auto_confidence(best["signals"]) if auto else None,
-                    result["score"],
-                    json.dumps(matching.signal_payload(best) if best else {}),
-                ],
+            ingest_store.insert_auto_match_decision(
+                database,
+                revision_id,
+                direction,
+                item_id,
+                "match" if auto else "none",
+                best["target_id"] if auto else None,
+                matching.auto_confidence(best["signals"]) if auto else None,
+                result["score"],
+                json.dumps(matching.signal_payload(best) if best else {}),
             )
 
         self._create_matching_tasks(
             database, run_id, revision_id, bibliography_task_id, review
         )
-        database.execute(
-            "UPDATE revisions SET status = 'enriching' WHERE revision_id = ? AND status = 'matching_pending'",
-            [revision_id],
-        )
+        ingest_store.mark_enriching(database, revision_id)
         if not review:
             self._aggregate_matching(database, revision_id)
         return "planned"
@@ -5473,37 +4951,22 @@ class IngestService(ServerModeMixin, RerunMixin):
                 else:
                     ranges.append({"start": start, "end": end})
             task_id = self._task_id(database)
-            database.execute(
-                """INSERT INTO tasks(
-                       task_id, revision_id, stage, state, dependency_task_id,
-                       max_attempts, phase, scope_start, scope_end, scope_ranges,
-                       input_artifact, output_artifact, prompt_sha256
-                   ) VALUES (
-                       ?, ?, ?, 'pending', ?, ?, 'main', ?, ?, CAST(? AS JSON),
-                       'normalized.bibliography.txt', 'matches.json', ?
-                   )""",
-                [
-                    task_id,
-                    revision_id,
-                    stage,
-                    bibliography_task_id,
-                    _MAX_ATTEMPTS,
-                    ranges[0]["start"] if ranges else None,
-                    ranges[-1]["end"] if ranges else None,
-                    json.dumps(ranges),
-                    sha256(self._prompt("matching").encode()),
-                ],
+            ingest_store.insert_matching_task(
+                database,
+                task_id,
+                revision_id,
+                stage,
+                bibliography_task_id,
+                _MAX_ATTEMPTS,
+                ranges[0]["start"] if ranges else None,
+                ranges[-1]["end"] if ranges else None,
+                json.dumps(ranges),
+                sha256(self._prompt("matching").encode()),
             )
-            database.execute(
-                "INSERT INTO run_tasks(run_id, task_id) VALUES (?, ?)",
-                [run_id, task_id],
-            )
+            ingest_store.link_task_to_run(database, run_id, task_id)
             for position, (direction, item_id, handle, _) in enumerate(shard):
-                database.execute(
-                    """INSERT INTO match_assignments(revision_id, stage,
-                           direction, item_id, handle, ordinal)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    [revision_id, stage, direction, item_id, handle, position],
+                ingest_store.insert_match_assignment(
+                    database, revision_id, stage, direction, item_id, handle, position
                 )
 
     def _plan_pending_matching(
@@ -5512,25 +4975,9 @@ class IngestService(ServerModeMixin, RerunMixin):
         """Plan (or retry) matching for revisions that have no self decision yet:
         ready revisions from before the matching stage and revisions deferred
         because the corpus was locked."""
-        rows = database.execute(
-            f"""SELECT r.revision_id, r.status FROM revisions r
-                WHERE r.status IN ('ready_to_finalize',
-                                   'ready_to_finalize_with_warnings',
-                                   'matching_pending')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM match_decisions d
-                      WHERE d.revision_id = r.revision_id AND d.direction = 'self')
-                  {"AND EXISTS (SELECT 1 FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id WHERE t.revision_id = r.revision_id AND rt.run_id = ?)" if only_run else ""}
-                ORDER BY r.revision_id""",
-            [run_id] if only_run else [],
-        ).fetchall()
+        rows = ingest_store.revisions_awaiting_matching(database, run_id, only_run)
         for revision_id, status in rows:
-            bibliography = database.execute(
-                """SELECT task_id FROM tasks
-                   WHERE revision_id = ? AND stage = 'bibliography'
-                     AND state IN ('accepted', 'accepted_with_warnings')""",
-                [revision_id],
-            ).fetchone()
+            bibliography = ingest_store.accepted_bibliography_task(database, revision_id)
             if bibliography is None or not self.store.revision_path(
                 revision_id, "bibliography.records.json"
             ).is_file():
@@ -5544,10 +4991,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                     continue
             self._matching_attempts[revision_id] = time.monotonic()
             if status != "matching_pending":
-                database.execute(
-                    "UPDATE revisions SET status = 'matching_pending' WHERE revision_id = ?",
-                    [revision_id],
-                )
+                ingest_store.mark_matching_pending(database, revision_id)
             self._plan_matching(database, run_id, revision_id, bibliography[0])
 
     @staticmethod
@@ -5557,11 +5001,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         """Assigned ``(direction, item_id, handle)`` rows and their frozen offers."""
         assigned = [
             (row[0], row[1], row[2])
-            for row in database.execute(
-                """SELECT direction, item_id, handle FROM match_assignments
-                   WHERE revision_id = ? AND stage = ? ORDER BY ordinal""",
-                [revision_id, stage],
-            ).fetchall()
+            for row in ingest_store.match_assignment_rows(database, revision_id, stage)
         ]
         offers: dict[str, list[dict[str, Any]]] = {}
         for direction, item_id, handle in assigned:
@@ -5573,13 +5013,9 @@ class IngestService(ServerModeMixin, RerunMixin):
                     "target": IngestService._json_column(row[3]),
                     "rank": row[4],
                 }
-                for row in database.execute(
-                    """SELECT target_id, score, signals, target, rank
-                       FROM match_candidates
-                       WHERE revision_id = ? AND direction = ? AND item_id = ?
-                       ORDER BY rank""",
-                    [revision_id, direction, item_id],
-                ).fetchall()
+                for row in ingest_store.match_candidate_rows(
+                    database, revision_id, direction, item_id
+                )
             ]
         return assigned, offers
 
@@ -5674,22 +5110,17 @@ class IngestService(ServerModeMixin, RerunMixin):
         database: Any, revision_id: str, records: list[dict[str, Any]]
     ) -> None:
         for record in records:
-            database.execute(
-                """INSERT INTO match_decisions(revision_id, direction, item_id,
-                       decision, target_id, origin, confidence, score, signals)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON))
-                   ON CONFLICT DO NOTHING""",
-                [
-                    revision_id,
-                    "self" if record["handle"] == "self" else "forward",
-                    record["reference_id"],
-                    record["decision"],
-                    record["target_id"],
-                    record["origin"],
-                    record["confidence"],
-                    record["score"],
-                    json.dumps(record["signals"]),
-                ],
+            ingest_store.insert_match_decision_once(
+                database,
+                revision_id,
+                "self" if record["handle"] == "self" else "forward",
+                record["reference_id"],
+                record["decision"],
+                record["target_id"],
+                record["origin"],
+                record["confidence"],
+                record["score"],
+                json.dumps(record["signals"]),
             )
 
     def _matching_payload(
@@ -5755,33 +5186,12 @@ class IngestService(ServerModeMixin, RerunMixin):
         self, database: Any, revision_id: str
     ) -> tuple[bool, dict[str, int] | None]:
         """Write the write-once ``matches.json`` once every item is decided."""
-        states = [
-            row[0]
-            for row in database.execute(
-                "SELECT state FROM tasks WHERE revision_id = ? AND stage LIKE 'matching:%'",
-                [revision_id],
-            ).fetchall()
-        ]
+        states = ingest_store.matching_task_states(database, revision_id)
         if any(state not in {"accepted", "accepted_with_warnings"} for state in states):
             return False, None
-        if (
-            database.execute(
-                """SELECT 1 FROM match_assignments a
-                   WHERE a.revision_id = ? AND NOT EXISTS (
-                       SELECT 1 FROM match_decisions d
-                       WHERE d.revision_id = a.revision_id
-                         AND d.direction = a.direction AND d.item_id = a.item_id)""",
-                [revision_id],
-            ).fetchone()
-            is not None
-        ):
+        if ingest_store.undecided_match_item_exists(database, revision_id):
             return False, None
-        rows = database.execute(
-            """SELECT direction, item_id, decision, target_id, origin,
-                      confidence, score, signals
-               FROM match_decisions WHERE revision_id = ?""",
-            [revision_id],
-        ).fetchall()
+        rows = ingest_store.match_decision_rows(database, revision_id)
         if not any(row[0] == "self" for row in rows):
             return False, None
         catalog = json.loads(
@@ -5854,10 +5264,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             return
         if not all(self.store.revision_path(revision_id, name).is_file() for name in names):
             return
-        front_matter = database.execute(
-            "SELECT state, issues FROM tasks WHERE revision_id = ? AND stage = 'front_matter'",
-            [revision_id],
-        ).fetchall()
+        front_matter = ingest_store.front_matter_states(database, revision_id)
         has_front_matter = bool(front_matter)
         front_matter_artifact = has_front_matter and self.store.revision_path(
             revision_id, "front_matter.records.json"
@@ -5878,10 +5285,7 @@ class IngestService(ServerModeMixin, RerunMixin):
             json.loads(self.store.read_text(revision_id, name)) for name in names
         )
         stage_warnings: dict[str, int] = {}
-        for task_stage, count in database.execute(
-            "SELECT stage, warning_count FROM tasks WHERE revision_id = ?",
-            [revision_id],
-        ).fetchall():
+        for task_stage, count in ingest_store.stage_warning_counts(database, revision_id):
             kind = self._stage_kind(task_stage)
             stage_warnings[kind] = stage_warnings.get(kind, 0) + count
         warning_count = sum(stage_warnings.values())
@@ -5926,12 +5330,9 @@ class IngestService(ServerModeMixin, RerunMixin):
             "warning_count": warning_count,
             "issues": [
                 {"task_id": task_id, **issue}
-                for task_id, value in database.execute(
-                    """SELECT task_id, issues FROM tasks
-                       WHERE revision_id = ? AND issues IS NOT NULL
-                       ORDER BY created_at, task_id""",
-                    [revision_id],
-                ).fetchall()
+                for task_id, value in ingest_store.issue_rows_of_revision(
+                    database, revision_id
+                )
                 for issue in json.loads(value)
             ],
         }
@@ -5947,19 +5348,12 @@ class IngestService(ServerModeMixin, RerunMixin):
             os.replace(temporary, path)
         else:
             self.store.write_once_text(revision_id, "manifest.json", text)
-        database.execute(
-            "UPDATE revisions SET status = ? WHERE revision_id = ?",
-            [status, revision_id],
-        )
+        ingest_store.set_revision_status(database, revision_id, status)
 
     @staticmethod
     def _match_review(database: Any, revision_id: str) -> dict[str, Any] | None:
         """Counts by origin/decision, every probable match and the self result."""
-        rows = database.execute(
-            """SELECT direction, item_id, decision, target_id, origin, confidence, score
-               FROM match_decisions WHERE revision_id = ? ORDER BY direction, item_id""",
-            [revision_id],
-        ).fetchall()
+        rows = ingest_store.match_review_rows(database, revision_id)
         if not rows:
             return None
         counts: dict[str, int] = {}
@@ -5990,22 +5384,11 @@ class IngestService(ServerModeMixin, RerunMixin):
         database: Any,
         revision_id: str,
     ) -> tuple[bool, dict[str, int] | None]:
-        rows = database.execute(
-            """SELECT task_id, accepted_content, state, warning_count
-               FROM tasks
-               WHERE revision_id = ? AND stage LIKE 'citations:%'
-               ORDER BY scope_start, stage""",
-            [revision_id],
-        ).fetchall()
+        rows = ingest_store.citation_task_contents(database, revision_id)
         successful = {"accepted", "accepted_with_warnings"}
         if any(row[2] not in successful for row in rows):
             return False, None
-        run_row = database.execute(
-            """SELECT rt.run_id
-               FROM run_tasks rt JOIN tasks t ON t.task_id = rt.task_id
-               WHERE t.revision_id = ? LIMIT 1""",
-            [revision_id],
-        ).fetchone()
+        run_row = ingest_store.run_of_revision_row(database, revision_id)
         if run_row is None:
             raise ValidationError("revision is not attached to an ingest run")
         content = "\n".join(row[1] for row in rows if row[1])
@@ -6025,21 +5408,11 @@ class IngestService(ServerModeMixin, RerunMixin):
         if rows:
             dependency_task_id = rows[-1][0]
         else:
-            dependency = database.execute(
-                "SELECT task_id FROM tasks WHERE revision_id = ? AND stage = 'bibliography'",
-                [revision_id],
-            ).fetchone()
+            dependency = ingest_store.bibliography_task_row(database, revision_id)
             if dependency is None:
                 raise ValidationError("citation aggregation has no upstream task")
             dependency_task_id = dependency[0]
-        existing = database.execute(
-            """SELECT 1 FROM tasks
-               WHERE revision_id = ?
-                 AND (stage LIKE 'citation_contexts:%' OR stage LIKE 'summaries:%')
-               LIMIT 1""",
-            [revision_id],
-        ).fetchone()
-        if existing is None:
+        if not ingest_store.enrichment_tasks_exist(database, revision_id):
             self._create_enrichment_tasks(
                 database,
                 run_row[0],
@@ -6047,10 +5420,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 dependency_task_id,
                 records,
             )
-        database.execute(
-            "UPDATE revisions SET status = 'enriching' WHERE revision_id = ? AND status <> 'matching_pending'",
-            [revision_id],
-        )
+        ingest_store.mark_enriching_unless_matching_pending(database, revision_id)
         return True, metrics
 
     def _aggregate_enrichment(
@@ -6058,14 +5428,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         database: Any,
         revision_id: str,
     ) -> tuple[bool, dict[str, int] | None]:
-        rows = database.execute(
-            """SELECT task_id, stage, state, accepted_content, scope_ranges
-               FROM tasks
-               WHERE revision_id = ?
-                 AND (stage LIKE 'citation_contexts:%' OR stage LIKE 'summaries:%')
-               ORDER BY stage, scope_start, task_id""",
-            [revision_id],
-        ).fetchall()
+        rows = ingest_store.enrichment_task_rows(database, revision_id)
         successful = {"accepted", "accepted_with_warnings"}
         if not rows or any(row[2] not in successful for row in rows):
             return False, None
@@ -6175,10 +5538,7 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     def _reported_concerns(self, database: Any, task_id: str) -> frozenset[str]:
         codes: set[str] = set()
-        for (value,) in database.execute(
-            "SELECT diagnostics FROM task_submissions WHERE task_id = ?",
-            [task_id],
-        ).fetchall():
+        for (value,) in ingest_store.submission_diagnostics_of_task(database, task_id):
             for item in json.loads(value) if value else []:
                 if item.get("code") in CONFIRMABLE_CODES:
                     codes.add(item["code"])
@@ -6306,10 +5666,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         if database is None:
             with self._database() as opened:
                 return self._renew_claim(task_id, claim_token, opened)
-        row = database.execute(
-            "SELECT state, claim_token, lease_expires_at, claimed_at FROM tasks WHERE task_id = ?",
-            [task_id],
-        ).fetchone()
+        row = ingest_store.claim_row(database, task_id)
         if row is None or not self._valid_claim(*row[:3], claim_token):
             return None
         now = _utcnow()
@@ -6317,10 +5674,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         if row[3] is not None:
             expires = min(expires, row[3] + timedelta(seconds=self.settings.max_attempt_seconds))
         if expires > row[2]:
-            database.execute(
-                "UPDATE tasks SET lease_expires_at = ? WHERE task_id = ?",
-                [expires, task_id],
-            )
+            ingest_store.set_lease(database, expires, task_id)
         else:
             expires = row[2]
         return max(int((expires - now).total_seconds()), 0)
@@ -6354,14 +5708,7 @@ class IngestService(ServerModeMixin, RerunMixin):
         failure_reason: str | None = None,
     ) -> dict[str, Any]:
         with self._database() as database:
-            row = database.execute(
-                """SELECT revision_id, stage, attempts, max_attempts, state,
-                          claim_token, lease_expires_at, input_artifact, phase,
-                          accepted_content, last_error_key, same_error_count,
-                          warning_count, scope_ranges, issues
-                   FROM tasks WHERE task_id = ?""",
-                [task_id],
-            ).fetchone()
+            row = ingest_store.submit_row(database, task_id)
             if row is None or not self._valid_claim(*row[4:7], claim_token):
                 return self._stale_claim(task_id)
             (
@@ -6548,10 +5895,7 @@ class IngestService(ServerModeMixin, RerunMixin):
                 database, accepted
             )
 
-            database.execute(
-                "UPDATE tasks SET issues = CAST(? AS JSON) WHERE task_id = ?",
-                [issues_json, task_id],
-            )
+            ingest_store.set_task_issues(database, issues_json, task_id)
             self._record_submission(
                 database,
                 task_id,
@@ -6660,27 +6004,16 @@ class IngestService(ServerModeMixin, RerunMixin):
         # A retry keeps the claim (state stays running, same
         # token and lease); only an abort releases it.
         keep_claim = state == "retry_required"
-        database.execute(
-            """UPDATE tasks
-               SET attempts = ?, state = ?, accepted_content = ?,
-                   last_error_key = ?, same_error_count = ?,
-                   claim_token = CASE WHEN ? THEN claim_token END,
-                   claimed_at = CASE WHEN ? THEN claimed_at END,
-                   lease_expires_at = CASE WHEN ? THEN lease_expires_at END,
-                   offered_at = ?
-               WHERE task_id = ?""",
-            [
-                attempt,
-                "running" if keep_claim else state,
-                working,
-                error_key,
-                repeats,
-                keep_claim,
-                keep_claim,
-                keep_claim,
-                _ATTEMPT_COUNTED if keep_claim else None,
-                task_id,
-            ],
+        ingest_store.record_rejection(
+            database,
+            attempt,
+            "running" if keep_claim else state,
+            working,
+            error_key,
+            repeats,
+            keep_claim,
+            _ATTEMPT_COUNTED if keep_claim else None,
+            task_id,
         )
         self._record_submission(
             database, task_id, attempt, content, state, diagnostics
@@ -6752,20 +6085,13 @@ class IngestService(ServerModeMixin, RerunMixin):
 
     @staticmethod
     def _mark_accepted(database: Any, accepted: Any, accepted_content: str) -> None:
-        database.execute(
-            """UPDATE tasks
-               SET attempts = ?, state = ?, accepted_at = current_timestamp,
-                   accepted_content = ?, warning_count = ?,
-                   claim_token = NULL, claimed_at = NULL,
-                   lease_expires_at = NULL
-               WHERE task_id = ?""",
-            [
-                accepted.attempt,
-                accepted.state,
-                accepted_content,
-                accepted.warning_count,
-                accepted.task_id,
-            ],
+        ingest_store.mark_task_accepted(
+            database,
+            accepted.attempt,
+            accepted.state,
+            accepted_content,
+            accepted.warning_count,
+            accepted.task_id,
         )
 
     def _accept_structure(
@@ -6806,20 +6132,11 @@ class IngestService(ServerModeMixin, RerunMixin):
             "bibliography.indexed.records.json",
             accepted.records,
         )
-        database.execute(
-            """UPDATE tasks
-               SET attempts = 0, state = 'pending', phase = 'enrich',
-                   input_artifact = 'normalized.bibliography.indexed.txt',
-                   accepted_content = '', last_error_key = NULL,
-                   same_error_count = 0, warning_count = ?,
-                   prompt_sha256 = ?, claim_token = NULL,
-                   claimed_at = NULL, lease_expires_at = NULL
-               WHERE task_id = ?""",
-            [
-                accepted.warning_count,
-                sha256(self._prompt("bibliography", "enrich").encode()),
-                accepted.task_id,
-            ],
+        ingest_store.reopen_for_enrichment(
+            database,
+            accepted.warning_count,
+            sha256(self._prompt("bibliography", "enrich").encode()),
+            accepted.task_id,
         )
         return "continue", "normalized.bibliography.indexed.txt", accepted.metrics
 
