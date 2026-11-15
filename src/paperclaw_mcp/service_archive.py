@@ -10,7 +10,8 @@ steps, and its rows are kept as one file in the paper's own artifact folder
                 notes the revision in the small `archived_revisions` ledger.
 
 A revision is archived once none of its runs is still working and it is published in the
-corpus, or it is removed, not a paper or superseded.  Revisions that still wait for a decision
+corpus (outcome `published`, or `retired` when the publication was switched back by an undo),
+or it is removed, not a paper or superseded.  Revisions that still wait for a decision
 stay.  Run rows (`ingest_runs`, policy, run-level reports) stay as well; they are a few rows
 per run.  `restore_archived` inserts a revision's rows again from its file.
 """
@@ -76,11 +77,12 @@ class ArchiveMixin:
         for revision_id, status in candidates:
             if status in _DEAD:
                 outcome = status
-            elif revision_id in published:
-                outcome = "published"
+            elif revision_id in published:  # 'retired': published, then undone
+                outcome = "published" if published[revision_id][1] == "active" else published[revision_id][1]
             else:
                 continue
-            self._archive_revision(revision_id, outcome, published.get(revision_id))
+            publication_id = published[revision_id][0] if revision_id in published else None
+            self._archive_revision(revision_id, outcome, publication_id)
             outcomes[outcome] = outcomes.get(outcome, 0) + 1
         result: dict[str, Any] = {"archived": outcomes}
         if outcomes:
@@ -146,5 +148,5 @@ class ArchiveMixin:
         row = ingest_store.archived_row(database, revision_id)
         if row is None:
             return None
-        what = f"published as {row[1]}" if row[0] == "published" else row[0]
+        what = {"published": f"published as {row[1]}", "retired": f"published as {row[1]}, then undone"}.get(row[0], row[0])
         return f"revision {revision_id} is archived ({what}); its rows are in {STATE_FILE} in its artifact folder"

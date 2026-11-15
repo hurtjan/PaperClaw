@@ -128,3 +128,15 @@ def test_compaction_keeps_every_row(tmp_path: Path) -> None:
     assert result["compacted"] and result["bytes"] <= result["bytes_before"]
     assert {t: _rows(session, f'SELECT count(*) FROM "{t}"')[0][0] for t in counts} == counts
     assert service.ingest_status(session["run_id"])["run_id"] == session["run_id"]
+
+
+def test_an_undone_publication_is_archived_as_retired(tmp_path: Path) -> None:
+    session = _drive(tmp_path)
+    service, revisions = session["service"], session["revisions"]
+    for revision in revisions.values():
+        service.finalize_revision(revision)
+    with service._corpus()._connection() as con:  # what legacy_rerun_undo leaves behind
+        con.execute("UPDATE publication_revisions SET status = 'retired' WHERE revision_id = ?", [revisions["d1"]])
+    assert service.archive_finished(compact=False)["archived"] == {"published": 3, "retired": 1}
+    assert _rows(session, "SELECT outcome FROM archived_revisions WHERE revision_id = ?", [revisions["d1"]]) == [("retired",)]
+    assert _rows(session, "SELECT count(*) FROM revisions") == [(0,)]

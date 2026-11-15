@@ -1450,20 +1450,24 @@ class CorpusStore:
         finally:
             con.close()
 
-    def published_revisions(self, revision_ids: list[str]) -> dict[str, str]:
-        """revision_id -> publication_id for those of the given revisions that are in the corpus."""
+    def published_revisions(self, revision_ids: list[str]) -> dict[str, tuple[str, str]]:
+        """revision_id -> (publication_id, status) for those of the given revisions that are in
+        the corpus; status is 'active', or 'retired' after an undo."""
         if not revision_ids or not self.path.is_file():
             return {}
         with self._read_connection() as con:
-            if not con.execute(
-                "SELECT 1 FROM information_schema.tables WHERE table_name = 'publication_revisions'"
-            ).fetchone():
+            columns = {row[0] for row in con.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'publication_revisions'"
+            ).fetchall()}
+            if not columns:
                 return {}
+            status = "status" if "status" in columns else "'active'"
             marks = ",".join("?" * len(revision_ids))
-            return dict(con.execute(
-                f"SELECT revision_id, publication_id FROM publication_revisions WHERE revision_id IN ({marks})",
+            rows = con.execute(
+                f"SELECT revision_id, publication_id, {status} FROM publication_revisions WHERE revision_id IN ({marks})",
                 revision_ids,
-            ).fetchall())
+            ).fetchall()
+        return {revision: (publication, state or "active") for revision, publication, state in rows}
 
     def source_hashes(self) -> set[str]:
         """SHA-256 of every source file a published revision came from (import skips these).
