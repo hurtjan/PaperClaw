@@ -391,8 +391,8 @@ class SubmitMixin:
             "summaries.json",
             "matches.json",
         )
-        if self._is_superseded(database, revision_id):
-            return
+        if ingest_store.revision_is_dead(database, revision_id):
+            return  # removed/not_a_paper/superseded: never ready to finalize
         if not all(self.store.revision_path(revision_id, name).is_file() for name in names):
             return
         front_matter = ingest_store.front_matter_states(database, revision_id)

@@ -1269,11 +1269,14 @@ class AutopilotMixin:
                 raise _bad("revision is finalized (in the corpus); use legacy_rerun_undo instead")
             reply = {"run_id": run_id, "action": "discard_revision", "revision_id": revision_id,
                      "publication_id": target[0] if target else None, "was": status[0], "ok": True}
-            if status[0] in {"removed", "not_a_paper"}:
-                return {**reply, "aborted_tasks": 0, "note": f"already {status[0]}"}
             if ingest_store.running_task_count_of_revision(database, revision_id):
                 raise _bad("a task of this revision is running (claimed by a worker): stop the run or kill_task first")
             aborted = ingest_store.abort_open_tasks_of_revision(database, revision_id)
+            if status[0] in {"removed", "not_a_paper"}:  # already excluded: only close tasks left open
+                if aborted:
+                    self._add_comment(  # type: ignore[attr-defined]
+                        database, revision_id, "discarded", f"{aborted} open tasks of a {status[0]} revision aborted")
+                return {**reply, "aborted_tasks": aborted, "note": f"already {status[0]}"}
             ingest_store.set_revision_status(database, revision_id, "removed")
             self._add_comment(  # type: ignore[attr-defined]
                 database, revision_id, "discarded",

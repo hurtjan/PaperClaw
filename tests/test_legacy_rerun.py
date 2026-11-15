@@ -95,10 +95,24 @@ def test_discard_unfinished_revision_frees_the_publication(tmp_path: Path) -> No
     out = service.run_control(run_id, "discard_revision", revision_id=first, note="batch stopped")
     assert out["ok"] and out["publication_id"] == "legacy_pub_a" and out["was"] == "processing" and out["aborted_tasks"] == 1
     assert service.run_control(run_id, "discard_revision", revision_id=first)["note"] == "already removed"
+    service.maintain(run_id)  # the settle pass must not revive a discarded revision's aborted tasks
+    assert all(t["revision_id"] != first for t in service.ready_tasks([run_id]))
     with service._database() as db:  # rows kept, only states change
         assert db.execute("SELECT status FROM revisions WHERE revision_id = ?", [first]).fetchone() == ("removed",)
         assert db.execute("SELECT state FROM tasks WHERE revision_id = ?", [first]).fetchall() == [("aborted",)]
         assert db.execute("SELECT kind FROM revision_comments WHERE revision_id = ?", [first]).fetchall() == [("discarded",)]
+        # a removed revision that still got an open task (as after the 2026-11-14 revival): discard closes it
+        db.execute("UPDATE tasks SET state = 'pending' WHERE revision_id = ?", [first])
+    out = service.run_control(run_id, "discard_revision", revision_id=first)
+    assert out["note"] == "already removed" and out["aborted_tasks"] == 1
+    with service._database() as db:  # nor is a discarded revision's aborted front_matter task settled
+        (task,) = db.execute("SELECT task_id FROM tasks WHERE revision_id = ?", [first]).fetchone()
+        db.execute("INSERT INTO tasks SELECT * REPLACE ('t_fm' AS task_id, 'front_matter' AS stage) FROM tasks WHERE task_id = ?", [task])
+        db.execute("INSERT INTO run_tasks SELECT * REPLACE ('t_fm' AS task_id) FROM run_tasks WHERE task_id = ?", [task])
+    service.maintain(run_id)
+    with service._database() as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id = 't_fm'").fetchone() == ("aborted",)
+        assert db.execute("SELECT status FROM revisions WHERE revision_id = ?", [first]).fetchone() == ("removed",)
 
     again = service.legacy_rerun(publication_ids=["legacy_pub_a", "legacy_pub_b"], autopilot=False, dispatch="host")
     assert {s["publication_id"]: s["reason"] for s in again["skipped"]} == {"legacy_pub_b": "re-run already in flight"}

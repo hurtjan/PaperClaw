@@ -737,13 +737,23 @@ def unblock_ready_dependents(database: Any) -> None:
 
 
 def aborted_front_matter_tasks(database: Any, run_id: str) -> list[tuple[Any, ...]]:
-    """(task_id,) of the run's aborted front_matter tasks."""
+    """(task_id,) of the run's aborted front_matter tasks of live revisions (a dead revision's stay aborted)."""
     return database.execute(
-        """SELECT t.task_id FROM tasks t
+        f"""SELECT t.task_id FROM tasks t
            JOIN run_tasks rt ON rt.task_id = t.task_id
-           WHERE rt.run_id = ? AND t.stage = 'front_matter' AND t.state = 'aborted'""",
+           JOIN revisions r ON r.revision_id = t.revision_id
+           WHERE rt.run_id = ? AND t.stage = 'front_matter' AND t.state = 'aborted'
+             AND r.status NOT IN {_DEAD_REVISION_STATES}""",
         [run_id],
     ).fetchall()
+
+
+def revision_is_dead(database: Any, revision_id: str) -> bool:
+    """True for a removed, not_a_paper or superseded revision."""
+    return database.execute(
+        f"SELECT count(*) FROM revisions WHERE revision_id = ? AND status IN {_DEAD_REVISION_STATES}",
+        [revision_id],
+    ).fetchone()[0] > 0
 
 
 def excluded_tasks_of_revision(database: Any, revision_id: str) -> list[tuple[Any, ...]]:
@@ -762,12 +772,14 @@ def reopen_task(database: Any, task_id: str) -> None:
 
 
 def aborted_tasks_of_run(database: Any, run_id: str) -> list[tuple[Any, ...]]:
-    """(task_id, revision_id, stage, max_attempts) of aborted non-front_matter tasks."""
+    """(task_id, revision_id, stage, max_attempts) of aborted non-front_matter tasks of live
+    revisions; a removed/not_a_paper/superseded revision's aborted tasks stay aborted (never settled)."""
     return database.execute(
-        """SELECT t.task_id, t.revision_id, t.stage, t.max_attempts
+        f"""SELECT t.task_id, t.revision_id, t.stage, t.max_attempts
            FROM tasks t JOIN run_tasks rt ON rt.task_id = t.task_id
+           JOIN revisions r ON r.revision_id = t.revision_id
            WHERE rt.run_id = ? AND t.state = 'aborted'
-             AND t.stage <> 'front_matter'
+             AND t.stage <> 'front_matter' AND r.status NOT IN {_DEAD_REVISION_STATES}
            ORDER BY t.created_at, t.task_id""",
         [run_id],
     ).fetchall()
@@ -854,6 +866,7 @@ def ready_tasks_not_offered_since(
            LEFT JOIN revisions rv ON rv.revision_id = t.revision_id
            WHERE {_READY_PREDICATE}
              AND (t.offered_at IS NULL OR t.offered_at <= ?)
+             AND (rv.status IS NULL OR rv.status NOT IN {_DEAD_REVISION_STATES})
            ORDER BY COALESCE(rv.created_at, t.created_at), t.revision_id,
                     (t.stage = 'front_matter'), t.created_at, t.task_id""",
         [offered_before],

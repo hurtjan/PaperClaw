@@ -62,13 +62,6 @@ class RerunMixin:
     """Behaviour of IngestService for re-running one stage of an unfinalized revision as a clone."""
 
     # ---- superseded helpers used by service.py --------------------------------
-    @staticmethod
-    def _is_superseded(database: Any, revision_id: str) -> bool:
-        row = database.execute(
-            "SELECT status FROM revisions WHERE revision_id = ?", [revision_id]
-        ).fetchone()
-        return row is not None and row[0] == "superseded"
-
     def _refuse_superseded(self, revision_id: str) -> None:
         with self._database() as database:  # type: ignore[attr-defined]
             row = database.execute(
