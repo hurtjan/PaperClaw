@@ -5,7 +5,8 @@ Layout under the project root (PAPERCLAW_PROJECT_ROOT, chosen by the server): `i
 `data/debug/` and `data/corpus.duckdb`, which PAPERCLAW_CORPUS_DATABASE overrides.  Tunables
 come from PAPERCLAW_OFFER_SECONDS, _MAX_ATTEMPT_SECONDS, _S2_NOT_FOUND_TTL_DAYS,
 _S2_MIN_INTERVAL, _MAX_TASK_PAYLOAD_CHARS, _MAX_PARALLEL_PAGES, _WORKER_CONTEXT_TOKENS,
-_AUTO_FINALIZE, _MAX_WORKERS, _WORKER_STALL_SECONDS and _PDF_TIMEOUT_BASE/_PER_PAGE/_MAX;
+_AUTO_FINALIZE, _MAX_WORKERS, _WORKER_STALL_SECONDS (the stall base), _WORKER_STALL_PER_LINE,
+_WORKER_STALL_MAX and _PDF_TIMEOUT_BASE/_PER_PAGE/_MAX;
 `claude_bin` reads PAPERCLAW_CLAUDE_BIN.  The S2 key comes from PAPERCLAW_S2_API_KEY, then
 S2_API_KEY, then `s2_api_key` in `<root>/paperclaw.local.yaml`.  `env_value` treats blank
 variables as unset.  Values are read when a `Settings` is created; `__post_init__` rejects
@@ -111,9 +112,19 @@ class Settings:
     max_workers: int = field(
         default_factory=lambda: int(env_value("PAPERCLAW_MAX_WORKERS", "30"))
     )
-    # Kill a worker that printed nothing for this long (PAPERCLAW_WORKER_STALL_SECONDS).
+    # Kill a worker that showed no progress for this long, in seconds:
+    # min(MAX, BASE + PER_LINE * task lines); BASE when the task has no line scope.
+    # BASE is PAPERCLAW_WORKER_STALL_BASE, else PAPERCLAW_WORKER_STALL_SECONDS (default 180).
     worker_stall_seconds: float = field(
-        default_factory=lambda: float(env_value("PAPERCLAW_WORKER_STALL_SECONDS", "180"))
+        default_factory=lambda: float(
+            env_value("PAPERCLAW_WORKER_STALL_BASE") or env_value("PAPERCLAW_WORKER_STALL_SECONDS", "180")
+        )
+    )
+    worker_stall_per_line: float = field(
+        default_factory=lambda: float(env_value("PAPERCLAW_WORKER_STALL_PER_LINE", "0.2"))
+    )
+    worker_stall_max: float = field(
+        default_factory=lambda: float(env_value("PAPERCLAW_WORKER_STALL_MAX", "900"))
     )
 
     # Hard limit on one PDF conversion child, in seconds:
@@ -149,6 +160,10 @@ class Settings:
             raise ValueError("max_attempt_seconds must be positive")
         if self.pdf_timeout_base <= 0 or self.pdf_timeout_max <= 0:
             raise ValueError("pdf timeouts must be positive")
+        if self.worker_stall_seconds <= 0 or self.worker_stall_max <= 0:
+            raise ValueError("worker stall limits must be positive")
+        if self.worker_stall_per_line < 0:
+            raise ValueError("worker_stall_per_line must not be negative")
         if self.pdf_timeout_per_page < 0:
             raise ValueError("pdf_timeout_per_page must not be negative")
 

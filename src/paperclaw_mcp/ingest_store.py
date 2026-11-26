@@ -387,9 +387,10 @@ def maintenance_revision_of_run(database: Any, run_id: str) -> tuple[Any, ...] |
 
 
 def target_publication_row(database: Any, revision_id: str) -> tuple[Any, ...] | None:
-    """(target_publication_id,) of the revision; the value is NULL outside target mode."""
+    """(target_publication_id, supersedes_revision_id) of the revision; the target is NULL outside
+    target mode. Callers use `ArchiveMixin._revision_target`, which also follows superseded revisions."""
     return database.execute(
-        "SELECT target_publication_id FROM revisions WHERE revision_id = ?",
+        "SELECT target_publication_id, supersedes_revision_id FROM revisions WHERE revision_id = ?",
         [revision_id],
     ).fetchone()
 

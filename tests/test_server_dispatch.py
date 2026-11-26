@@ -384,3 +384,22 @@ def test_stop_racing_reap_records_one_outcome_per_worker(tmp_path) -> None:
             time.sleep(0.05)
         time.sleep(0.3)
         assert sorted(t for t, _ in ended) == sorted(f"t{round_no}-{i}" for i in range(6)), ended
+
+
+def test_stall_limit_scales_with_task_lines(tmp_path, monkeypatch) -> None:
+    """Scoped tasks get min(MAX, BASE + PER_LINE * lines); the unscoped structure task keeps BASE."""
+    service, run_id = _server_run(
+        tmp_path, monkeypatch, _fake_claude(tmp_path),
+        PAPERCLAW_WORKER_STALL_PER_LINE="1000", PAPERCLAW_WORKER_STALL_MAX="777",
+    )
+    limits: dict[str, int] = {}
+    deadline = time.monotonic() + 90
+    try:
+        while time.monotonic() < deadline and not ({"structure"} < set(limits)):
+            for w in service.dispatcher.snapshot(run_id):
+                limits.setdefault(w["stage"], w["stall_limit_s"])
+            time.sleep(0.05)
+    finally:
+        service.dispatcher.stop()
+    assert limits.get("structure") == 3, limits
+    assert {v for k, v in limits.items() if k != "structure"} == {777}, limits

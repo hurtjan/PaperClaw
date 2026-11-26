@@ -1180,8 +1180,11 @@ class AutopilotMixin:
         """Session-initiated control without a hold: kill_task | hold_revision | release_revision | discard_revision."""
         if action not in {"kill_task", "hold_revision", "release_revision", "discard_revision"}:
             raise _bad("action must be kill_task, hold_revision, release_revision or discard_revision")
-        if self.ap_policy(run_id) is None:
-            raise _bad("run is not an autopilot run")
+        autopilot = self.ap_policy(run_id) is not None
+        if not autopilot and not (action == "kill_task" and then == "retry"):
+            # Holds and discards live in the autopilot escalation tables; a plain server run
+            # only gets kill_task with retry (the dispatcher re-offers the task).
+            raise _bad("run is not an autopilot run: only kill_task with then='retry' is available")
         dispatcher = self.dispatcher  # type: ignore[attr-defined]
         with self._ap_lock:
             if action == "kill_task":
@@ -1198,6 +1201,8 @@ class AutopilotMixin:
                     raise _bad("unknown task for this run")
                 if dispatcher is None or not dispatcher.kill_task(task_id, "killed_by_session"):
                     raise _bad("task is not run by the server dispatcher (host-dispatched? stop it in the session)")
+                if not autopilot:
+                    return {"run_id": run_id, "action": action, "task_id": task_id, "then": then, "ok": True}
                 self._ap_emit(run_id, "task_killed", "revision", f"task killed by the coordinator: {row[1]} {task_id}"
                               + (f" ({note})" if note else ""),
                               {"revision_id": row[0], "task_id": task_id, "stage": row[1]}, [], "none")
@@ -1261,7 +1266,7 @@ class AutopilotMixin:
         with self._database() as database:  # type: ignore[attr-defined]
             self._ensure_comments(database)  # type: ignore[attr-defined]
             status = ingest_store.revision_status_row(database, revision_id)
-            target = ingest_store.target_publication_row(database, revision_id)
+            target = self._revision_target(database, revision_id)  # type: ignore[attr-defined]
             kinds = {r[2] for r in ingest_store.comment_rows_of_revisions(database, [revision_id])}
             if status is None:
                 raise _bad("unknown revision")

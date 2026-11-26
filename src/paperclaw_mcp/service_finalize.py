@@ -68,7 +68,7 @@ class FinalizeMixin:
         """
         self._refuse_superseded(revision_id)
         with self._database() as database:
-            row = ingest_store.target_publication_row(database, revision_id)
+            row = self._revision_target(database, revision_id)  # type: ignore[attr-defined]
             archived = ingest_store.archived_row(database, revision_id) if row is None else None
         if archived is not None:
             if archived[0] != "published":
@@ -574,7 +574,7 @@ class FinalizeMixin:
         matches = self._match_review(database, revision_id)
         if matches is None:
             return None, []
-        row = ingest_store.target_publication_row(database, revision_id)
+        row = self._revision_target(database, revision_id)  # type: ignore[attr-defined]
         target = row[0] if row else None
         own = matches["self"] or {}
         notes: list[str] = []

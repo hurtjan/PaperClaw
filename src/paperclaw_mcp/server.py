@@ -144,7 +144,7 @@ def coordinator_server() -> FastMCP:
 
     @server.tool(structured_output=False)
     def run_control(run_id: str, action: str, task_id: str | None = None, revision_id: str | None = None, kill: bool = False, then: str = "retry", note: str = "") -> str:
-        """Control an autopilot run without waiting for a hold. action: kill_task (task_id; kills the server's worker, counts one attempt; then=retry re-offers it, then=hold also holds the revision), hold_revision (revision_id; kill=true also kills its running workers), release_revision (revision_id; undoes hold_revision), discard_revision (revision_id; an UNFINISHED revision becomes 'removed' with its open tasks aborted, rows kept, so legacy_rerun can start that publication afresh; refused when finalized or while its task runs). Touches only the run database and worker processes, never the corpus."""
+        """Control an autopilot run without waiting for a hold (on a plain server-dispatch run only kill_task with then=retry works, to clear a stuck worker). action: kill_task (task_id; kills the server's worker, counts one attempt; then=retry re-offers it, then=hold also holds the revision), hold_revision (revision_id; kill=true also kills its running workers), release_revision (revision_id; undoes hold_revision), discard_revision (revision_id; an UNFINISHED revision becomes 'removed' with its open tasks aborted, rows kept, so legacy_rerun can start that publication afresh; refused when finalized or while its task runs). Touches only the run database and worker processes, never the corpus."""
         return compact(service.run_control(run_id, action, task_id, revision_id, kill, then, note))
 
     @server.tool(structured_output=False)

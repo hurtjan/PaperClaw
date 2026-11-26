@@ -200,9 +200,7 @@ class LegacyRerunMixin:
                     raise ValidationError("unknown publication")
                 revision_id = row[0]
                 with self._database() as database:
-                    target = database.execute(
-                        "SELECT target_publication_id FROM revisions WHERE revision_id = ?", [revision_id]
-                    ).fetchone()
+                    target = self._revision_target(database, revision_id)  # type: ignore[attr-defined]
                 tracked = bool(target)
                 if tracked and target[0] != pub:
                     raise ValidationError(f"representative {revision_id} is not a legacy re-run revision")

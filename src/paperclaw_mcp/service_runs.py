@@ -434,11 +434,18 @@ class RunFlowMixin:
             for row in rows:
                 ingest_store.mark_offered(database, now, row[1], agents[row[1]])
             subs: dict[str, int] = {}
+            lines: dict[str, int] = {}
             if with_counts and rows:  # the dispatcher's launch-time counters, in this same connection
                 subs = ingest_store.submission_counts(database, [row[1] for row in rows])
+                ids = [row[1] for row in rows]
+                lines = dict(database.execute(  # task size for the worker stall limit
+                    f"SELECT task_id, scope_end - scope_start + 1 FROM tasks WHERE task_id IN ({','.join('?' * len(ids))}) "
+                    "AND scope_start IS NOT NULL AND scope_end IS NOT NULL", ids,
+                ).fetchall())
         return [
             {
-                **({"attempts0": row[6], "subs0": subs.get(row[1], 0)} if with_counts else {}),
+                **({"attempts0": row[6], "subs0": subs.get(row[1], 0), "task_lines": lines.get(row[1])}
+                   if with_counts else {}),
                 "run_id": row[0],
                 "task_id": row[1],
                 "revision_id": row[2],

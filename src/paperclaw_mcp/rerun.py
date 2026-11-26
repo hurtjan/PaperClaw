@@ -170,7 +170,7 @@ class RerunMixin:
         self._require_run(database, run_id)  # type: ignore[attr-defined]
         row = database.execute(
             """SELECT r.status, r.source_id, r.ingest_id, r.extractor, r.extractor_version,
-                      r.page_count, r.source_complete
+                      r.page_count, r.source_complete, r.target_publication_id
                FROM revisions r WHERE r.revision_id = ?
                  AND r.revision_id IN (SELECT t.revision_id FROM tasks t
                                        JOIN run_tasks rt ON rt.task_id = t.task_id
@@ -301,9 +301,11 @@ class RerunMixin:
         # --- R2 ------------------------------------------------------------------
         database.execute(
             """INSERT INTO revisions(revision_id, source_id, ingest_id, extractor,
-                   extractor_version, page_count, source_complete, status, supersedes_revision_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', ?)""",
-            [new_revision, row[1], row[2], row[3], row[4], row[5], row[6], revision_id],
+                   extractor_version, page_count, source_complete, status, supersedes_revision_id,
+                   target_publication_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?)""",
+            # a legacy re-run revision keeps its target: it still publishes as that publication
+            [new_revision, row[1], row[2], row[3], row[4], row[5], row[6], revision_id, row[7]],
         )
         self._add_comment(  # type: ignore[attr-defined]
             database,

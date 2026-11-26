@@ -320,8 +320,10 @@ Host-specific dispatch rules. Use the subsection for the host you run on.
 - `ingest` and `ingest_resume` take `dispatch="server"|"host"`. In server mode
   the coordinator MCP server launches and supervises headless `claude -p`
   workers itself (profile model/effort from `.claude/agents/`, concurrency
-  `PAPERCLAW_MAX_WORKERS`, a silent worker is killed after
-  `PAPERCLAW_WORKER_STALL_SECONDS` and its task re-offered). Do NOT dispatch
+  `PAPERCLAW_MAX_WORKERS`, a worker without progress is killed and its task
+  re-offered after min(`PAPERCLAW_WORKER_STALL_MAX`, base +
+  `PAPERCLAW_WORKER_STALL_PER_LINE` × task lines), base
+  `PAPERCLAW_WORKER_STALL_SECONDS`, default 180 s + 0.2 s/line, at most 900 s). Do NOT dispatch
   workers and never use the Agent tool for tasks; `ready_tasks` is empty.
 - The run's mode is persisted. `ingest_resume(run_id, dispatch="host")` switches the
   run to host dispatch and stops the server dispatcher for it; `dispatch="server"`
@@ -342,6 +344,10 @@ Host-specific dispatch rules. Use the subsection for the host you run on.
   to the user (reason, paper name), then keep polling. On `done`: summarize.
   `ingest_status(run_id)` gives the full snapshot in the same words and does not
   consume anything.
+- A server worker that hangs (holds its lease, no progress) can be killed on any
+  server run: `run_control(run_id, "kill_task", task_id=..., then="retry")` (one
+  attempt is counted, the task is re-offered). On a non-autopilot run that is the
+  only `run_control` action; holds and discards need an autopilot run.
 - Auto-finalize publishes ready revisions; self matches, probable matches and
   duplicates are held as `needs_review`.
 - The Agent-tool rules below apply only with `dispatch="host"` (debugging).

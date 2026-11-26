@@ -105,7 +105,7 @@ def _tokens(tmp_path: Path, name: str, count: int) -> str:
     return str(directory)
 
 
-def _start(tmp_path, monkeypatch, papers, policy=None, **env):
+def _start(tmp_path, monkeypatch, papers, policy=None, _plain=False, **env):
     root = tmp_path / "root"
     for key, value in {
         "PAPERCLAW_PROJECT_ROOT": str(root),
@@ -127,6 +127,8 @@ def _start(tmp_path, monkeypatch, papers, policy=None, **env):
         (settings.inbox / f"{stem}.txt").write_text((FIXTURES / f"{stem}.txt").read_text(encoding="utf-8"), encoding="utf-8")
     with service._corpus()._connection():  # an existing corpus to back up
         pass
+    if _plain:  # a plain server-dispatch run, no autopilot
+        return service, service.ingest(dispatch="server")
     reply = service.ingest(dispatch="server", autopilot=policy if policy is not None else {})
     return service, reply
 
@@ -428,6 +430,31 @@ def test_kill_task_counts_attempt_and_is_retried(tmp_path, monkeypatch) -> None:
         assert not [h for h in service.run_holds(run_id)["holds"] if h["kind"] in {"infra_failures", "content_failures"}]
         with pytest.raises(ValidationError, match="not run by the server"):
             service.run_control(run_id, "kill_task", task_id=worker["task_id"])
+    finally:
+        service.dispatcher.stop()
+
+
+def test_kill_task_on_plain_server_run(tmp_path, monkeypatch) -> None:
+    """A stuck worker of a non-autopilot server run can be killed and its task is re-run."""
+    service, reply = _start(
+        tmp_path, monkeypatch, PAPERS[:1], _plain=True, FAKE_STUCK_PAPER=PAPERS[0], FAKE_STUCK_TOKENS=_tokens(tmp_path, "hang", 1)
+    )
+    run_id = reply["run_id"]
+    try:
+        def claimed():
+            for w in service.dispatcher.snapshot(run_id):
+                if service.task_snapshot(w["task_id"])[0] == "running":
+                    return w
+            return None
+        worker = _wait(claimed)
+        with pytest.raises(ValidationError, match="only kill_task"):
+            service.run_control(run_id, "kill_task", task_id=worker["task_id"], then="hold")
+        with pytest.raises(ValidationError, match="only kill_task"):
+            service.run_control(run_id, "hold_revision", revision_id=worker["revision_id"])
+        attempts0 = service.task_snapshot(worker["task_id"])[1]
+        service.run_control(run_id, "kill_task", task_id=worker["task_id"])
+        _wait(lambda: service.task_snapshot(worker["task_id"])[0] == "accepted")
+        assert service.task_snapshot(worker["task_id"])[1] > attempts0  # the kill used an attempt, a new worker finished it
     finally:
         service.dispatcher.stop()
 

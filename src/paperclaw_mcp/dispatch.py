@@ -120,6 +120,7 @@ class _Worker:
     model: str = ""
     effort: str = ""
     ended: bool = False  # outcome recorded (set once, under Dispatcher._lock)
+    stall_limit: float = 0.0  # seconds without progress before the kill (0: settings base)
 
 
 class Dispatcher:
@@ -227,7 +228,7 @@ class Dispatcher:
                 "pid": w.proc.pid, "agent": w.agent, "model": w.model, "effort": w.effort,
                 "age_s": int(now - w.started), "last_output_age_s": int(now - w.last_output),
                 "claimed": w.claimed, "attempt": w.attempts0 + 1,
-                "transcript": f"data/debug/{w.run_id}/{w.task_id}.jsonl", "killed": w.killed,
+                "transcript": f"data/debug/{w.run_id}/{w.task_id}.jsonl", "killed": w.killed, "stall_limit_s": int(w.stall_limit),
             })
         return out
 
@@ -364,6 +365,7 @@ class Dispatcher:
         worker.stage = str(item.get("stage") or "")
         worker.model = meta.get("model", "haiku")
         worker.effort = meta.get("effort", "")
+        worker.stall_limit = self._stall_limit(item.get("task_lines"))
         if "attempts0" in item:  # counted by ready_tasks in its own connection: no DB access here
             worker.attempts0, worker.subs0 = int(item["attempts0"]), int(item["subs0"])
         else:
@@ -375,6 +377,19 @@ class Dispatcher:
         with self._lock:
             self._workers[task_id] = worker
         worker.reader.start()
+
+    def _stall_limit(self, task_lines: Any) -> float:
+        """min(MAX, BASE + PER_LINE * lines); BASE without a line count."""
+        base = float(self.settings.worker_stall_seconds)
+        try:
+            lines = int(task_lines or 0)
+        except (TypeError, ValueError):
+            lines = 0
+        if lines <= 0:
+            return base
+        per_line = float(getattr(self.settings, "worker_stall_per_line", 0.0))
+        top = float(getattr(self.settings, "worker_stall_max", base))
+        return max(base, min(top, base + per_line * lines))
 
     @staticmethod
     def _pump(worker: _Worker, log: Any) -> None:
@@ -410,7 +425,7 @@ class Dispatcher:
         for task_id, worker in current:
             code = worker.proc.poll()
             if code is None:
-                limit = self.settings.worker_stall_seconds
+                limit = worker.stall_limit or self.settings.worker_stall_seconds
                 if worker.killed is None:
                     if not worker.claimed and now - worker.started > limit:
                         worker.claimed = self.service.task_snapshot(task_id)[0] == "running"

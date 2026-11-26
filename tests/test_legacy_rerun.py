@@ -240,3 +240,40 @@ def test_legacy_rerun_end_to_end_undo_and_rerun(tmp_path: Path, monkeypatch: pyt
     assert _q(service, "SELECT representative_revision_id FROM publications WHERE publication_id = ?", [X]) == [(rev2,)]
     assert dict(_q(service, "SELECT revision_id, status FROM publication_revisions WHERE publication_id = ?", [X])) == {
         "legacy:x": "active", rev1: "retired", rev2: "active"}
+
+
+def test_redone_stage_keeps_the_target_also_after_the_old_revision_was_archived(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_rerun_stage on a legacy re-run revision: the new revision still publishes as the legacy
+    publication.  A revision made before the target was copied (no target of its own) inherits it
+    from the revision it supersedes, also once that one left the ingestion database."""
+    service = _start_env(tmp_path, monkeypatch)
+    reply = service.legacy_rerun(publication_ids=[X], autopilot=True, dispatch="server")
+    run_id, (rev1,) = reply["run_id"], reply["revision_ids"]
+
+    def status(rev: str) -> tuple | None:
+        with service._database() as db:
+            return db.execute("SELECT status FROM revisions WHERE revision_id = ?", [rev]).fetchone()
+
+    try:
+        ap._wait(lambda: service.run_status(run_id)["state"] == "awaiting_finalize")
+        rev2 = service.rerun_stage(run_id, rev1, "bibliography", strong=True)["new_revision_id"]
+        with service._database() as db:
+            assert db.execute("SELECT target_publication_id FROM revisions WHERE revision_id = ?", [rev2]).fetchone() == (X,)
+            # as made before the fix: no target of its own
+            db.execute("UPDATE revisions SET target_publication_id = NULL WHERE revision_id = ?", [rev2])
+        service._archive_revision(rev1, "superseded", None)  # the superseded revision leaves the database
+        assert status(rev1) is None
+        ap._wait(lambda: (status(rev2) or ("",))[0].startswith("ready_to_finalize"))
+        service.run_authorize_finalize(run_id)
+        ap._wait(lambda: len(ap._done_events(service, run_id)) == 1)
+    finally:
+        service.dispatcher.stop()
+    assert ap._kinds(service, run_id, "needs_review") == []
+    assert _q(service, "SELECT representative_revision_id FROM publications WHERE publication_id = ?", [X]) == [(rev2,)]
+    assert _q(service, "SELECT json_extract_string(provenance, '$.origin') FROM publication_revisions WHERE revision_id = ?", [rev2]) == [("legacy_rerun",)]
+    assert _q(service, "SELECT count(*) FROM publications WHERE publication_id = ?", ["pub_" + rev2]) == [(0,)]
+    undo = service.legacy_rerun_undo([X])["results"][X]
+    assert undo["ok"] and "run_db" not in undo, undo  # tracked through the inherited target
+    assert _q(service, "SELECT representative_revision_id FROM publications WHERE publication_id = ?", [X]) == [("legacy:x",)]

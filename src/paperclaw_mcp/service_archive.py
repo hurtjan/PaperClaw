@@ -119,6 +119,35 @@ class ArchiveMixin:
             with self._database() as database:  # type: ignore[attr-defined]
                 ingest_store.delete_source(database, source_id)
 
+    def _revision_target(self, database: Any, revision_id: str) -> tuple[Any, ...] | None:
+        """(target_publication_id,) of a revision in the ingestion database, else None.
+
+        A legacy re-run revision publishes as its target publication.  A revision that
+        run_rerun_stage made before it copied the target has none of its own: it inherits the
+        target of the revision it supersedes, read from the database or, for a superseded
+        revision that was archived, from that revision's state file."""
+        row = ingest_store.target_publication_row(database, revision_id)
+        if row is None:
+            return None
+        target, previous = row[0], row[1]
+        seen = {revision_id}
+        while target is None and previous and previous not in seen:
+            seen.add(previous)
+            found = ingest_store.target_publication_row(database, previous) or self._archived_target(previous)
+            if found is None:
+                break
+            target, previous = found[0], found[1]
+        return (target,)
+
+    def _archived_target(self, revision_id: str) -> tuple[Any, ...] | None:
+        """(target_publication_id, supersedes_revision_id) from an archived revision's state file."""
+        state = self._read_state(revision_id)
+        table = ((state or {}).get("at_archive") or (state or {}).get("at_finalize") or {}).get("revisions")
+        if not table or not table.get("rows"):
+            return None
+        fields = dict(zip(table["columns"], table["rows"][0]))
+        return fields.get("target_publication_id"), fields.get("supersedes_revision_id")
+
     def _archive_quietly(self) -> None:
         """Archive at the start of a run; a failure is logged and never stops the run."""
         try:
