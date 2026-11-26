@@ -394,7 +394,7 @@ registration (`guide`, `run`, `start`) pointing to the same isolated root. The s
   [mcp_servers.paperclaw-query]
   command = "uv"
   args = ["run", "paperclaw-query"]
-  cwd = "/Users/jhurt/Documents/claw_testing/PaperClaw-mcp"
+  cwd = "<absolute path of this repository>"
 
   [mcp_servers.paperclaw-query.env]
   PAPERCLAW_PROJECT_ROOT = "<ROOT>"

@@ -70,7 +70,7 @@ The production copy was completed and verified on 2026-09-22 with:
 
 ```sh
 .venv/bin/python -m paperclaw_mcp.migration \
-  --source /Users/jhurt/Documents/claw_testing/PaperClaw/data/db/lit.duckdb \
+  --source <old PaperClaw checkout>/data/db/lit.duckdb \
   --target data/legacy-corpus-20260922-migrated.duckdb --apply
 ```
 

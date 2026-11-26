@@ -8,3 +8,9 @@ data/
 inbox/
 processed/
 paperclaw.local.yaml
+.memory/
+.playwright-mcp/
+.paperclaw/
+*.duckdb
+*.duckdb.wal
+*.zst
