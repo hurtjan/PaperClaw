@@ -1,8 +1,8 @@
-Persistent project memories live in `.memory/`. Keep each durable memory in its
-own descriptively named Markdown file. Maintain `.memory/overview.md` as an
-index containing exactly one link and short one-line description for each
-memory file. Read the overview and any relevant linked memories before work
-that depends on prior project decisions.
+If a `.memory/` folder exists (it is local and not part of the repository), it holds
+persistent project memories. Keep each durable memory in its own descriptively named
+Markdown file. Maintain `.memory/overview.md` as an index containing exactly one link and
+short one-line description for each memory file. Read the overview and any relevant linked
+memories before work that depends on prior project decisions.
 
 When the user asks to ingest (including resume or restart), call
 `paperclaw-coordinator.ingest` (or `ingest_resume(run_id)` to continue an
