@@ -80,12 +80,6 @@ Lint: `ruff check --select F src`.
   through `s2_fetch` / `arxiv_fetch`, on request.
 - Workers never open a database; they get one task through the four task tools.
 
-## Earlier version
-
-This repository was rewritten in 2026 as a set of MCP servers. The earlier script-based PaperClaw
-(slash commands and build scripts) is kept on the branch `legacy-scripts`; it shares no history
-with `main`.
-
 ## Licence
 
 MIT, see `LICENSE`.
